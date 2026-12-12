@@ -1,0 +1,128 @@
+//! Built-in AI CLI and shell command presets (M1).
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CliPreset {
+    pub id: &'static str,
+    pub command: &'static str,
+    pub label: &'static str,
+    pub badge: &'static str,
+    pub accent_hex: &'static str,
+}
+
+pub const CLI_PRESETS: &[CliPreset] = &[
+    CliPreset {
+        id: "",
+        command: "",
+        label: "Shell",
+        badge: ">_",
+        accent_hex: "#A8A29E",
+    },
+    CliPreset {
+        id: "claude",
+        command: "claude",
+        label: "Claude Code",
+        badge: "CL",
+        accent_hex: "#D97757",
+    },
+    CliPreset {
+        id: "codex",
+        command: "codex",
+        label: "Codex CLI",
+        badge: "CX",
+        accent_hex: "#74AA9C",
+    },
+    CliPreset {
+        id: "gemini",
+        command: "gemini",
+        label: "Gemini CLI",
+        badge: "GM",
+        accent_hex: "#8AB4F8",
+    },
+    CliPreset {
+        id: "agy",
+        command: "agy",
+        label: "Antigravity CLI",
+        badge: "AG",
+        accent_hex: "#B5A4ED",
+    },
+    CliPreset {
+        id: "opencode",
+        command: "opencode",
+        label: "OpenCode",
+        badge: "OC",
+        accent_hex: "#D6D3D1",
+    },
+    CliPreset {
+        id: "kimi",
+        command: "kimi",
+        label: "Kimi",
+        badge: "KM",
+        accent_hex: "#7DD3A8",
+    },
+    CliPreset {
+        id: "qwen",
+        command: "qwen",
+        label: "Qwen Code",
+        badge: "QW",
+        accent_hex: "#A78BFA",
+    },
+    CliPreset {
+        id: "pi",
+        command: "pi",
+        label: "Pi Coding Agent",
+        badge: "PI",
+        accent_hex: "#FBBF24",
+    },
+    CliPreset {
+        id: "copilot",
+        command: "copilot",
+        label: "GitHub Copilot CLI",
+        badge: "CP",
+        accent_hex: "#60A5FA",
+    },
+    CliPreset {
+        id: "grok",
+        command: "grok",
+        label: "Grok Build",
+        badge: "GK",
+        accent_hex: "#E7E5E4",
+    },
+    CliPreset {
+        id: "dsh-tui",
+        command: "dsh-tui",
+        label: "DeepSeek Harness",
+        badge: "DS",
+        accent_hex: "#60A5FA",
+    },
+];
+
+pub fn find_preset(cli_tool: &str) -> Option<&'static CliPreset> {
+    let trimmed = cli_tool.trim();
+    if trimmed.is_empty() {
+        return CLI_PRESETS.first();
+    }
+    let command = if let Some(quoted) = trimmed.strip_prefix('"') {
+        quoted.split('"').next()?
+    } else if let Some(quoted) = trimmed.strip_prefix('\'') {
+        quoted.split('\'').next()?
+    } else {
+        trimmed.split_whitespace().next()?
+    };
+    let basename = command.rsplit(['/', '\\']).next()?.to_lowercase();
+    let mut normalized = basename.as_str();
+    for suffix in [".cmd", ".exe", ".bat", ".ps1"] {
+        if let Some(stem) = normalized.strip_suffix(suffix) {
+            normalized = stem;
+            break;
+        }
+    }
+    if normalized == "deepseek-harness" {
+        normalized = "dsh-tui";
+    }
+    if normalized.is_empty() {
+        return None;
+    }
+    CLI_PRESETS
+        .iter()
+        .find(|preset| preset.id == normalized || preset.command == normalized)
+}

@@ -1,0 +1,1581 @@
+//! Demand-driven DirectWrite terminal canvas. The PTY owns no GUI objects.
+use super::{
+    OpenEmbeddedTerminal,
+    agent_monitor::{AgentStatus, HookPayload, TabAgentTelemetry},
+    grid::*,
+};
+use crate::ui::{
+    components::{ButtonStyle, button, icon_button},
+    icons::{Icon, icon},
+    theme::{TerminalColors, Theme},
+};
+use cm_terminal::{CellSnapshot, RenderSnapshot, SessionState, TerminalSession};
+use gpui::{
+    App, Bounds, ClipboardItem, ContentMask, Context, CursorStyle, ElementInputHandler,
+    EntityInputHandler, EventEmitter, FocusHandle, Focusable, Font, FontFallbacks, FontFeatures,
+    Hsla, KeyBinding, Modifiers, MouseButton, Pixels, Point, SharedString, TextRun, UTF16Selection,
+    UnderlineStyle, Window, actions, anchored, canvas, deferred, div, fill, font, point,
+    prelude::*, px, size,
+};
+use std::{
+    ops::Range,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::{Duration, Instant},
+};
+
+#[derive(Clone, Debug)]
+pub(super) enum TerminalEvent {
+    Changed,
+    Focused,
+    Copied,
+    LinkOpened(String),
+    Command(&'static str),
+}
+
+#[derive(Clone, Debug, PartialEq, gpui::Action)]
+#[action(namespace = terminal, no_json)]
+struct SendKey {
+    key: String,
+    control: bool,
+    alt: bool,
+    shift: bool,
+}
+actions!(terminal, [Copy, Paste]);
+
+pub(super) fn bind_keys(cx: &mut App) {
+    let mut bindings = Vec::new();
+    for key in [
+        "enter",
+        "tab",
+        "backspace",
+        "escape",
+        "up",
+        "down",
+        "left",
+        "right",
+        "home",
+        "end",
+        "pageup",
+        "pagedown",
+        "insert",
+        "delete",
+        "f1",
+        "f2",
+        "f3",
+        "f4",
+        "f5",
+        "f6",
+        "f7",
+        "f8",
+        "f9",
+        "f10",
+        "f11",
+        "f12",
+    ] {
+        for (prefix, control, alt, shift) in [
+            ("", false, false, false),
+            ("shift-", false, false, true),
+            ("ctrl-", true, false, false),
+            ("ctrl-shift-", true, false, true),
+            ("alt-", false, true, false),
+        ] {
+            // These two shortcuts rotate tabs at workspace scope.
+            if (key == "left" || key == "right") && alt {
+                continue;
+            }
+            if key == "tab" && control {
+                continue;
+            }
+            bindings.push(KeyBinding::new(
+                &format!("{prefix}{key}"),
+                SendKey {
+                    key: key.into(),
+                    control,
+                    alt,
+                    shift,
+                },
+                Some("Terminal"),
+            ));
+        }
+    }
+    for letter in b'a'..=b'z' {
+        if b"pbw".contains(&letter) {
+            continue;
+        }
+        let key = (letter as char).to_string();
+        bindings.push(KeyBinding::new(
+            &format!("ctrl-{key}"),
+            SendKey {
+                key,
+                control: true,
+                alt: false,
+                shift: false,
+            },
+            Some("Terminal"),
+        ));
+    }
+    for key in ["space", "[", "]", "_"] {
+        bindings.push(KeyBinding::new(
+            &format!("ctrl-{key}"),
+            SendKey {
+                key: key.into(),
+                control: true,
+                alt: false,
+                shift: false,
+            },
+            Some("Terminal"),
+        ));
+    }
+    bindings.push(KeyBinding::new("ctrl-shift-c", Copy, Some("Terminal")));
+    bindings.push(KeyBinding::new("ctrl-shift-v", Paste, Some("Terminal")));
+    cx.bind_keys(bindings);
+}
+
+#[derive(Default, Debug)]
+struct Composition {
+    text: String,
+    selected: Range<usize>,
+}
+impl Composition {
+    fn byte(text: &str, offset: usize) -> usize {
+        let mut utf16 = 0;
+        for (byte, ch) in text.char_indices() {
+            if utf16 + ch.len_utf16() > offset {
+                return byte;
+            }
+            utf16 += ch.len_utf16();
+        }
+        text.len()
+    }
+    fn replace(&mut self, range: Option<Range<usize>>, text: &str, selected: Option<Range<usize>>) {
+        let range = range.unwrap_or(0..self.text.encode_utf16().count());
+        let start = Self::byte(&self.text, range.start);
+        let end = Self::byte(&self.text, range.end).max(start);
+        let base = self.text[..start].encode_utf16().count();
+        self.text.replace_range(start..end, text);
+        let len = text.encode_utf16().count();
+        self.selected = selected
+            .map(|r| base + r.start.min(len)..base + r.end.min(len))
+            .unwrap_or(base + len..base + len);
+    }
+}
+
+pub(super) struct TerminalView {
+    pub focus: FocusHandle,
+    pub request: OpenEmbeddedTerminal,
+    pub session: Option<TerminalSession>,
+    pub title: Option<String>,
+    pub state: SessionState,
+    pub error: Option<String>,
+    pub theme: Theme,
+    pub term_colors: TerminalColors,
+    pub font_family: String,
+    pub font_size: f32,
+    pub line_height: f32,
+    pub cursor_style: String,
+    pub transparent_bg: bool,
+    pub copy_on_select: bool,
+    pub agent: TabAgentTelemetry,
+    pub is_active_tab: bool,
+    pub search_matches: Vec<(i32, usize, usize)>,
+    pub search_index: usize,
+    hovered_link: Option<(i32, usize, usize)>,
+    composition: Composition,
+    bounds: Option<Bounds<Pixels>>,
+    cursor_bounds: Option<Bounds<Pixels>>,
+    metrics: GridMetrics,
+    spawned_size: (u16, u16),
+    synced_size: Option<(u16, u16)>,
+    display_offset: usize,
+    selecting: Option<(i32, usize)>,
+    menu: Option<Point<Pixels>>,
+    wheel_remainder: f32,
+    pub frames: u64,
+    pub wakeups: u64,
+    cancelled: Arc<AtomicBool>,
+}
+impl EventEmitter<TerminalEvent> for TerminalView {}
+
+impl TerminalView {
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        request: OpenEmbeddedTerminal,
+        theme: Theme,
+        term_colors: TerminalColors,
+        family: String,
+        font_size: f32,
+        line_height: f32,
+        cursor_style: String,
+        transparent_bg: bool,
+        copy_on_select: bool,
+        initial_cols: u16,
+        initial_rows: u16,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let spawn_cols = initial_cols.clamp(40, 400);
+        let spawn_rows = initial_rows.clamp(12, 160);
+        let (sender, receiver) = async_channel::bounded(1);
+        let wake = Arc::new(move || {
+            let _ = sender.try_send(());
+        });
+        let spec = request.spec.clone();
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let cancellation = cancelled.clone();
+        let fg_rgb = term_colors.fg_rgb;
+        let bg_rgb = term_colors.bg_rgb;
+        let worker = cx.background_executor().spawn(async move {
+            if cancellation.load(Ordering::Acquire) {
+                return Err("terminal closed".into());
+            }
+            let session = TerminalSession::spawn_with_scrollback(
+                spec,
+                spawn_cols,
+                spawn_rows,
+                10_000,
+                Some(wake),
+            )?;
+            session.set_theme_colors(fg_rgb, bg_rgb);
+            if cancellation.load(Ordering::Acquire) {
+                return Err("terminal closed".into());
+            }
+            Ok(session)
+        });
+        cx.spawn(async move |this, cx| {
+            let session = worker.await;
+            let _ = this.update(cx, |this, cx| {
+                if this.cancelled.load(Ordering::Acquire) {
+                    return;
+                }
+                match session {
+                    Ok(session) => {
+                        session.set_theme_colors(this.term_colors.fg_rgb, this.term_colors.bg_rgb);
+                        if this.bounds.is_some() {
+                            session.set_cell_size(
+                                this.metrics.width.round() as u16,
+                                this.metrics.height.round() as u16,
+                            );
+                            let measured = (this.metrics.columns, this.metrics.rows);
+                            if measured != this.spawned_size
+                                && matches!(session.state(), SessionState::Running)
+                            {
+                                let _ = session.resize(measured.0, measured.1);
+                            }
+                            this.synced_size = Some(measured);
+                        }
+                        this.state = session.state();
+                        this.title = session.title();
+                        this.session = Some(session);
+                    }
+                    Err(error) => {
+                        this.error = Some(error);
+                        this.state = SessionState::Exited(None);
+                    }
+                }
+                cx.emit(TerminalEvent::Changed);
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.spawn(async move |this, cx| {
+            while receiver.recv().await.is_ok() {
+                cx.background_executor()
+                    .timer(Duration::from_millis(12))
+                    .await;
+                while receiver.try_recv().is_ok() {}
+                if this
+                    .update(cx, |this, cx| {
+                        this.wakeups += 1;
+                        this.refresh_agent_telemetry(cx);
+                        cx.notify();
+                    })
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        })
+        .detach();
+        // Lightweight quiet-state settle check (1.5s) so background AI turns smoothly mark Done.
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(1500))
+                    .await;
+                let keep_going = this
+                    .update(cx, |this, cx| {
+                        if this.cancelled.load(Ordering::Acquire) {
+                            return false;
+                        }
+                        if matches!(this.agent.status, AgentStatus::Running)
+                            || this.agent.active_subagents() > 0
+                        {
+                            this.refresh_agent_telemetry(cx);
+                        }
+                        true
+                    })
+                    .unwrap_or(false);
+                if !keep_going {
+                    break;
+                }
+            }
+        })
+        .detach();
+        Self {
+            focus: cx.focus_handle(),
+            request,
+            session: None,
+            title: None,
+            state: SessionState::Running,
+            error: None,
+            theme,
+            term_colors,
+            font_family: family,
+            font_size,
+            line_height,
+            cursor_style,
+            transparent_bg,
+            copy_on_select,
+            agent: TabAgentTelemetry::default(),
+            is_active_tab: true,
+            search_matches: Vec::new(),
+            search_index: 0,
+            hovered_link: None,
+            composition: Composition::default(),
+            bounds: None,
+            cursor_bounds: None,
+            metrics: GridMetrics::new(
+                spawn_cols as f32 * 8.,
+                spawn_rows as f32 * 18.,
+                8.,
+                18.,
+            ),
+            spawned_size: (spawn_cols, spawn_rows),
+            synced_size: None,
+            display_offset: 0,
+            selecting: None,
+            menu: None,
+            wheel_remainder: 0.,
+            frames: 0,
+            wakeups: 0,
+            cancelled,
+        }
+    }
+
+    pub fn grid_dimensions(&self) -> (u16, u16) {
+        (self.metrics.columns, self.metrics.rows)
+    }
+
+    pub fn apply_hook(&mut self, payload: &HookPayload, cx: &mut Context<Self>) {
+        self.agent.apply_hook(payload, self.is_active_tab);
+        cx.emit(TerminalEvent::Changed);
+        cx.notify();
+    }
+
+    pub fn sync_theme_colors(&self) {
+        if let Some(session) = &self.session {
+            session.set_theme_colors(self.term_colors.fg_rgb, self.term_colors.bg_rgb);
+        }
+    }
+
+    pub fn set_search_query(&mut self, query: &str, cx: &mut Context<Self>) {
+        self.search_matches = self
+            .session
+            .as_ref()
+            .map(|s| s.search_matches(query))
+            .unwrap_or_default();
+        self.search_index = self.search_matches.len().saturating_sub(1);
+        if let (Some(session), Some(&(line, _, _))) =
+            (&self.session, self.search_matches.get(self.search_index))
+        {
+            let _ = session.scroll_to_line(line);
+        }
+        cx.notify();
+    }
+
+    pub fn step_search(&mut self, delta: i32, cx: &mut Context<Self>) {
+        if self.search_matches.is_empty() {
+            return;
+        }
+        let len = self.search_matches.len() as i32;
+        self.search_index = (self.search_index as i32 + delta).rem_euclid(len) as usize;
+        if let (Some(session), Some(&(line, _, _))) =
+            (&self.session, self.search_matches.get(self.search_index))
+        {
+            let _ = session.scroll_to_line(line);
+        }
+        cx.notify();
+    }
+
+    pub fn clear_search(&mut self, cx: &mut Context<Self>) {
+        if !self.search_matches.is_empty() {
+            self.search_matches.clear();
+            self.search_index = 0;
+            cx.notify();
+        }
+    }
+
+    pub fn scroll_to_line(&mut self, line: i32, cx: &mut Context<Self>) {
+        if let Some(session) = &self.session {
+            let _ = session.scroll_to_line(line);
+            cx.notify();
+        }
+    }
+
+    pub fn scroll_to_bottom(&mut self, cx: &mut Context<Self>) {
+        if let Some(session) = &self.session {
+            let _ = session.scroll_to_bottom();
+            self.display_offset = 0;
+            cx.notify();
+        }
+    }
+
+    fn detect_link_at(&self, cell: (i32, usize)) -> Option<(String, usize, usize)> {
+        let session = self.session.as_ref()?;
+        let line_cells = session.line_text_with_cols(cell.0);
+        detect_link_in_line(&line_cells, cell.1, self.request.spec.cwd.as_deref())
+    }
+
+    fn open_link_target(&self, target: &str) -> Result<String, String> {
+        if target.starts_with("http://") || target.starts_with("https://") {
+            #[cfg(windows)]
+            {
+                use std::os::windows::process::CommandExt;
+                std::process::Command::new("cmd.exe")
+                    .args(["/D", "/C", "start", "", target])
+                    .creation_flags(0x0800_0000)
+                    .spawn()
+                    .map_err(|e| e.to_string())?;
+            }
+            return Ok(format!("已在浏览器打开 {target}"));
+        }
+        let path = std::path::PathBuf::from(target);
+        if path.is_dir() {
+            cm_pty::external::open_in_explorer(&path)?;
+            return Ok(format!("已打开目录 {}", path.display()));
+        }
+        if path.is_file() {
+            #[cfg(windows)]
+            {
+                use std::os::windows::process::CommandExt;
+                std::process::Command::new("cmd.exe")
+                    .args(["/D", "/C", "start", "", &path.to_string_lossy()])
+                    .creation_flags(0x0800_0000)
+                    .spawn()
+                    .map_err(|e| e.to_string())?;
+            }
+            return Ok(format!("已打开文件 {}", path.display()));
+        }
+        Err(format!("路径不存在：{target}"))
+    }
+
+    fn refresh_agent_telemetry(&mut self, cx: &mut Context<Self>) {
+        let Some(session) = &self.session else {
+            return;
+        };
+        let state = session.state();
+        let title = session.title();
+        let prev_status = self.agent.status;
+        let prev_subs = self.agent.active_subagents();
+        let activity = session.activity();
+        let lines = session.visible_lines();
+        self.agent.update_from_terminal(
+            state,
+            title.as_deref(),
+            activity,
+            &lines,
+            self.is_active_tab,
+            Instant::now(),
+        );
+        let changed = self.state != state
+            || self.title != title
+            || self.agent.status != prev_status
+            || self.agent.active_subagents() != prev_subs;
+        self.state = state;
+        self.title = title;
+        if changed {
+            cx.emit(TerminalEvent::Changed);
+        }
+    }
+    pub fn shutdown(&mut self) {
+        self.cancelled.store(true, Ordering::Release);
+        self.session.take();
+        self.state = SessionState::Exited(None);
+    }
+    pub fn running(&self) -> bool {
+        matches!(self.state, SessionState::Running)
+    }
+    fn write(&mut self, bytes: &[u8], cx: &mut Context<Self>) {
+        if let Some(session) = &self.session {
+            let _ = session.scroll_to_bottom();
+            let _ = session.clear_selection();
+            if let Err(error) = session.write_bytes(bytes) {
+                self.error = Some(error);
+            }
+        }
+        cx.notify();
+    }
+    fn send_key(&mut self, key: &SendKey, _: &mut Window, cx: &mut Context<Self>) {
+        if !self.composition.text.is_empty() {
+            cx.propagate();
+            return;
+        }
+        if key.control
+            && key.key == "c"
+            && self
+                .session
+                .as_ref()
+                .and_then(|s| s.selected_text())
+                .is_some_and(|s| !s.is_empty())
+        {
+            self.copy(cx);
+            return;
+        }
+        if key.control && key.key == "v" {
+            self.paste(cx);
+            return;
+        }
+        if key.key == "enter" && !key.control && !key.alt && !key.shift {
+            if let Some(session) = &self.session {
+                let (line, text) = session.cursor_anchor();
+                self.agent.record_user_prompt(&text, Some(line));
+            }
+        }
+        let app_cursor = self.session.as_ref().is_some_and(|s| s.modes().app_cursor);
+        if let Some(bytes) = encode_key(
+            &key.key,
+            KeyModifiers {
+                control: key.control,
+                alt: key.alt,
+                shift: key.shift,
+            },
+            app_cursor,
+        ) {
+            self.write(&bytes, cx);
+        }
+        cx.stop_propagation();
+    }
+    pub fn copy(&mut self, cx: &mut Context<Self>) {
+        if let Some(text) = self
+            .session
+            .as_ref()
+            .and_then(|s| s.selected_text())
+            .filter(|s| !s.is_empty())
+        {
+            cx.write_to_clipboard(ClipboardItem::new_string(text));
+        }
+    }
+    pub fn paste(&mut self, cx: &mut Context<Self>) {
+        if let Some(text) = cx.read_from_clipboard().and_then(|c| c.text()) {
+            if let Some(session) = &self.session {
+                let _ = session.clear_selection();
+                let _ = session.scroll_to_bottom();
+                if let Err(error) = session.paste_text(&text) {
+                    self.error = Some(error);
+                }
+            }
+            cx.notify();
+        }
+    }
+    fn cell(&self, position: Point<Pixels>) -> (i32, usize) {
+        let origin = self.bounds.map(|b| b.origin).unwrap_or_default();
+        let (column, row) = self.metrics.clamped_cell(
+            f32::from(position.x - origin.x),
+            f32::from(position.y - origin.y),
+        );
+        (row as i32 - self.display_offset as i32, column)
+    }
+    fn mouse(
+        &self,
+        position: Point<Pixels>,
+        button: u8,
+        release: bool,
+        modifiers: Modifiers,
+    ) -> bool {
+        let Some(session) = &self.session else {
+            return false;
+        };
+        let modes = session.modes();
+        if !modes.mouse_reporting || modifiers.shift {
+            return false;
+        }
+        let (line, column) = self.cell(position);
+        let bytes = mouse_sequence(
+            button,
+            column,
+            (line + self.display_offset as i32).max(0) as usize,
+            release,
+            modes.sgr_mouse,
+            key_modifiers(modifiers),
+        );
+        let _ = session.write_bytes(&bytes);
+        true
+    }
+    fn terminal_font(&self) -> Font {
+        Font {
+            fallbacks: Some(FontFallbacks::from_fonts(vec![
+                "Cascadia Mono".into(),
+                "Consolas".into(),
+                "Microsoft YaHei UI".into(),
+                "Segoe UI Emoji".into(),
+            ])),
+            features: FontFeatures(Arc::new(vec![("calt".into(), 0), ("liga".into(), 0)])),
+            ..font(self.font_family.clone())
+        }
+    }
+    fn paint_grid(&mut self, bounds: Bounds<Pixels>, window: &mut Window, cx: &mut Context<Self>) {
+        let font = self.terminal_font();
+        let font_size = px(self.font_size);
+        let ts = window.text_system();
+        let font_id = ts.resolve_font(&font);
+        let width = ts
+            .advance(font_id, font_size, 'M')
+            .map(|s| f32::from(s.width))
+            .unwrap_or(self.font_size * 0.6);
+        let raw_line_height =
+            f32::from(ts.ascent(font_id, font_size) + ts.descent(font_id, font_size))
+                .max(self.font_size);
+        let height = (raw_line_height * self.line_height.clamp(1.0, 2.2))
+            .ceil()
+            .max(self.font_size + 2.);
+        let metrics = GridMetrics::new(
+            f32::from(bounds.size.width) - 24.,
+            f32::from(bounds.size.height) - 18.,
+            width,
+            height,
+        );
+        let grid_bounds = Bounds::new(
+            bounds.origin + point(px(10.), px(9.)),
+            size(
+                (bounds.size.width - px(24.)).max(px(1.)),
+                (bounds.size.height - px(18.)).max(px(1.)),
+            ),
+        );
+        self.bounds = Some(grid_bounds);
+        if !self.transparent_bg {
+            window.paint_quad(fill(bounds, self.term_colors.bg));
+        }
+        self.metrics = metrics;
+        if let Some(session) = &self.session {
+            let target = (metrics.columns, metrics.rows);
+            let current = self.synced_size.unwrap_or(self.spawned_size);
+            if target != current || self.synced_size.is_none() {
+                session.set_cell_size(width.round() as u16, height.round() as u16);
+                if target != current && matches!(session.state(), SessionState::Running) {
+                    let _ = session.resize(metrics.columns, metrics.rows);
+                }
+                self.synced_size = Some(target);
+            }
+        }
+        let Some(snapshot) = self.session.as_ref().and_then(|s| s.snapshot().ok()) else {
+            return;
+        };
+        self.display_offset = snapshot.display_offset;
+        self.frames += 1;
+        let cw = px(metrics.width);
+        let ch = px(metrics.height);
+        let focused = self.focus.is_focused(window);
+        window.with_content_mask(
+            Some(ContentMask {
+                bounds: grid_bounds,
+            }),
+            |window| {
+                for (row, cells) in snapshot.cells.iter().enumerate() {
+                    let y = grid_bounds.top() + ch * row as f32;
+                    for bg in background_runs(cells) {
+                        if bg.color.is_some() || bg.ansi.is_some() || bg.inverse {
+                            let bg_color = resolve_cell_color(
+                                bg.ansi,
+                                bg.color,
+                                &self.term_colors.ansi,
+                                if bg.inverse {
+                                    self.term_colors.fg
+                                } else {
+                                    self.term_colors.bg
+                                },
+                            );
+                            window.paint_quad(fill(
+                                Bounds::new(
+                                    point(grid_bounds.left() + cw * bg.start as f32, y),
+                                    size(cw * (bg.end - bg.start) as f32, ch),
+                                ),
+                                bg_color,
+                            ));
+                        }
+                    }
+                    if !self.search_matches.is_empty() {
+                        let line = row as i32 - snapshot.display_offset as i32;
+                        for (idx, &(match_line, start_col, span)) in
+                            self.search_matches.iter().enumerate()
+                        {
+                            if match_line == line {
+                                let highlight: Hsla = gpui::rgb(0xf59e0b).into();
+                                let alpha = if idx == self.search_index { 0.56 } else { 0.24 };
+                                window.paint_quad(fill(
+                                    Bounds::new(
+                                        point(
+                                            grid_bounds.left() + cw * start_col as f32,
+                                            y,
+                                        ),
+                                        size(cw * span as f32, ch),
+                                    ),
+                                    highlight.opacity(alpha),
+                                ));
+                            }
+                        }
+                    }
+                    if let Some(selection) = snapshot.selection_range {
+                        let line = row as i32 - snapshot.display_offset as i32;
+                        if line >= selection.start_line && line <= selection.end_line {
+                            let start = if selection.block || line == selection.start_line {
+                                selection.start_column
+                            } else {
+                                0
+                            };
+                            let end = if selection.block || line == selection.end_line {
+                                selection.end_column + 1
+                            } else {
+                                cells.len()
+                            };
+                            window.paint_quad(fill(
+                                Bounds::new(
+                                    point(grid_bounds.left() + cw * start as f32, y),
+                                    size(cw * end.saturating_sub(start) as f32, ch),
+                                ),
+                                self.theme.accent.opacity(0.32),
+                            ));
+                        }
+                    }
+                    for run in text_runs(cells) {
+                        let cell = &cells[run.start];
+                        let mut run_font = font.clone();
+                        if cell.bold {
+                            run_font = run_font.bold();
+                        }
+                        if cell.italic {
+                            run_font = run_font.italic();
+                        }
+                        let fg_ansi = if cell.inverse {
+                            cell.bg_ansi
+                        } else {
+                            cell.fg_ansi
+                        };
+                        let fg = resolve_cell_color(
+                            fg_ansi,
+                            colors(cell).0,
+                            &self.term_colors.ansi,
+                            if cell.inverse {
+                                self.term_colors.bg
+                            } else {
+                                self.term_colors.fg
+                            },
+                        );
+                        let text: SharedString = run.text.into();
+                        let style = TextRun {
+                            len: text.len(),
+                            font: run_font,
+                            color: fg,
+                            background_color: None,
+                            underline: cell.underline.then_some(UnderlineStyle {
+                                color: Some(fg),
+                                thickness: px(1.),
+                                wavy: false,
+                            }),
+                            strikethrough: None,
+                        };
+                        let mut line =
+                            window
+                                .text_system()
+                                .shape_line(text, font_size, &[style], None);
+                        // DirectWrite fallback widths vary. Align glyph clusters to the ANSI cell grid,
+                        // keeping combining glyph offsets within their cluster and CJK at two cells.
+                        let mut shaped_runs = line.runs.clone();
+                        for shaped in &mut shaped_runs {
+                            let mut cluster: Option<(usize, Pixels)> = None;
+                            for glyph in &mut shaped.glyphs {
+                                let original = glyph.position.x;
+                                let index = glyph.index;
+                                let slot = run
+                                    .positions
+                                    .partition_point(|(byte, _)| *byte <= index)
+                                    .saturating_sub(1);
+                                let target = cw * run.positions[slot].1 as f32;
+                                let origin = match cluster {
+                                    Some((i, x)) if i == index => x,
+                                    _ => {
+                                        cluster = Some((index, original));
+                                        original
+                                    }
+                                };
+                                glyph.position.x = target + original - origin;
+                            }
+                        }
+                        *line = Arc::new(gpui::LineLayout {
+                            font_size: line.font_size,
+                            width: cw * run.columns as f32,
+                            ascent: line.ascent,
+                            descent: line.descent,
+                            runs: shaped_runs,
+                            len: line.len(),
+                        });
+                        let _ = line.paint(
+                            point(grid_bounds.left() + cw * run.start as f32, y),
+                            ch,
+                            window,
+                            cx,
+                        );
+                    }
+                    if let Some((link_line, start_col, span)) = self.hovered_link {
+                        let line = row as i32 - snapshot.display_offset as i32;
+                        if link_line == line {
+                            window.paint_quad(fill(
+                                Bounds::new(
+                                    point(
+                                        grid_bounds.left() + cw * start_col as f32,
+                                        y + ch - px(1.5),
+                                    ),
+                                    size(cw * span as f32, px(1.5)),
+                                ),
+                                self.theme.accent,
+                            ));
+                        }
+                    }
+                }
+                let cursor = snapshot.cursor;
+                let cursor_bounds = Bounds::new(
+                    point(
+                        grid_bounds.left() + cw * cursor.column as f32,
+                        grid_bounds.top() + ch * cursor.line as f32,
+                    ),
+                    size(cw, ch),
+                );
+                self.cursor_bounds = Some(cursor_bounds);
+                if cursor.visible && cursor.line >= 0 && cursor.line < metrics.rows as i32 {
+                    if !self.composition.text.is_empty() {
+                        let text: SharedString = self.composition.text.clone().into();
+                        window.paint_quad(fill(
+                            Bounds::new(
+                                cursor_bounds.origin,
+                                size(cw * text.chars().count().max(1) as f32, ch),
+                            ),
+                            self.theme.pane,
+                        ));
+                        let style = TextRun {
+                            len: text.len(),
+                            font: font.clone(),
+                            color: self.theme.text,
+                            background_color: None,
+                            underline: Some(UnderlineStyle {
+                                color: Some(self.theme.accent),
+                                thickness: px(1.),
+                                wavy: false,
+                            }),
+                            strikethrough: None,
+                        };
+                        let line = window
+                            .text_system()
+                            .shape_line(text, font_size, &[style], None);
+                        let _ = line.paint(cursor_bounds.origin, ch, window, cx);
+                    } else if focused {
+                        use cm_terminal::session::CursorShape;
+                        let mut rect = cursor_bounds;
+                        let effective_shape = match cursor.shape {
+                            CursorShape::Block => match self.cursor_style.as_str() {
+                                "beam" => CursorShape::Beam,
+                                "underline" => CursorShape::Underline,
+                                _ => CursorShape::Block,
+                            },
+                            other => other,
+                        };
+                        match effective_shape {
+                            CursorShape::Beam => rect.size.width = px(2.),
+                            CursorShape::Underline => {
+                                rect.origin.y += ch - px(2.);
+                                rect.size.height = px(2.);
+                            }
+                            CursorShape::Hidden => rect.size.width = px(0.),
+                            _ => {}
+                        }
+                        window.paint_quad(fill(rect, self.term_colors.cursor.opacity(0.78)));
+                    } else {
+                        for rect in [
+                            Bounds::new(cursor_bounds.origin, size(cw, px(1.))),
+                            Bounds::new(
+                                point(cursor_bounds.left(), cursor_bounds.bottom() - px(1.)),
+                                size(cw, px(1.)),
+                            ),
+                            Bounds::new(cursor_bounds.origin, size(px(1.), ch)),
+                            Bounds::new(
+                                point(cursor_bounds.right() - px(1.), cursor_bounds.top()),
+                                size(px(1.), ch),
+                            ),
+                        ] {
+                            window.paint_quad(fill(rect, self.theme.muted));
+                        }
+                    }
+                }
+            },
+        );
+        if snapshot.scrollback_lines > 0 {
+            paint_scrollbar(&snapshot, bounds, window, self.theme.muted);
+        }
+    }
+}
+
+fn key_modifiers(m: Modifiers) -> KeyModifiers {
+    KeyModifiers {
+        control: m.control,
+        alt: m.alt,
+        shift: m.shift,
+    }
+}
+fn resolve_cell_color(
+    ansi: Option<u8>,
+    c: Option<cm_terminal::ColorSnapshot>,
+    palette: &[Hsla; 16],
+    fallback: Hsla,
+) -> Hsla {
+    if let Some(idx) = ansi.filter(|i| (*i as usize) < 16) {
+        return palette[idx as usize];
+    }
+    c.map(|c| gpui::rgb(((c.r as u32) << 16) | ((c.g as u32) << 8) | c.b as u32).into())
+        .unwrap_or(fallback)
+}
+struct GridTextRun {
+    start: usize,
+    columns: usize,
+    text: String,
+    positions: Vec<(usize, usize)>,
+}
+fn text_runs(cells: &[CellSnapshot]) -> Vec<GridTextRun> {
+    let mut runs: Vec<GridTextRun> = Vec::new();
+    let mut previous: Option<&CellSnapshot> = None;
+    for (column, cell) in cells.iter().enumerate() {
+        if cell.wide_char_spacer {
+            continue;
+        }
+        let same = previous.is_some_and(|p| {
+            p.foreground == cell.foreground
+                && p.background == cell.background
+                && p.fg_ansi == cell.fg_ansi
+                && p.bg_ansi == cell.bg_ansi
+                && p.bold == cell.bold
+                && p.italic == cell.italic
+                && p.underline == cell.underline
+                && p.inverse == cell.inverse
+        });
+        if !same || runs.is_empty() {
+            runs.push(GridTextRun {
+                start: column,
+                columns: 0,
+                text: String::new(),
+                positions: vec![],
+            });
+        }
+        let run = runs.last_mut().unwrap();
+        run.positions.push((run.text.len(), column - run.start));
+        run.text.push(cell.character);
+        run.text.extend(&cell.combining);
+        run.columns = column - run.start + if cell.wide { 2 } else { 1 };
+        previous = Some(cell);
+    }
+    runs
+}
+fn paint_scrollbar(
+    snapshot: &RenderSnapshot,
+    bounds: Bounds<Pixels>,
+    window: &mut Window,
+    color: Hsla,
+) {
+    let track_top = bounds.top() + px(6.);
+    let track_height = (bounds.size.height - px(12.)).max(px(1.));
+    let total = snapshot.rows + snapshot.scrollback_lines;
+    let height = (track_height * (snapshot.rows as f32 / total as f32)).max(px(16.));
+    let y = (track_height - height)
+        * (1. - snapshot.display_offset as f32 / snapshot.scrollback_lines as f32);
+    window.paint_quad(fill(
+        Bounds::new(
+            point(bounds.right() - px(6.), track_top + y),
+            size(px(3.), height),
+        ),
+        color.opacity(0.42),
+    ));
+}
+
+impl Focusable for TerminalView {
+    fn focus_handle(&self, _: &App) -> FocusHandle {
+        self.focus.clone()
+    }
+}
+impl EntityInputHandler for TerminalView {
+    fn text_for_range(
+        &mut self,
+        range: Range<usize>,
+        actual: &mut Option<Range<usize>>,
+        _: &mut Window,
+        _: &mut Context<Self>,
+    ) -> Option<String> {
+        let start = Composition::byte(&self.composition.text, range.start);
+        let end = Composition::byte(&self.composition.text, range.end).max(start);
+        *actual = Some(
+            self.composition.text[..start].encode_utf16().count()
+                ..self.composition.text[..end].encode_utf16().count(),
+        );
+        Some(self.composition.text[start..end].into())
+    }
+    fn selected_text_range(
+        &mut self,
+        _: bool,
+        _: &mut Window,
+        _: &mut Context<Self>,
+    ) -> Option<UTF16Selection> {
+        Some(UTF16Selection {
+            range: self.composition.selected.clone(),
+            reversed: false,
+        })
+    }
+    fn marked_text_range(&self, _: &mut Window, _: &mut Context<Self>) -> Option<Range<usize>> {
+        (!self.composition.text.is_empty())
+            .then_some(0..self.composition.text.encode_utf16().count())
+    }
+    fn unmark_text(&mut self, _: &mut Window, cx: &mut Context<Self>) {
+        self.composition = Composition::default();
+        cx.notify();
+    }
+    fn replace_text_in_range(
+        &mut self,
+        _: Option<Range<usize>>,
+        text: &str,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.composition = Composition::default();
+        self.write(text.as_bytes(), cx);
+    }
+    fn replace_and_mark_text_in_range(
+        &mut self,
+        range: Option<Range<usize>>,
+        text: &str,
+        selected: Option<Range<usize>>,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.composition.replace(range, text, selected);
+        cx.notify();
+    }
+    fn bounds_for_range(
+        &mut self,
+        _: Range<usize>,
+        _: Bounds<Pixels>,
+        _: &mut Window,
+        _: &mut Context<Self>,
+    ) -> Option<Bounds<Pixels>> {
+        self.cursor_bounds
+    }
+    fn character_index_for_point(
+        &mut self,
+        _: Point<Pixels>,
+        _: &mut Window,
+        _: &mut Context<Self>,
+    ) -> Option<usize> {
+        Some(self.composition.selected.end)
+    }
+}
+
+impl Render for TerminalView {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let entity = cx.entity();
+        let input_entity = entity.clone();
+        let t = self.theme;
+        let status = match self.state {
+            SessionState::Running => None,
+            SessionState::Exited(code) => Some(format!(
+                "进程已退出 (code {})",
+                code.map(|c| c.to_string()).unwrap_or_else(|| "-".into())
+            )),
+        };
+        let menu = self.menu.map(|position| {
+            let mut entries = div()
+                .w(px(210.))
+                .p(px(5.))
+                .bg(t.surface)
+                .border_1()
+                .border_color(t.border_strong)
+                .rounded(px(9.))
+                .shadow_lg()
+                .occlude();
+            for (command, label, mark) in [
+                ("copy", "复制  Ctrl+Shift+C", Icon::Copy),
+                ("paste", "粘贴  Ctrl+Shift+V", Icon::Edit),
+                ("clear", "清屏", Icon::Trash),
+                ("restart", "重新启动终端", Icon::RotateCw),
+                ("external", "在外部终端打开", Icon::ExternalLink),
+            ] {
+                entries = entries.child(
+                    button(
+                        format!("terminal-menu-{command}"),
+                        "",
+                        ButtonStyle::Ghost,
+                        t,
+                    )
+                    .w_full()
+                    .justify_start()
+                    .text_color(t.text_secondary)
+                    .child(icon(mark, 13., t.muted))
+                    .child(label)
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.menu = None;
+                        match command {
+                            "copy" => this.copy(cx),
+                            "paste" => this.paste(cx),
+                            "clear" => {
+                                if let Some(session) = &this.session {
+                                    let _ = session.clear_screen();
+                                }
+                            }
+                            _ => cx.emit(TerminalEvent::Command(command)),
+                        }
+                        cx.notify();
+                    })),
+                );
+            }
+            deferred(
+                anchored()
+                    .position(position)
+                    .snap_to_window()
+                    .child(entries),
+            )
+            .with_priority(2)
+            .into_any_element()
+        });
+        div()
+            .id("terminal")
+            .relative()
+            .size_full()
+            .min_w_0()
+            .min_h_0()
+            .flex()
+            .flex_col()
+            .key_context("Terminal")
+            .track_focus(&self.focus)
+            .cursor(if self.hovered_link.is_some() {
+                CursorStyle::PointingHand
+            } else {
+                CursorStyle::IBeam
+            })
+            .overflow_hidden()
+            .on_action(cx.listener(Self::send_key))
+            .on_action(cx.listener(|this, _: &Copy, _, cx| this.copy(cx)))
+            .on_action(cx.listener(|this, _: &Paste, _, cx| this.paste(cx)))
+            .on_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, _, cx| {
+                let key = &event.keystroke;
+                if key.modifiers.alt && !key.modifiers.control {
+                    if let Some(text) = key.key_char.as_ref().filter(|s| !s.is_empty()) {
+                        this.write(format!("\x1b{text}").as_bytes(), cx);
+                        cx.stop_propagation();
+                    }
+                }
+            }))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, event: &gpui::MouseDownEvent, window, cx| {
+                    window.focus(&this.focus);
+                    cx.emit(TerminalEvent::Focused);
+                    this.menu = None;
+                    if !this.mouse(event.position, 0, false, event.modifiers) {
+                        let cell = this.cell(event.position);
+                        if event.modifiers.control {
+                            if let Some((target, _, _)) = this.detect_link_at(cell) {
+                                if let Ok(msg) = this.open_link_target(&target) {
+                                    cx.emit(TerminalEvent::LinkOpened(msg));
+                                }
+                                this.selecting = None;
+                                cx.stop_propagation();
+                                cx.notify();
+                                return;
+                            }
+                        }
+                        if let Some(session) = &this.session {
+                            if event.click_count == 2 {
+                                let _ = session.select_word(cell.0, cell.1);
+                                this.selecting = None;
+                                if this.copy_on_select
+                                    && session
+                                        .selected_text()
+                                        .is_some_and(|s| !s.trim().is_empty())
+                                {
+                                    this.copy(cx);
+                                    cx.emit(TerminalEvent::Copied);
+                                }
+                            } else {
+                                let _ = session.clear_selection();
+                                this.selecting = Some(cell);
+                            }
+                        }
+                    }
+                    cx.notify();
+                }),
+            )
+            .on_mouse_move(cx.listener(|this, event: &gpui::MouseMoveEvent, _, cx| {
+                if !event.dragging() {
+                    this.selecting = None;
+                }
+                let next_hover = if event.modifiers.control && !event.dragging() {
+                    let cell = this.cell(event.position);
+                    this.detect_link_at(cell)
+                        .map(|(_, start, span)| (cell.0, start, span))
+                } else {
+                    None
+                };
+                if this.hovered_link != next_hover {
+                    this.hovered_link = next_hover;
+                    cx.notify();
+                }
+                let modes = this.session.as_ref().map(|s| s.modes()).unwrap_or_default();
+                if modes.mouse_motion || (modes.mouse_drag && event.pressed_button.is_some()) {
+                    let button = match event.pressed_button {
+                        Some(MouseButton::Left) => 32,
+                        Some(MouseButton::Middle) => 33,
+                        Some(MouseButton::Right) => 34,
+                        _ => 35,
+                    };
+                    if this.mouse(event.position, button, false, event.modifiers) {
+                        return;
+                    }
+                }
+                if let Some(start) = this.selecting {
+                    let end = this.cell(event.position);
+                    if let Some(session) = &this.session {
+                        let _ = session.select_cells(start, end);
+                    }
+                    cx.notify();
+                }
+            }))
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|this, event: &gpui::MouseUpEvent, _, cx| {
+                    this.mouse(event.position, 0, true, event.modifiers);
+                    let was_selecting = this.selecting.take().is_some();
+                    if was_selecting && this.copy_on_select {
+                        if let Some(text) = this
+                            .session
+                            .as_ref()
+                            .and_then(|s| s.selected_text())
+                            .filter(|s| !s.is_empty())
+                        {
+                            cx.write_to_clipboard(ClipboardItem::new_string(text));
+                            cx.emit(TerminalEvent::Copied);
+                        }
+                    }
+                    cx.notify();
+                }),
+            )
+            .on_mouse_up_out(
+                MouseButton::Left,
+                cx.listener(|this, _, _, _| {
+                    this.selecting = None;
+                }),
+            )
+            .on_mouse_down(
+                MouseButton::Middle,
+                cx.listener(|this, event: &gpui::MouseDownEvent, _, cx| {
+                    if !this.mouse(event.position, 1, false, event.modifiers) {
+                        this.paste(cx);
+                    }
+                    cx.stop_propagation();
+                }),
+            )
+            .on_mouse_up(
+                MouseButton::Middle,
+                cx.listener(|this, event: &gpui::MouseUpEvent, _, _| {
+                    this.mouse(event.position, 1, true, event.modifiers);
+                }),
+            )
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(|this, event: &gpui::MouseDownEvent, window, cx| {
+                    window.focus(&this.focus);
+                    cx.emit(TerminalEvent::Focused);
+                    if !this.mouse(event.position, 2, false, event.modifiers) {
+                        this.menu = Some(event.position);
+                        cx.notify();
+                    }
+                    cx.stop_propagation();
+                }),
+            )
+            .on_mouse_up(
+                MouseButton::Right,
+                cx.listener(|this, event: &gpui::MouseUpEvent, _, _| {
+                    this.mouse(event.position, 2, true, event.modifiers);
+                }),
+            )
+            .on_scroll_wheel(cx.listener(|this, event: &gpui::ScrollWheelEvent, _, cx| {
+                let delta = event.delta.pixel_delta(px(this.metrics.height));
+                this.wheel_remainder += f32::from(delta.y) / this.metrics.height;
+                let lines = this.wheel_remainder.trunc() as i32;
+                this.wheel_remainder -= lines as f32;
+                if lines == 0 {
+                    return;
+                }
+                if this.mouse(
+                    event.position,
+                    if lines > 0 { 64 } else { 65 },
+                    false,
+                    event.modifiers,
+                ) {
+                    for _ in 1..lines.unsigned_abs().min(32) {
+                        this.mouse(
+                            event.position,
+                            if lines > 0 { 64 } else { 65 },
+                            false,
+                            event.modifiers,
+                        );
+                    }
+                } else if let Some(session) = &this.session {
+                    let _ = session.scroll_display(lines * 3);
+                    cx.notify();
+                }
+                cx.stop_propagation();
+            }))
+            .child(
+                canvas(
+                    |_, _, _| (),
+                    move |bounds, _, window, cx| {
+                        entity.update(cx, |this, cx| this.paint_grid(bounds, window, cx));
+                        let focus = input_entity.read(cx).focus.clone();
+                        if focus.is_focused(window) {
+                            window.handle_input(
+                                &focus,
+                                ElementInputHandler::new(bounds, input_entity),
+                                cx,
+                            );
+                        }
+                    },
+                )
+                .size_full()
+                .flex_1(),
+            )
+            .when_some(self.error.clone(), |s, error| {
+                s.child(
+                    div()
+                        .px(px(10.))
+                        .text_size(px(11.))
+                        .text_color(t.danger)
+                        .child(error),
+                )
+            })
+            .when_some(status, |s, status| {
+                s.child(
+                    div()
+                        .h(px(30.))
+                        .flex_shrink_0()
+                        .px(px(8.))
+                        .flex()
+                        .items_center()
+                        .gap(px(6.))
+                        .bg(t.pane_header)
+                        .border_t_1()
+                        .border_color(t.border_subtle)
+                        .text_size(px(10.))
+                        .text_color(t.muted)
+                        .child(div().flex_1().min_w_0().text_ellipsis().child(status))
+                        .child(
+                            icon_button("restart-exited", Icon::RotateCw, "重新启动", t).on_click(
+                                cx.listener(|_, _, _, cx| {
+                                    cx.emit(TerminalEvent::Command("restart"))
+                                }),
+                            ),
+                        )
+                        .child(icon_button("close-exited", Icon::X, "关闭", t).on_click(
+                            cx.listener(|_, _, _, cx| cx.emit(TerminalEvent::Command("close"))),
+                        )),
+                )
+            })
+            .when(self.display_offset > 0, |s| {
+                s.child(
+                    div()
+                        .id("scroll-to-bottom")
+                        .absolute()
+                        .bottom(px(14.))
+                        .right(px(16.))
+                        .w(px(30.))
+                        .h(px(30.))
+                        .rounded_full()
+                        .bg(t.surface)
+                        .border_1()
+                        .border_color(t.border_strong)
+                        .shadow_md()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .cursor_pointer()
+                        .hover(|h| h.bg(t.surface_hover).border_color(t.accent))
+                        .child(icon(Icon::ArrowDown, 13.5, t.accent))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.scroll_to_bottom(cx);
+                        })),
+                )
+            })
+            .when_some(menu, |s, menu| s.child(menu))
+    }
+}
+
+/// Detect a clickable `http(s)://` URL or existing local file/directory path under `col`.
+fn detect_link_in_line(
+    cells: &[(char, usize, usize)],
+    col: usize,
+    cwd: Option<&std::path::Path>,
+) -> Option<(String, usize, usize)> {
+    if cells.is_empty() {
+        return None;
+    }
+    let idx = cells
+        .iter()
+        .position(|&(_, c, span)| col >= c && col < c + span)?;
+    if cells[idx].0.is_whitespace() {
+        return None;
+    }
+    let is_sep = |ch: char| {
+        ch.is_whitespace() || matches!(ch, '"' | '\'' | '`' | '<' | '>' | '[' | ']' | '{' | '}' | '(' | ')')
+    };
+    if is_sep(cells[idx].0) {
+        return None;
+    }
+    let mut start = idx;
+    while start > 0 && !is_sep(cells[start - 1].0) {
+        start -= 1;
+    }
+    let mut end = idx + 1;
+    while end < cells.len() && !is_sep(cells[end].0) {
+        end += 1;
+    }
+    let mut raw: String = cells[start..end].iter().map(|(ch, _, _)| *ch).collect();
+    while raw.ends_with(['.', ',', ';', ':']) && !raw.ends_with(":\\") && !raw.ends_with(":/") {
+        raw.pop();
+        end = end.saturating_sub(1);
+    }
+    if raw.is_empty() || end <= start {
+        return None;
+    }
+    let start_col = cells[start].1;
+    let last = cells[end - 1];
+    let span = (last.1 + last.2).saturating_sub(start_col).max(1);
+
+    if raw.starts_with("https://") || raw.starts_with("http://") {
+        return Some((raw, start_col, span));
+    }
+
+    // Strip trailing `:line` or `:line:col` suffix for file paths.
+    let stripped = strip_line_col_suffix(&raw);
+    let candidate = std::path::PathBuf::from(stripped);
+    if candidate.is_absolute() && candidate.exists() {
+        return Some((candidate.to_string_lossy().into_owned(), start_col, span));
+    }
+    if let Some(base) = cwd {
+        if stripped.contains(['/', '\\']) || stripped.contains('.') {
+            let joined = base.join(stripped);
+            if joined.exists() {
+                return Some((joined.to_string_lossy().into_owned(), start_col, span));
+            }
+        }
+    }
+    None
+}
+
+fn strip_line_col_suffix(raw: &str) -> &str {
+    // Preserve Windows drive letter prefix like `C:\` or `E:/`
+    let search_from = if raw.len() >= 2 && raw.as_bytes()[1] == b':' {
+        2
+    } else {
+        0
+    };
+    if let Some(pos) = raw[search_from..].find(':') {
+        let split = search_from + pos;
+        let tail = &raw[split + 1..];
+        if !tail.is_empty()
+            && tail
+                .split(':')
+                .all(|part| !part.is_empty() && part.chars().all(|c| c.is_ascii_digit()))
+        {
+            return &raw[..split];
+        }
+    }
+    raw
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn composition_surrogate_ranges_and_replacement_never_split_utf8() {
+        let mut c = Composition::default();
+        c.replace(None, "ni😀", Some(1..4));
+        c.replace(Some(2..4), "好", Some(1..1));
+        assert_eq!(c.text, "ni好");
+        assert_eq!(c.selected, 3..3);
+        c.replace(None, "你好", None);
+        assert_eq!(c.text, "你好");
+        assert_eq!(Composition::byte("😀中", 1), 0);
+    }
+    #[test]
+    fn text_batch_keeps_cjk_two_columns_and_combining_clusters_in_one_run() {
+        let cell = |ch| CellSnapshot {
+            character: ch,
+            combining: vec![],
+            wide: false,
+            foreground: None,
+            background: None,
+            fg_ansi: None,
+            bg_ansi: None,
+            wide_char_spacer: false,
+            bold: false,
+            italic: false,
+            underline: false,
+            inverse: false,
+        };
+        let mut chinese = cell('中');
+        chinese.wide = true;
+        let mut spacer = cell(' ');
+        spacer.wide_char_spacer = true;
+        let mut accent = cell('e');
+        accent.combining.push('\u{301}');
+        let runs = text_runs(&[cell('a'), chinese, spacer, accent]);
+        assert_eq!(runs.len(), 1);
+        assert_eq!(runs[0].text, "a中e\u{301}");
+        assert_eq!(runs[0].columns, 4);
+        assert_eq!(runs[0].positions, [(0, 0), (1, 1), (4, 3)]);
+    }
+
+    #[test]
+    fn detect_link_in_line_matches_urls_and_paths_with_line_numbers() {
+        let to_cells = |s: &str| -> Vec<(char, usize, usize)> {
+            s.chars().enumerate().map(|(i, c)| (c, i, 1)).collect()
+        };
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .and_then(|p| p.parent())
+            .unwrap();
+
+        let url_line = to_cells("See https://github.com/openai/codex, thanks.");
+        let (target, _, _) = detect_link_in_line(&url_line, 10, Some(root)).unwrap();
+        assert_eq!(target, "https://github.com/openai/codex");
+
+        let cargo_toml = root.join("Cargo.toml");
+        let win_str = format!("error at {}:12:4 here", cargo_toml.display());
+        let win_line = to_cells(&win_str);
+        let (target, _, _) = detect_link_in_line(&win_line, 15, Some(root)).unwrap();
+        assert_eq!(target, cargo_toml.to_string_lossy());
+
+        let rel_line = to_cells("check crates/cm-app/src/main.rs:88 now");
+        let (target, _, _) = detect_link_in_line(&rel_line, 12, Some(root)).unwrap();
+        assert_eq!(
+            std::path::PathBuf::from(target),
+            root.join("crates/cm-app/src/main.rs")
+        );
+
+        assert!(detect_link_in_line(&url_line, 1, Some(root)).is_none());
+    }
+}

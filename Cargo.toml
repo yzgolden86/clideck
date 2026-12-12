@@ -1,0 +1,26 @@
+[workspace]
+members = [
+    "crates/cm-core",
+    "crates/cm-pty",
+    "crates/cm-terminal",
+    "crates/cm-app",
+]
+resolver = "3"
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.98"
+publish = false
+
+[workspace.dependencies]
+cm-core = { path = "crates/cm-core" }
+cm-pty = { path = "crates/cm-pty" }
+cm-terminal = { path = "crates/cm-terminal" }
+gpui = { version = "=0.2.2", default-features = false, features = ["windows-manifest"] }
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = "symbols"
+opt-level = "s"

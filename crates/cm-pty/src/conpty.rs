@@ -1,0 +1,477 @@
+//! Native Windows ConPTY process ownership and synchronous I/O.
+
+use crate::shell::PtySpawnSpec;
+use std::io::Write;
+
+#[cfg(windows)]
+mod windows_impl {
+    use super::*;
+    use std::collections::BTreeMap;
+    use std::ffi::c_void;
+    use std::fs::File;
+    use std::mem::{size_of, zeroed};
+    use std::os::windows::io::{FromRawHandle, RawHandle};
+    use std::ptr::{null, null_mut};
+    use windows_sys::Win32::Foundation::{
+        CloseHandle, DuplicateHandle, DUPLICATE_SAME_ACCESS, GetLastError, HANDLE,
+        HANDLE_FLAG_INHERIT, INVALID_HANDLE_VALUE, SetHandleInformation, WAIT_OBJECT_0,
+    };
+    use windows_sys::Win32::Security::SECURITY_ATTRIBUTES;
+    use windows_sys::Win32::System::Console::{
+        COORD, ClosePseudoConsole, CreatePseudoConsole, HPCON, ResizePseudoConsole,
+    };
+    use windows_sys::Win32::System::JobObjects::{
+        AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+        JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
+        SetInformationJobObject, TerminateJobObject,
+    };
+    use windows_sys::Win32::System::Pipes::CreatePipe;
+    use windows_sys::Win32::System::Threading::{
+        CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT, CreateProcessW,
+        DeleteProcThreadAttributeList, EXTENDED_STARTUPINFO_PRESENT, GetExitCodeProcess,
+        InitializeProcThreadAttributeList, PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE,
+        GetCurrentProcess, INFINITE, PROCESS_INFORMATION, ResumeThread, STARTF_USESTDHANDLES,
+        STARTUPINFOEXW, TerminateProcess, UpdateProcThreadAttribute, WaitForSingleObject,
+    };
+
+    struct Handle(HANDLE);
+    unsafe impl Send for Handle {}
+
+    impl Drop for Handle {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                unsafe {
+                    CloseHandle(self.0);
+                }
+            }
+        }
+    }
+
+    impl Handle {
+        fn into_file(self) -> File {
+            let handle = self.0;
+            std::mem::forget(self);
+            unsafe { File::from_raw_handle(handle as RawHandle) }
+        }
+    }
+
+    struct Job(Handle);
+
+    impl Job {
+        fn for_process(process: HANDLE) -> Result<Self, String> {
+            unsafe {
+                let job = CreateJobObjectW(null(), null());
+                if job.is_null() {
+                    return Err(last_error("CreateJobObjectW"));
+                }
+                let handle = Handle(job);
+                let mut limits: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = zeroed();
+                limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+                if SetInformationJobObject(
+                    handle.0,
+                    JobObjectExtendedLimitInformation,
+                    &limits as *const _ as *const c_void,
+                    size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+                ) == 0
+                {
+                    return Err(last_error("SetInformationJobObject"));
+                }
+                if AssignProcessToJobObject(handle.0, process) == 0 {
+                    return Err(last_error("AssignProcessToJobObject"));
+                }
+                Ok(Self(handle))
+            }
+        }
+
+        fn terminate(&self) {
+            unsafe {
+                let _ = TerminateJobObject(self.0.0, 1);
+            }
+        }
+    }
+
+    pub struct PtyProcess {
+        writer: File,
+        reader: Option<File>,
+        process: Handle,
+        job: Job,
+        console: HPCON,
+    }
+
+    unsafe impl Send for PtyProcess {}
+
+    /// Owns a duplicate process handle, so waiting never locks PTY input or shutdown.
+    pub struct ExitWaiter(Handle);
+
+    impl ExitWaiter {
+        pub fn wait(self) -> Result<i32, String> {
+            if unsafe { WaitForSingleObject(self.0.0, INFINITE) } != WAIT_OBJECT_0 {
+                return Err(last_error("WaitForSingleObject"));
+            }
+            let mut code = 0;
+            if unsafe { GetExitCodeProcess(self.0.0, &mut code) } == 0 {
+                return Err(last_error("GetExitCodeProcess"));
+            }
+            Ok(code as i32)
+        }
+    }
+
+    impl PtyProcess {
+        pub fn spawn(spec: &PtySpawnSpec, cols: u16, rows: u16) -> Result<Self, String> {
+            let security = SECURITY_ATTRIBUTES {
+                nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
+                lpSecurityDescriptor: null_mut(),
+                bInheritHandle: 1,
+            };
+            let mut input_read = null_mut();
+            let mut input_write = null_mut();
+            let mut output_read = null_mut();
+            let mut output_write = null_mut();
+            unsafe {
+                if CreatePipe(&mut input_read, &mut input_write, &security, 0) == 0 {
+                    return Err(last_error("CreatePipe(input)"));
+                }
+                if CreatePipe(&mut output_read, &mut output_write, &security, 0) == 0 {
+                    CloseHandle(input_read);
+                    CloseHandle(input_write);
+                    return Err(last_error("CreatePipe(output)"));
+                }
+                let input_read = Handle(input_read);
+                let input_write = Handle(input_write);
+                let output_read = Handle(output_read);
+                let output_write = Handle(output_write);
+                if SetHandleInformation(input_write.0, HANDLE_FLAG_INHERIT, 0) == 0
+                    || SetHandleInformation(output_read.0, HANDLE_FLAG_INHERIT, 0) == 0
+                {
+                    return Err(last_error("SetHandleInformation"));
+                }
+
+                let mut console = 0;
+                let result = CreatePseudoConsole(
+                    COORD {
+                        X: cols as i16,
+                        Y: rows as i16,
+                    },
+                    input_read.0,
+                    output_write.0,
+                    0,
+                    &mut console,
+                );
+                if result < 0 {
+                    return Err(format!(
+                        "CreatePseudoConsole failed: HRESULT 0x{result:08x}"
+                    ));
+                }
+                drop(input_read);
+                drop(output_write);
+
+                let mut attribute_size = 0usize;
+                let _ = InitializeProcThreadAttributeList(null_mut(), 1, 0, &mut attribute_size);
+                let mut attribute_storage =
+                    vec![0usize; attribute_size.div_ceil(size_of::<usize>())];
+                let attribute_list = attribute_storage.as_mut_ptr().cast();
+                if InitializeProcThreadAttributeList(attribute_list, 1, 0, &mut attribute_size) == 0
+                {
+                    ClosePseudoConsole(console);
+                    return Err(last_error("InitializeProcThreadAttributeList"));
+                }
+                if UpdateProcThreadAttribute(
+                    attribute_list,
+                    0,
+                    PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE as usize,
+                    console as *const c_void,
+                    size_of::<HPCON>(),
+                    null_mut(),
+                    null(),
+                ) == 0
+                {
+                    DeleteProcThreadAttributeList(attribute_list);
+                    ClosePseudoConsole(console);
+                    return Err(last_error("UpdateProcThreadAttribute"));
+                }
+
+                let mut startup: STARTUPINFOEXW = zeroed();
+                startup.StartupInfo.cb = size_of::<STARTUPINFOEXW>() as u32;
+                startup.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
+                startup.StartupInfo.hStdInput = INVALID_HANDLE_VALUE;
+                startup.StartupInfo.hStdOutput = INVALID_HANDLE_VALUE;
+                startup.StartupInfo.hStdError = INVALID_HANDLE_VALUE;
+                startup.lpAttributeList = attribute_list;
+                let mut process_info: PROCESS_INFORMATION = zeroed();
+                let mut command_line = wide_null(&build_command_line(&spec.exe, &spec.args));
+                let cwd = spec
+                    .cwd
+                    .as_ref()
+                    .map(|path| wide_null(&path.to_string_lossy()));
+                let environment = build_environment(&spec.env);
+                let created = CreateProcessW(
+                    null(),
+                    command_line.as_mut_ptr(),
+                    null(),
+                    null(),
+                    0,
+                    EXTENDED_STARTUPINFO_PRESENT | CREATE_UNICODE_ENVIRONMENT | CREATE_SUSPENDED,
+                    environment.as_ptr().cast(),
+                    cwd.as_ref().map_or(null(), |value| value.as_ptr()),
+                    &startup.StartupInfo,
+                    &mut process_info,
+                );
+                DeleteProcThreadAttributeList(attribute_list);
+                if created == 0 {
+                    ClosePseudoConsole(console);
+                    return Err(last_error("CreateProcessW"));
+                }
+                let process = Handle(process_info.hProcess);
+                let job = match Job::for_process(process.0) {
+                    Ok(job) => job,
+                    Err(error) => {
+                        let _ = TerminateProcess(process.0, 1);
+                        CloseHandle(process_info.hThread);
+                        ClosePseudoConsole(console);
+                        return Err(error);
+                    }
+                };
+                if ResumeThread(process_info.hThread) == u32::MAX {
+                    let error = last_error("ResumeThread");
+                    let _ = TerminateProcess(process.0, 1);
+                    CloseHandle(process_info.hThread);
+                    ClosePseudoConsole(console);
+                    return Err(error);
+                }
+                CloseHandle(process_info.hThread);
+                Ok(Self {
+                    writer: input_write.into_file(),
+                    reader: Some(output_read.into_file()),
+                    process,
+                    job,
+                    console,
+                })
+            }
+        }
+
+        pub fn write_input(&mut self, bytes: &[u8]) -> std::io::Result<()> {
+            self.writer.write_all(bytes)?;
+            self.writer.flush()
+        }
+        pub fn exit_waiter(&self) -> Result<ExitWaiter, String> {
+            let mut duplicate = null_mut();
+            let current = unsafe { GetCurrentProcess() };
+            if unsafe {
+                DuplicateHandle(current, self.process.0, current, &mut duplicate, 0, 0,
+                    DUPLICATE_SAME_ACCESS)
+            } == 0 {
+                return Err(last_error("DuplicateHandle"));
+            }
+            Ok(ExitWaiter(Handle(duplicate)))
+        }
+        pub fn process_id(&self) -> u32 {
+            unsafe { windows_sys::Win32::System::Threading::GetProcessId(self.process.0) }
+        }
+        pub fn take_reader(&mut self) -> Option<File> {
+            self.reader.take()
+        }
+        pub fn clone_writer(&self) -> std::io::Result<File> { self.writer.try_clone() }
+        pub fn resize(&self, cols: u16, rows: u16) -> Result<(), String> {
+            let result = unsafe {
+                ResizePseudoConsole(
+                    self.console,
+                    COORD {
+                        X: cols as i16,
+                        Y: rows as i16,
+                    },
+                )
+            };
+            if result < 0 {
+                Err(format!(
+                    "ResizePseudoConsole failed: HRESULT 0x{result:08x}"
+                ))
+            } else {
+                Ok(())
+            }
+        }
+        pub fn try_exit_status(&self) -> Result<Option<i32>, String> {
+            let wait = unsafe { WaitForSingleObject(self.process.0, 0) };
+            if wait != WAIT_OBJECT_0 {
+                return Ok(None);
+            }
+            let mut code = 0;
+            if unsafe { GetExitCodeProcess(self.process.0, &mut code) } == 0 {
+                return Err(last_error("GetExitCodeProcess"));
+            }
+            Ok(Some(code as i32))
+        }
+        pub fn kill(&self) -> Result<(), String> {
+            self.job.terminate();
+            Ok(())
+        }
+    }
+
+    impl Drop for PtyProcess {
+        fn drop(&mut self) {
+            self.job.terminate();
+            unsafe {
+                ClosePseudoConsole(self.console);
+            }
+        }
+    }
+
+    fn wide_null(value: &str) -> Vec<u16> {
+        value.encode_utf16().chain([0]).collect()
+    }
+    fn quote_arg(value: &str) -> String {
+        if !value.is_empty() && !value.contains([' ', '\t', '\n', '\r', '"']) {
+            return value.to_string();
+        }
+        let mut quoted = String::from("\"");
+        let mut backslashes = 0;
+        for character in value.chars() {
+            match character {
+                '\\' => backslashes += 1,
+                '"' => {
+                    quoted.push_str(&"\\".repeat(backslashes * 2 + 1));
+                    quoted.push('"');
+                    backslashes = 0;
+                }
+                _ => {
+                    quoted.push_str(&"\\".repeat(backslashes));
+                    quoted.push(character);
+                    backslashes = 0;
+                }
+            }
+        }
+        quoted.push_str(&"\\".repeat(backslashes * 2));
+        quoted.push('"');
+        quoted
+    }
+    fn build_command_line(exe: &str, args: &[String]) -> String {
+        std::iter::once(exe)
+            .chain(args.iter().map(String::as_str))
+            .map(quote_arg)
+            .collect::<Vec<_>>()
+            .join(" ")
+    }
+    fn build_environment(overrides: &std::collections::HashMap<String, String>) -> Vec<u16> {
+        let mut vars = BTreeMap::<String, (String, String)>::new();
+        for (key, value) in std::env::vars() {
+            vars.insert(key.to_ascii_uppercase(), (key, value));
+        }
+        for (key, value) in overrides {
+            vars.insert(key.to_ascii_uppercase(), (key.clone(), value.clone()));
+        }
+        vars.entry("TERM".into())
+            .or_insert_with(|| ("TERM".into(), "xterm-256color".into()));
+        vars.entry("COLORTERM".into())
+            .or_insert_with(|| ("COLORTERM".into(), "truecolor".into()));
+        vars.entry("TERM_PROGRAM".into())
+            .or_insert_with(|| ("TERM_PROGRAM".into(), "CliDeck".into()));
+        let mut block = Vec::new();
+        for (_, (key, value)) in vars {
+            block.extend(wide_null(&format!("{key}={value}")));
+        }
+        block.push(0);
+        block
+    }
+    fn last_error(operation: &str) -> String {
+        format!("{operation} failed with Win32 error {}", unsafe {
+            GetLastError()
+        })
+    }
+}
+
+#[cfg(not(windows))]
+mod windows_impl {
+    use super::*;
+    use std::process::{Child, Command, Stdio};
+
+    pub struct PtyProcess {
+        child: Child,
+        writer: std::process::ChildStdin,
+        reader: Option<std::process::ChildStdout>,
+    }
+    impl PtyProcess {
+        pub fn spawn(spec: &PtySpawnSpec, _cols: u16, _rows: u16) -> Result<Self, String> {
+            let mut command = Command::new(&spec.exe);
+            command
+                .args(&spec.args)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped());
+            if let Some(cwd) = &spec.cwd {
+                command.current_dir(cwd);
+            }
+            command.envs(&spec.env);
+            let mut child = command.spawn().map_err(|error| error.to_string())?;
+            let writer = child
+                .stdin
+                .take()
+                .ok_or_else(|| "child stdin unavailable".to_string())?;
+            let reader = child
+                .stdout
+                .take()
+                .ok_or_else(|| "child stdout unavailable".to_string())?;
+            Ok(Self {
+                child,
+                writer,
+                reader: Some(reader),
+            })
+        }
+        pub fn write_input(&mut self, bytes: &[u8]) -> std::io::Result<()> {
+            self.writer.write_all(bytes)?;
+            self.writer.flush()
+        }
+        pub fn take_reader(&mut self) -> Option<std::process::ChildStdout> {
+            self.reader.take()
+        }
+        pub fn resize(&self, _cols: u16, _rows: u16) -> Result<(), String> {
+            Ok(())
+        }
+        pub fn try_exit_status(&mut self) -> Result<Option<i32>, String> {
+            self.child
+                .try_wait()
+                .map(|status| status.map(|value| value.code().unwrap_or(-1)))
+                .map_err(|error| error.to_string())
+        }
+        pub fn kill(&mut self) -> Result<(), String> {
+            self.child.kill().map_err(|error| error.to_string())
+        }
+    }
+}
+
+pub use windows_impl::PtyProcess;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::shell::PtySpawnSpec;
+    use std::io::Read;
+    use std::time::{Duration, Instant};
+
+    #[cfg(windows)]
+    #[test]
+    fn conpty_reads_echo_and_returns_zero() {
+        let mut spec = PtySpawnSpec::new("cmd.exe");
+        spec.args = vec!["/D".into(), "/C".into(), "echo HELLO_CM_PTY".into()];
+        let mut process = PtyProcess::spawn(&spec, 120, 30).unwrap();
+        let mut reader = process.take_reader().unwrap();
+        let reader_thread = std::thread::spawn(move || {
+            let mut output = String::new();
+            let result = reader.read_to_string(&mut output);
+            (result, output)
+        });
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let exit_code = loop {
+            if let Some(code) = process.try_exit_status().unwrap() {
+                break Some(code);
+            }
+            if Instant::now() >= deadline {
+                break None;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        drop(process);
+        let (read_result, output) = reader_thread.join().unwrap();
+        read_result.unwrap();
+        assert!(output.contains("HELLO_CM_PTY"), "output was {output:?}");
+        assert_eq!(exit_code, Some(0));
+    }
+}

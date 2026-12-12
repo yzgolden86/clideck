@@ -1,0 +1,339 @@
+use std::{
+    fs::{self, OpenOptions},
+    io::{ErrorKind, Write},
+    path::{Path, PathBuf},
+};
+
+use serde::{Deserialize, Serialize};
+
+use crate::{CoreError, Result};
+
+pub const DATA_DIR_ENV: &str = "CLIDECK_DATA_DIR";
+pub const LEGACY_TERMDECK_DATA_DIR_ENV: &str = "TERMDECK_DATA_DIR";
+pub const LEGACY_V2_DATA_DIR_ENV: &str = "CLI_MANAGER_V2_DATA_DIR";
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum OpenMode {
+    #[default]
+    Embedded,
+    External,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AppSettings {
+    pub theme: String,
+    pub palette: String,
+    pub default_shell: String,
+    pub default_open_mode: OpenMode,
+    pub external_terminal: String,
+    pub terminal_font_family: String,
+    pub terminal_font_size: f32,
+    pub terminal_line_height: f32,
+    pub terminal_cursor_style: String,
+    pub terminal_color_scheme: String,
+    pub bg_enabled: bool,
+    pub bg_image_path: String,
+    pub bg_fill_workspace: bool,
+    pub bg_opacity: f32,
+    pub bg_darken: f32,
+    pub bg_fit: String,
+    pub enable_agent_hooks: bool,
+    pub copy_on_select: bool,
+    pub ui_font_family: String,
+    pub sidebar_width: f32,
+    pub show_git_branch: bool,
+}
+
+impl Default for AppSettings {
+    fn default() -> Self {
+        Self {
+            theme: "dark".into(),
+            palette: "terminal-emerald".into(),
+            default_shell: String::new(),
+            default_open_mode: OpenMode::Embedded,
+            external_terminal: "wt".into(),
+            terminal_font_family: "Cascadia Mono".into(),
+            terminal_font_size: 13.5,
+            terminal_line_height: 1.22,
+            terminal_cursor_style: "block".into(),
+            terminal_color_scheme: "follow".into(),
+            bg_enabled: false,
+            bg_image_path: String::new(),
+            bg_fill_workspace: false,
+            bg_opacity: 0.35,
+            bg_darken: 0.45,
+            bg_fit: "cover".into(),
+            enable_agent_hooks: true,
+            copy_on_select: true,
+            ui_font_family: "Microsoft YaHei UI".into(),
+            sidebar_width: 260.0,
+            show_git_branch: true,
+        }
+    }
+}
+
+impl AppSettings {
+    pub fn palette_is_light(palette: &str) -> bool {
+        matches!(
+            palette,
+            "emerald-mist"
+                | "warm-paper"
+                | "cream-green"
+                | "apple-pure"
+                | "nord-snow"
+                | "rose-dawn"
+        )
+    }
+
+    pub fn load(path: impl AsRef<Path>) -> Result<Self> {
+        let contents = match fs::read_to_string(path) {
+            Ok(contents) => contents,
+            Err(error) if error.kind() == ErrorKind::NotFound => return Ok(Self::default()),
+            Err(error) => return Err(error.into()),
+        };
+        let settings: Self = toml::from_str(&contents)?;
+        settings.validate()?;
+        Ok(settings)
+    }
+
+    pub fn save(&self, path: impl AsRef<Path>) -> Result<()> {
+        self.validate()?;
+        let contents = toml::to_string_pretty(self)?;
+        let path = path.as_ref();
+        let directory = path
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+            .unwrap_or(Path::new("."));
+        fs::create_dir_all(directory)?;
+        let temporary = directory.join(format!(".settings-{}.tmp", uuid::Uuid::new_v4()));
+        let mut file = OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .open(&temporary)?;
+        let write_result = file
+            .write_all(contents.as_bytes())
+            .and_then(|()| file.sync_all());
+        drop(file);
+        let result = write_result.and_then(|()| fs::rename(&temporary, path));
+        if result.is_err() {
+            let _ = fs::remove_file(&temporary);
+        }
+        result?;
+        Ok(())
+    }
+
+    pub fn load_default() -> Result<Self> {
+        Self::load(AppPaths::resolve(None)?.settings_path())
+    }
+
+    pub fn save_default(&self) -> Result<()> {
+        self.save(AppPaths::resolve(None)?.settings_path())
+    }
+
+    fn validate(&self) -> Result<()> {
+        if !matches!(self.theme.as_str(), "dark" | "light") {
+            return Err(CoreError::InvalidInput(
+                "theme must be dark or light".into(),
+            ));
+        }
+        if !matches!(
+            self.palette.as_str(),
+            "terminal-emerald"
+                | "night-indigo"
+                | "catppuccin-mocha"
+                | "forest-night"
+                | "graphite-red"
+                | "carbon-black"
+                | "dracula-purple"
+                | "nord-frost"
+                | "rose-moon"
+                | "github-dark"
+                | "warm-obsidian"
+                | "emerald-mist"
+                | "warm-paper"
+                | "cream-green"
+                | "apple-pure"
+                | "nord-snow"
+                | "rose-dawn"
+        ) {
+            return Err(CoreError::InvalidInput("unknown appearance palette".into()));
+        }
+        if !matches!(
+            self.terminal_cursor_style.as_str(),
+            "block" | "beam" | "underline"
+        ) {
+            return Err(CoreError::InvalidInput(
+                "terminal_cursor_style must be block, beam, or underline".into(),
+            ));
+        }
+        if !matches!(self.bg_fit.as_str(), "cover" | "contain") {
+            return Err(CoreError::InvalidInput(
+                "bg_fit must be cover or contain".into(),
+            ));
+        }
+        if !self.terminal_line_height.is_finite()
+            || !(1.0..=2.2).contains(&self.terminal_line_height)
+        {
+            return Err(CoreError::InvalidInput(
+                "terminal_line_height must be between 1.0 and 2.2".into(),
+            ));
+        }
+        if !self.bg_opacity.is_finite() || !(0.05..=1.0).contains(&self.bg_opacity) {
+            return Err(CoreError::InvalidInput(
+                "bg_opacity must be between 0.05 and 1.0".into(),
+            ));
+        }
+        if !self.bg_darken.is_finite() || !(0.0..=0.95).contains(&self.bg_darken) {
+            return Err(CoreError::InvalidInput(
+                "bg_darken must be between 0.0 and 0.95".into(),
+            ));
+        }
+        if !matches!(
+            self.external_terminal.as_str(),
+            "wt" | "pwsh" | "powershell" | "cmd"
+        ) {
+            return Err(CoreError::InvalidInput(
+                "external_terminal must be wt, pwsh, powershell, or cmd".into(),
+            ));
+        }
+        if !self.terminal_font_size.is_finite() || self.terminal_font_size <= 0.0 {
+            return Err(CoreError::InvalidInput(
+                "terminal_font_size must be finite and positive".into(),
+            ));
+        }
+        if !self.sidebar_width.is_finite() || self.sidebar_width <= 0.0 {
+            return Err(CoreError::InvalidInput(
+                "sidebar_width must be finite and positive".into(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn legacy_light_settings_keep_their_theme_and_receive_a_palette_default() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("settings.toml");
+        fs::write(&path, "theme = 'light'\n").unwrap();
+        let settings = AppSettings::load(&path).unwrap();
+        assert_eq!(settings.theme, "light");
+        assert_eq!(settings.palette, "terminal-emerald");
+    }
+
+    #[test]
+    fn every_curated_palette_round_trips_with_the_correct_light_classification() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("settings.toml");
+        for (palette, light) in [
+            ("terminal-emerald", false),
+            ("night-indigo", false),
+            ("catppuccin-mocha", false),
+            ("forest-night", false),
+            ("graphite-red", false),
+            ("carbon-black", false),
+            ("dracula-purple", false),
+            ("nord-frost", false),
+            ("rose-moon", false),
+            ("github-dark", false),
+            ("warm-obsidian", false),
+            ("emerald-mist", true),
+            ("warm-paper", true),
+            ("cream-green", true),
+            ("apple-pure", true),
+            ("nord-snow", true),
+            ("rose-dawn", true),
+        ] {
+            assert_eq!(AppSettings::palette_is_light(palette), light);
+            let settings = AppSettings {
+                palette: palette.into(),
+                theme: if light { "light" } else { "dark" }.into(),
+                ..AppSettings::default()
+            };
+            settings.save(&path).unwrap();
+            assert_eq!(AppSettings::load(&path).unwrap(), settings);
+        }
+    }
+
+    #[test]
+    fn invalid_palettes_fail_loading_and_cannot_replace_saved_settings() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("settings.toml");
+        fs::write(&path, "palette = 'unknown'\n").unwrap();
+        assert!(matches!(
+            AppSettings::load(&path),
+            Err(CoreError::InvalidInput(_))
+        ));
+        AppSettings::default().save(&path).unwrap();
+        let before = fs::read(&path).unwrap();
+        let invalid = AppSettings {
+            palette: "unknown".into(),
+            ..AppSettings::default()
+        };
+        assert!(matches!(
+            invalid.save(&path),
+            Err(CoreError::InvalidInput(_))
+        ));
+        assert_eq!(fs::read(&path).unwrap(), before);
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AppPaths {
+    pub data_dir: PathBuf,
+}
+
+impl AppPaths {
+    pub fn resolve(override_dir: Option<&Path>) -> Result<Self> {
+        let data_dir = if let Some(directory) = override_dir {
+            if directory.as_os_str().is_empty() {
+                return Err(CoreError::InvalidInput(
+                    "data directory override cannot be empty".into(),
+                ));
+            }
+            directory.to_path_buf()
+        } else if let Some(directory) = std::env::var_os(DATA_DIR_ENV)
+            .filter(|value| !value.is_empty())
+            .or_else(|| {
+                std::env::var_os(LEGACY_TERMDECK_DATA_DIR_ENV).filter(|value| !value.is_empty())
+            })
+            .or_else(|| std::env::var_os(LEGACY_V2_DATA_DIR_ENV).filter(|value| !value.is_empty()))
+        {
+            directory.into()
+        } else {
+            dirs::home_dir()
+                .ok_or_else(|| {
+                    CoreError::InvalidInput("cannot locate the user's home directory".into())
+                })?
+                .join(".clideck")
+        };
+        Ok(Self { data_dir })
+    }
+
+    pub fn database_path(&self) -> PathBuf {
+        let primary = self.data_dir.join("clideck.db");
+        if primary.exists() {
+            return primary;
+        }
+        for legacy in ["termdeck.db", "cli-manager-v2.db"] {
+            let candidate = self.data_dir.join(legacy);
+            if candidate.exists() {
+                return candidate;
+            }
+        }
+        primary
+    }
+
+    pub fn settings_path(&self) -> PathBuf {
+        self.data_dir.join("settings.toml")
+    }
+
+    pub fn backgrounds_dir(&self) -> PathBuf {
+        self.data_dir.join("backgrounds")
+    }
+}

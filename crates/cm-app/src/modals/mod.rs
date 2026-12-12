@@ -1,0 +1,621 @@
+mod group_modal;
+mod palette_modal;
+mod project_modal;
+mod settings_modal;
+
+use crate::{
+    state::ItemId,
+    ui::{
+        AppView,
+        components::{ButtonStyle, button, icon_button},
+        icons::{Icon, cli_icon_for, icon},
+    },
+};
+use gpui::{
+    AnyElement, Context, Pixels, Point, Window, anchored, deferred, div, prelude::*, px, rgba,
+};
+pub(crate) use group_modal::GroupForm;
+pub(crate) use project_modal::ProjectForm;
+pub(crate) use settings_modal::{SettingsForm, SettingsTab};
+use std::path::PathBuf;
+
+pub(super) struct ColorTip(&'static str, crate::ui::theme::Theme);
+impl gpui::Render for ColorTip {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .px(px(8.))
+            .py(px(4.))
+            .rounded(px(5.))
+            .bg(self.1.surface)
+            .border_1()
+            .border_color(self.1.border_strong)
+            .text_color(self.1.text)
+            .text_size(px(10.))
+            .child(self.0)
+    }
+}
+
+pub(crate) enum Modal {
+    Project(Box<ProjectForm>),
+    Group(Box<GroupForm>),
+    Settings(Box<SettingsForm>),
+    Palette,
+    Delete(ItemId),
+    Move(ItemId),
+    Restore(PathBuf),
+    ConfirmClose(usize),
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum SelectTarget {
+    ProjectGroup,
+    ProjectCli,
+    ProjectShell,
+    GroupParent,
+    SettingsShell,
+    SettingsExternal,
+    SettingsUiFont,
+    SettingsTermFont,
+    SettingsTermFontSize,
+    SettingsTermScheme,
+    SettingsLineHeight,
+    SettingsBgOpacity,
+    SettingsBgDarken,
+    SettingsSidebarWidth,
+}
+
+pub(crate) struct Dropdown {
+    position: Point<Pixels>,
+    options: Vec<(String, String)>,
+    target: SelectTarget,
+    index: usize,
+}
+
+impl AppView {
+    pub fn show_select(
+        &mut self,
+        target: SelectTarget,
+        position: Point<Pixels>,
+        options: Vec<(String, String)>,
+        current_value: &str,
+        cx: &mut Context<Self>,
+    ) {
+        let index = options
+            .iter()
+            .position(|(v, _)| v == current_value)
+            .unwrap_or(0);
+        self.dropdown = Some(Dropdown {
+            target,
+            position,
+            options,
+            index,
+        });
+        cx.notify();
+    }
+
+    pub fn select_value(&mut self, target: SelectTarget, value: &str, cx: &mut Context<Self>) {
+        match (&mut self.modal, target) {
+            (Some(Modal::Project(form)), SelectTarget::ProjectGroup) => {
+                form.project.group_id = (!value.is_empty()).then(|| value.to_owned())
+            }
+            (Some(Modal::Project(form)), SelectTarget::ProjectCli) => {
+                form.custom_cli = value == "__custom";
+                if !form.custom_cli {
+                    form.cli.update(cx, |input, cx| input.set(value, cx));
+                }
+            }
+            (Some(Modal::Project(form)), SelectTarget::ProjectShell) => {
+                form.project.shell = value.into()
+            }
+            (Some(Modal::Group(form)), SelectTarget::GroupParent) => {
+                form.group.parent_id = (!value.is_empty()).then(|| value.to_owned())
+            }
+            (Some(Modal::Settings(form)), SelectTarget::SettingsShell) => {
+                form.settings.default_shell = value.into()
+            }
+            (Some(Modal::Settings(form)), SelectTarget::SettingsExternal) => {
+                form.settings.external_terminal = value.into()
+            }
+            (Some(Modal::Settings(form)), SelectTarget::SettingsUiFont) => {
+                form.settings.ui_font_family = value.into()
+            }
+            (Some(Modal::Settings(form)), SelectTarget::SettingsTermFont) => {
+                form.settings.terminal_font_family = value.into()
+            }
+            (Some(Modal::Settings(form)), SelectTarget::SettingsTermFontSize) => {
+                if let Ok(size) = value.parse::<f32>() {
+                    form.settings.terminal_font_size = size.clamp(11.0, 22.0);
+                }
+            }
+            (Some(Modal::Settings(form)), SelectTarget::SettingsTermScheme) => {
+                form.settings.terminal_color_scheme = value.into();
+                self.sync_theme(cx);
+            }
+            (Some(Modal::Settings(form)), SelectTarget::SettingsLineHeight) => {
+                if let Ok(lh) = value.parse::<f32>() {
+                    form.settings.terminal_line_height = lh.clamp(1.0, 2.2);
+                }
+            }
+            (Some(Modal::Settings(form)), SelectTarget::SettingsBgOpacity) => {
+                if let Ok(op) = value.parse::<f32>() {
+                    form.settings.bg_opacity = op.clamp(0.05, 1.0);
+                    self.sync_theme(cx);
+                }
+            }
+            (Some(Modal::Settings(form)), SelectTarget::SettingsBgDarken) => {
+                if let Ok(dk) = value.parse::<f32>() {
+                    form.settings.bg_darken = dk.clamp(0.0, 0.95);
+                    self.sync_theme(cx);
+                }
+            }
+            (Some(Modal::Settings(form)), SelectTarget::SettingsSidebarWidth) => {
+                if let Ok(width) = value.parse::<f32>() {
+                    form.settings.sidebar_width = width.clamp(220.0, 420.0);
+                }
+            }
+            _ => {}
+        }
+        self.dropdown = None;
+        cx.notify();
+    }
+
+    pub fn render_dropdown(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let dropdown = self.dropdown.as_ref()?;
+        let target = dropdown.target;
+        let t = self.t();
+        Some(
+            deferred(
+                anchored()
+                    .position(dropdown.position)
+                    .snap_to_window()
+                    .child(
+                        div()
+                            .id("select-list")
+                            .w(px(300.))
+                            .max_h(px(280.))
+                            .overflow_y_scroll()
+                            .p(px(5.))
+                            .rounded(px(10.))
+                            .bg(t.surface)
+                            .border_1()
+                            .border_color(t.border_strong)
+                            .shadow_lg()
+                            .occlude()
+                            .on_mouse_down_out(cx.listener(|this, _, _, cx| {
+                                this.dropdown = None;
+                                cx.notify();
+                            }))
+                            .children(dropdown.options.iter().enumerate().map(
+                                |(index, (value, label))| {
+                                    let value = value.clone();
+                                    let active = index == dropdown.index;
+                                    button(
+                                        format!("option-{index}"),
+                                        "",
+                                        ButtonStyle::Ghost,
+                                        t,
+                                    )
+                                    .w_full()
+                                    .h(px(30.))
+                                    .justify_start()
+                                    .text_color(if active { t.text } else { t.text_secondary })
+                                    .when(active, |s| s.bg(t.selected))
+                                    .child(icon(
+                                        match target {
+                                            SelectTarget::ProjectCli => cli_icon_for(&value),
+                                            SelectTarget::ProjectGroup
+                                            | SelectTarget::GroupParent => Icon::Folder,
+                                            SelectTarget::SettingsExternal => Icon::ExternalLink,
+                                            SelectTarget::SettingsUiFont
+                                            | SelectTarget::SettingsTermFont
+                                            | SelectTarget::SettingsTermFontSize => Icon::Sliders,
+                                            SelectTarget::SettingsSidebarWidth => {
+                                                Icon::PanelLeftOpen
+                                            }
+                                            _ => Icon::Terminal,
+                                        },
+                                        13.,
+                                        if active { t.accent } else { t.muted },
+                                    ))
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .text_ellipsis()
+                                            .child(label.clone()),
+                                    )
+                                    .when(active, |s| s.child(icon(Icon::Check, 12., t.accent)))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.select_value(target, &value, cx)
+                                    }))
+                                },
+                            )),
+                    ),
+            )
+            .with_priority(5)
+            .into_any_element(),
+        )
+    }
+
+    pub fn render_modal(&self, window: &mut Window, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let modal = self.modal.as_ref()?;
+        let t = self.t();
+        if matches!(modal, Modal::Palette) {
+            return Some(self.render_palette_shell(window, cx));
+        }
+        if let Modal::Settings(form) = modal {
+            return Some(self.render_settings_shell(form, window, cx));
+        }
+        let (title, subtitle, content, confirm, width) = match modal {
+            Modal::Project(form) => (
+                if form.editing {
+                    "编辑项目"
+                } else if form.cloning {
+                    "克隆项目"
+                } else {
+                    "新建项目"
+                },
+                "为同一目录配置不同 AI CLI 入口",
+                self.render_project_form(form, cx),
+                Some("保存项目"),
+                620.,
+            ),
+            Modal::Group(form) => (
+                if form.editing {
+                    "编辑分组"
+                } else {
+                    "新建分组"
+                },
+                "组织项目，并为子项目绑定默认目录",
+                self.render_group_form(form, cx),
+                Some("保存分组"),
+                540.,
+            ),
+            Modal::Settings(_) | Modal::Palette => unreachable!(),
+            Modal::Delete(item) => {
+                let (name, message) = match item {
+                    ItemId::Project(id) => (
+                        self.state
+                            .project(id)
+                            .map(|p| p.name.clone())
+                            .unwrap_or_default(),
+                        "只删除项目入口，不会删除磁盘上的文件。",
+                    ),
+                    ItemId::Group(id) => (
+                        self.state
+                            .groups
+                            .iter()
+                            .find(|g| &g.id == id)
+                            .map(|g| g.name.clone())
+                            .unwrap_or_default(),
+                        "子项目与子分组将安全保留至父级，磁盘目录不受影响。",
+                    ),
+                };
+                (
+                    "确认删除",
+                    "",
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(12.))
+                        .child(format!("删除“{name}”？"))
+                        .child(div().text_color(t.muted).child(message))
+                        .into_any_element(),
+                    Some("确认删除"),
+                    460.,
+                )
+            }
+            Modal::Move(item) => {
+                let options = self.state.group_options(match item {
+                    ItemId::Group(id) => Some(id.as_str()),
+                    _ => None,
+                });
+                let item = item.clone();
+                (
+                    "移动到分组",
+                    "选择目标分组；原有项目配置保持不变",
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(4.))
+                        .children(options.into_iter().enumerate().map(|(i, (id, label))| {
+                            let item = item.clone();
+                            button(format!("move-{i}"), "", ButtonStyle::Secondary, t)
+                                .justify_start()
+                                .child(icon(Icon::Folder, 13., t.muted))
+                                .child(label)
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    let result = this.state.move_item(
+                                        &item,
+                                        if id.is_empty() { None } else { Some(&id) },
+                                        None,
+                                    );
+                                    if result.is_ok() {
+                                        this.close_modal(window, cx);
+                                    }
+                                    this.changed(result, cx);
+                                }))
+                        }))
+                        .into_any_element(),
+                    None,
+                    460.,
+                )
+            }
+            Modal::Restore(path) => (
+                "恢复 JSON 备份",
+                "恢复将替换当前的所有项目与分组",
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(12.))
+                    .child(
+                        div()
+                            .text_color(t.danger)
+                            .child("继续前请确认已导出当前数据。恢复失败会保留当前工作区。"),
+                    )
+                    .child(
+                        div()
+                            .p(px(10.))
+                            .rounded(px(7.))
+                            .bg(t.input_bg)
+                            .border_1()
+                            .border_color(t.border_subtle)
+                            .text_size(px(11.5))
+                            .child(path.display().to_string()),
+                    )
+                    .into_any_element(),
+                Some("替换并恢复"),
+                500.,
+            ),
+            Modal::ConfirmClose(count) => (
+                "智能体仍在运行中",
+                "关闭窗口将终止正在执行的终端与子代理进程",
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(10.))
+                    .child(format!(
+                        "当前有 {count} 个 AI 智能体或子代理正在运行，确定要直接退出 CliDeck 吗？"
+                    ))
+                    .child(
+                        div()
+                            .text_size(px(11.5))
+                            .text_color(t.muted)
+                            .child("提示：当所有智能体空闲时关闭窗口将直接退出，不会弹窗打扰。"),
+                    )
+                    .into_any_element(),
+                Some("仍然退出"),
+                460.,
+            ),
+        };
+        let height = (f32::from(window.viewport_size().height) - 48.).max(300.);
+        let viewport_width = (f32::from(window.viewport_size().width) - 40.).max(300.);
+        Some(
+            div()
+                .absolute()
+                .inset_0()
+                .bg(rgba(if t.is_dark { 0x00000099 } else { 0x0000004d }))
+                .flex()
+                .items_center()
+                .justify_center()
+                .occlude()
+                .child(
+                    div()
+                        .id("modal-panel")
+                        .w(px((width as f32).min(viewport_width)))
+                        .max_h(px(height))
+                        .flex()
+                        .flex_col()
+                        .rounded(px(12.))
+                        .bg(t.surface)
+                        .border_1()
+                        .border_color(t.border_strong)
+                        .shadow_lg()
+                        .overflow_hidden()
+                        .occlude()
+                        .on_mouse_down_out(cx.listener(|this, _, window, cx| {
+                            if this.dropdown.is_none() {
+                                this.close_modal(window, cx);
+                            }
+                        }))
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .px(px(24.))
+                                .pt(px(20.))
+                                .pb(px(15.))
+                                .border_b_1()
+                                .border_color(t.border_subtle)
+                                .flex()
+                                .items_start()
+                                .justify_between()
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_col()
+                                        .gap(px(4.))
+                                        .child(
+                                            div()
+                                                .text_size(px(16.))
+                                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                                .child(title),
+                                        )
+                                        .when(!subtitle.is_empty(), |s| {
+                                            s.child(
+                                                div()
+                                                    .text_size(px(11.5))
+                                                    .text_color(t.muted)
+                                                    .child(subtitle),
+                                            )
+                                        }),
+                                )
+                                .child(icon_button("close-modal", Icon::X, "关闭", t).on_click(
+                                    cx.listener(|this, _, window, cx| {
+                                        this.close_modal(window, cx)
+                                    }),
+                                )),
+                        )
+                        .child(
+                            div()
+                                .id("modal-body")
+                                .min_h_0()
+                                .overflow_y_scroll()
+                                .p(px(24.))
+                                .child(content),
+                        )
+                        .when_some(self.notice.clone(), |s, (message, error)| {
+                            s.child(
+                                div()
+                                    .flex_shrink_0()
+                                    .px(px(24.))
+                                    .pb(px(12.))
+                                    .text_size(px(12.))
+                                    .text_color(if error { t.danger } else { t.green })
+                                    .child(message),
+                            )
+                        })
+                        .when_some(confirm, |s, label| {
+                            s.child(
+                                div()
+                                    .flex_shrink_0()
+                                    .flex()
+                                    .justify_end()
+                                    .gap(px(8.))
+                                    .px(px(20.))
+                                    .py(px(14.))
+                                    .bg(t.pane_header)
+                                    .border_t_1()
+                                    .border_color(t.border_subtle)
+                                    .child(
+                                        button("cancel-modal", "取消", ButtonStyle::Secondary, t)
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                this.close_modal(window, cx)
+                                            })),
+                                    )
+                                    .child(
+                                        button(
+                                            "confirm-modal",
+                                            label,
+                                            if matches!(
+                                                self.modal,
+                                                Some(
+                                                    Modal::Delete(_)
+                                                        | Modal::Restore(_)
+                                                        | Modal::ConfirmClose(_)
+                                                )
+                                            ) {
+                                                ButtonStyle::Danger
+                                            } else {
+                                                ButtonStyle::Primary
+                                            },
+                                            t,
+                                        )
+                                        .on_click(
+                                            cx.listener(|this, _, window, cx| {
+                                                this.confirm_current(false, window, cx)
+                                            }),
+                                        ),
+                                    ),
+                            )
+                        }),
+                )
+                .into_any_element(),
+        )
+    }
+
+    pub fn confirm_current(&mut self, external: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if self.busy {
+            return;
+        }
+        if let Some(dropdown) = self.dropdown.take() {
+            if let Some((value, _)) = dropdown.options.get(dropdown.index) {
+                self.select_value(dropdown.target, value, cx);
+            }
+            return;
+        }
+        if self.any_input_composing(cx) {
+            return;
+        }
+        match &self.modal {
+            Some(Modal::Project(_)) => self.save_project_form(window, cx),
+            Some(Modal::Group(_)) => self.save_group_form(window, cx),
+            Some(Modal::Settings(_)) => self.save_settings_form(window, cx),
+            Some(Modal::Palette) => self.execute_palette(external, window, cx),
+            Some(Modal::Delete(item)) => {
+                let item = item.clone();
+                let result = self.state.delete(&item);
+                if result.is_ok() {
+                    self.close_modal(window, cx);
+                }
+                self.changed(result, cx);
+            }
+            Some(Modal::Restore(path)) => {
+                let path = path.clone();
+                self.close_modal(window, cx);
+                self.database_job(
+                    move |db| {
+                        let json = std::fs::read_to_string(path).map_err(|e| e.to_string())?;
+                        db.import_json(&json).map_err(|e| e.to_string())?;
+                        Ok("JSON 备份已恢复".into())
+                    },
+                    cx,
+                );
+            }
+            Some(Modal::ConfirmClose(_)) => {
+                self.force_quit = true;
+                self.modal = None;
+                self.shutdown_terminals(cx);
+                cx.quit();
+            }
+            Some(Modal::Move(_)) => {}
+            None => {
+                if let Some(id) = self.state.selected.clone() {
+                    self.launch(&id, external, cx);
+                }
+            }
+        }
+    }
+
+    fn any_input_composing(&self, cx: &Context<Self>) -> bool {
+        self.search.read(cx).composing()
+            || self.palette_search.read(cx).composing()
+            || match &self.modal {
+                Some(Modal::Project(f)) => [&f.name, &f.path, &f.cli, &f.args, &f.command, &f.env]
+                    .iter()
+                    .any(|e| e.read(cx).composing()),
+                Some(Modal::Group(f)) => [&f.name, &f.path].iter().any(|e| e.read(cx).composing()),
+                _ => false,
+            }
+    }
+
+    pub fn navigate(&mut self, direction: isize, cx: &mut Context<Self>) {
+        if self.any_input_composing(cx) {
+            return;
+        }
+        if let Some(dropdown) = &mut self.dropdown {
+            let count = dropdown.options.len();
+            if count > 0 {
+                dropdown.index =
+                    (dropdown.index as isize + direction).rem_euclid(count as isize) as usize;
+            }
+            cx.notify();
+            return;
+        }
+        if matches!(self.modal, Some(Modal::Palette)) {
+            let entries = self.palette_entries(cx);
+            let count = entries.len();
+            if count > 0 {
+                self.palette_index =
+                    (self.palette_index as isize + direction).rem_euclid(count as isize) as usize;
+                let has_projects = entries.iter().any(|entry| !entry.id.starts_with('@'));
+                let row = self.palette_index
+                    + 1
+                    + usize::from(
+                        has_projects && entries[self.palette_index].id.starts_with('@'),
+                    );
+                self.palette_scroll.scroll_to_item(row);
+            }
+            cx.notify();
+        }
+    }
+}

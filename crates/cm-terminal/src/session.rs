@@ -1,0 +1,1001 @@
+//! A GUI-independent ANSI terminal session backed by `cm-pty`.
+
+use alacritty_terminal::event::{Event, EventListener, WindowSize};
+use alacritty_terminal::grid::{Dimensions, Scroll};
+use alacritty_terminal::index::{Column, Line, Point, Side};
+use alacritty_terminal::selection::{Selection, SelectionType};
+use alacritty_terminal::term::cell::{Cell, Flags};
+use alacritty_terminal::term::{Config, Term, TermMode};
+use alacritty_terminal::vte::ansi::{Color, NamedColor, Rgb};
+pub use alacritty_terminal::vte::ansi::CursorShape;
+use cm_pty::conpty::PtyProcess;
+use cm_pty::shell::PtySpawnSpec;
+use std::io::Read;
+#[cfg(windows)]
+use std::io::Write;
+use std::sync::{Arc, Mutex};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SessionState {
+    Running,
+    Exited(Option<i32>),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ColorSnapshot {
+    pub r: u8,
+    pub g: u8,
+    pub b: u8,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CellSnapshot {
+    pub character: char,
+    pub combining: Vec<char>,
+    pub wide: bool,
+    pub foreground: Option<ColorSnapshot>,
+    pub background: Option<ColorSnapshot>,
+    pub fg_ansi: Option<u8>,
+    pub bg_ansi: Option<u8>,
+    pub wide_char_spacer: bool,
+    pub bold: bool,
+    pub italic: bool,
+    pub underline: bool,
+    pub inverse: bool,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SessionActivity {
+    pub last_output_at: Option<Instant>,
+    pub output_bytes: u64,
+    pub bell_count: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CursorSnapshot {
+    pub column: usize,
+    pub line: i32,
+    pub shape: CursorShape,
+    pub visible: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RenderSnapshot {
+    pub columns: usize,
+    pub rows: usize,
+    pub cells: Vec<Vec<CellSnapshot>>,
+    pub cursor: CursorSnapshot,
+    pub title: Option<String>,
+    pub alternate_screen: bool,
+    pub display_offset: usize,
+    pub scrollback_lines: usize,
+    pub selection: Option<String>,
+    pub selection_range: Option<SelectionRangeSnapshot>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SelectionRangeSnapshot {
+    pub start_line: i32,
+    pub start_column: usize,
+    pub end_line: i32,
+    pub end_column: usize,
+    pub block: bool,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct TerminalModes {
+    pub app_cursor: bool,
+    pub bracketed_paste: bool,
+    pub mouse_reporting: bool,
+    pub sgr_mouse: bool,
+    pub mouse_motion: bool,
+    pub mouse_drag: bool,
+}
+
+#[derive(Default)]
+struct SessionEvents {
+    title: Option<String>,
+    wakeups: usize,
+    replies: Vec<String>,
+    size: Option<WindowSize>,
+    fg_color: Option<ColorSnapshot>,
+    bg_color: Option<ColorSnapshot>,
+    last_output_at: Option<Instant>,
+    output_bytes: u64,
+    bell_count: u64,
+}
+
+#[derive(Clone)]
+struct EventProxy {
+    events: Arc<Mutex<SessionEvents>>,
+    wake: Option<Arc<dyn Fn() + Send + Sync>>,
+}
+
+impl EventListener for EventProxy {
+    fn send_event(&self, event: Event) {
+        let should_wake = matches!(
+            &event,
+            Event::Wakeup | Event::Title(_) | Event::ResetTitle | Event::Bell
+        );
+        if let Ok(mut events) = self.events.lock() {
+            match event {
+                Event::Title(title) => events.title = Some(title),
+                Event::ResetTitle => events.title = None,
+                Event::Wakeup => events.wakeups = events.wakeups.saturating_add(1),
+                Event::Bell => events.bell_count = events.bell_count.saturating_add(1),
+                Event::PtyWrite(text) => events.replies.push(text),
+                Event::TextAreaSizeRequest(format) => {
+                    if let Some(size) = events.size {
+                        events.replies.push(format(size));
+                    }
+                }
+                Event::ColorRequest(index, format) => {
+                    let color = if index <= 255 {
+                        indexed_color(index as u8)
+                    } else if index == 256 {
+                        events.fg_color.unwrap_or(ColorSnapshot {
+                            r: 230,
+                            g: 236,
+                            b: 241,
+                        })
+                    } else {
+                        events.bg_color.unwrap_or(ColorSnapshot {
+                            r: 14,
+                            g: 17,
+                            b: 20,
+                        })
+                    };
+                    events.replies.push(format(Rgb {
+                        r: color.r,
+                        g: color.g,
+                        b: color.b,
+                    }));
+                }
+                _ => {}
+            }
+        }
+        if self.wake.is_some() && should_wake {
+            if let Some(wake) = &self.wake {
+                wake();
+            }
+        }
+    }
+}
+
+pub struct TerminalSession {
+    terminal: Arc<Mutex<Term<EventProxy>>>,
+    process: Arc<Mutex<Option<PtyProcess>>>,
+    state: Arc<Mutex<SessionState>>,
+    events: Arc<Mutex<SessionEvents>>,
+    reader_thread: Option<JoinHandle<()>>,
+    monitor_thread: Option<JoinHandle<()>>,
+    #[cfg(windows)]
+    process_id: u32,
+    #[cfg(windows)]
+    writer: Arc<Mutex<std::fs::File>>,
+}
+
+impl TerminalSession {
+    pub fn spawn(spec: PtySpawnSpec, cols: u16, rows: u16) -> Result<Self, String> {
+        Self::spawn_with_scrollback(spec, cols, rows, 10_000, None)
+    }
+
+    pub fn spawn_with_scrollback(
+        spec: PtySpawnSpec,
+        cols: u16,
+        rows: u16,
+        scrollback: usize,
+        wake: Option<Arc<dyn Fn() + Send + Sync>>,
+    ) -> Result<Self, String> {
+        let mut process = PtyProcess::spawn(&spec, cols, rows)?;
+        #[cfg(windows)]
+        let process_id = process.process_id();
+        #[cfg(windows)]
+        let waiter = process.exit_waiter()?;
+        #[cfg(windows)]
+        let writer = Arc::new(Mutex::new(process.clone_writer().map_err(|e|e.to_string())?));
+        let reader = process
+            .take_reader()
+            .ok_or_else(|| "PTY reader unavailable".to_string())?;
+        let events = Arc::new(Mutex::new(SessionEvents {
+            size: Some(WindowSize { num_cols: cols, num_lines: rows, cell_width: 8, cell_height: 18 }),
+            ..SessionEvents::default()
+        }));
+        let state = Arc::new(Mutex::new(SessionState::Running));
+        let proxy = EventProxy {
+            events: Arc::clone(&events),
+            wake,
+        };
+        let terminal = Arc::new(Mutex::new(Term::new(
+            Config {
+                scrolling_history: scrollback,
+                ..Config::default()
+            },
+            &alacritty_terminal::term::test::TermSize::new(cols as usize, rows as usize),
+            proxy.clone(),
+        )));
+        let process = Arc::new(Mutex::new(Some(process)));
+        let terminal_for_thread = Arc::clone(&terminal);
+        let proxy_for_thread = proxy.clone();
+        #[cfg(not(windows))]
+        let process_for_reader = Arc::clone(&process);
+        #[cfg(windows)]
+        let writer_for_reader = writer.clone();
+        let reader_thread = std::thread::Builder::new()
+            .name("cm-terminal-reader".into())
+            .spawn(move || {
+                let mut reader = reader;
+                let mut parser: alacritty_terminal::vte::ansi::Processor<
+                    alacritty_terminal::vte::ansi::StdSyncHandler,
+                > = alacritty_terminal::vte::ansi::Processor::new();
+                let mut buffer = [0u8; 16 * 1024];
+                loop {
+                    match reader.read(&mut buffer) {
+                        Ok(0) => break,
+                        Ok(count) => {
+                            if let Ok(mut events) = proxy_for_thread.events.lock() {
+                                events.last_output_at = Some(Instant::now());
+                                events.output_bytes =
+                                    events.output_bytes.saturating_add(count as u64);
+                            }
+                            if let Ok(mut terminal) = terminal_for_thread.lock() {
+                                parser.advance(&mut *terminal, &buffer[..count]);
+                            }
+                            let replies = proxy_for_thread
+                                .events
+                                .lock()
+                                .map(|mut events| std::mem::take(&mut events.replies))
+                                .unwrap_or_default();
+                            if !replies.is_empty() {
+                                #[cfg(windows)]
+                                if let Ok(mut writer) = writer_for_reader.lock() {
+                                    for reply in replies {
+                                        let _ = writer.write_all(reply.as_bytes());
+                                    }
+                                    let _ = writer.flush();
+                                }
+                                #[cfg(not(windows))]
+                                if let Ok(mut process) = process_for_reader.lock() {
+                                    if let Some(process) = process.as_mut() {
+                                        for reply in replies {
+                                            let _ = process.write_input(reply.as_bytes());
+                                        }
+                                    }
+                                }
+                            }
+                            if parser.sync_bytes_count() == 0 {
+                                proxy_for_thread.send_event(Event::Wakeup);
+                            }
+                        }
+                        Err(_) => break,
+                    }
+                }
+            })
+            .map_err(|error| error.to_string())?;
+        let process_for_monitor = Arc::clone(&process);
+        let state_for_monitor = Arc::clone(&state);
+        let proxy_for_monitor = proxy.clone();
+        let monitor_thread = std::thread::Builder::new()
+            .name("cm-terminal-process".into())
+            .spawn(move || {
+                #[cfg(windows)] {
+                    let code = waiter.wait().ok();
+                    if let Ok(mut state) = state_for_monitor.lock() {
+                        *state = SessionState::Exited(code);
+                    }
+                    if let Ok(mut process) = process_for_monitor.lock() { process.take(); }
+                    proxy_for_monitor.send_event(Event::Wakeup);
+                }
+                #[cfg(not(windows))]
+                loop {
+                    let status = match process_for_monitor.lock() {
+                        Ok(mut process) => match process.as_mut() {
+                            Some(process) => process.try_exit_status().unwrap_or(Some(-1)),
+                            None => None,
+                        },
+                        Err(_) => Some(-1),
+                    };
+                    if let Some(code) = status {
+                        if let Ok(mut process) = process_for_monitor.lock() {
+                            process.take();
+                        }
+                        if let Ok(mut state) = state_for_monitor.lock() {
+                            *state = SessionState::Exited(Some(code));
+                        }
+                        proxy_for_monitor.send_event(Event::Wakeup);
+                        break;
+                    }
+                    let process_open = process_for_monitor
+                        .lock()
+                        .map(|process| process.is_some())
+                        .unwrap_or(false);
+                    if !process_open {
+                        if let Ok(mut state) = state_for_monitor.lock() {
+                            *state = SessionState::Exited(None);
+                        }
+                        proxy_for_monitor.send_event(Event::Wakeup);
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+            })
+            .map_err(|error| error.to_string())?;
+        Ok(Self {
+            terminal,
+            process,
+            state,
+            events,
+            reader_thread: Some(reader_thread),
+            monitor_thread: Some(monitor_thread),
+            #[cfg(windows)]
+            process_id,
+            #[cfg(windows)]
+            writer,
+        })
+    }
+
+    pub fn write_bytes(&self, bytes: &[u8]) -> Result<(), String> {
+        #[cfg(windows)] {
+            if !matches!(self.state(), SessionState::Running) { return Err("PTY process closed".into()); }
+            return self.writer.lock().map_err(|e|e.to_string())?
+                .write_all(bytes).map_err(|e|e.to_string());
+        }
+        #[cfg(not(windows))]
+        self.process
+            .lock()
+            .map_err(|_| "PTY process lock poisoned".to_string())?
+            .as_mut()
+            .ok_or_else(|| "PTY process closed".to_string())?
+            .write_input(bytes)
+            .map_err(|error| error.to_string())
+    }
+
+    pub fn write_str(&self, text: &str) -> Result<(), String> {
+        self.write_bytes(text.as_bytes())
+    }
+
+    pub fn paste_text(&self, text: &str) -> Result<(), String> {
+        // A pasted ESC must not be able to terminate the bracketed-paste wrapper.
+        let text = text.replace('\x1b', "").replace("\r\n", "\n");
+        let bracketed = self
+            .terminal
+            .lock()
+            .map_err(|_| "terminal lock poisoned".to_string())?
+            .mode()
+            .contains(TermMode::BRACKETED_PASTE);
+        if bracketed {
+            self.write_bytes(format!("\x1b[200~{text}\x1b[201~").as_bytes())
+        } else {
+            self.write_str(&text.replace('\n', "\r"))
+        }
+    }
+
+    pub fn resize(&self, cols: u16, rows: u16) -> Result<(), String> {
+        if let Ok(mut events) = self.events.lock() {
+            if let Some(size) = events.size.as_mut() { size.num_cols = cols; size.num_lines = rows; }
+        }
+        self.terminal
+            .lock()
+            .map_err(|_| "terminal lock poisoned".to_string())?
+            .resize(alacritty_terminal::term::test::TermSize::new(
+                cols as usize,
+                rows as usize,
+            ));
+        self.process
+            .lock()
+            .map_err(|_| "PTY process lock poisoned".to_string())?
+            .as_ref()
+            .ok_or_else(|| "PTY process closed".to_string())?
+            .resize(cols, rows)
+    }
+
+    pub fn set_cell_size(&self, width: u16, height: u16) {
+        if let Ok(mut events) = self.events.lock() {
+            if let Some(size) = events.size.as_mut() {
+                size.cell_width = width;
+                size.cell_height = height;
+            }
+        }
+    }
+
+    pub fn set_theme_colors(&self, fg: ColorSnapshot, bg: ColorSnapshot) {
+        if let Ok(mut events) = self.events.lock() {
+            events.fg_color = Some(fg);
+            events.bg_color = Some(bg);
+        }
+    }
+
+    pub fn activity(&self) -> SessionActivity {
+        self.events
+            .lock()
+            .map(|events| SessionActivity {
+                last_output_at: events.last_output_at,
+                output_bytes: events.output_bytes,
+                bell_count: events.bell_count,
+            })
+            .unwrap_or_default()
+    }
+
+    /// Lightweight screen text extraction for zero-config AI agent & subagent detection.
+    pub fn visible_lines(&self) -> Vec<String> {
+        let Ok(terminal) = self.terminal.lock() else {
+            return Vec::new();
+        };
+        let grid = terminal.grid();
+        let columns = grid.columns();
+        let rows = grid.screen_lines();
+        let mut lines = Vec::with_capacity(rows);
+        for row in 0..rows {
+            let line = Line(row as i32);
+            let mut text = String::with_capacity(columns);
+            for col in 0..columns {
+                let cell = &grid[line][Column(col)];
+                if cell
+                    .flags
+                    .intersects(Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER)
+                {
+                    continue;
+                }
+                text.push(cell.c);
+            }
+            let trimmed = text.trim_end();
+            if !trimmed.is_empty() {
+                lines.push(trimmed.to_string());
+            }
+        }
+        lines
+    }
+
+    #[cfg(windows)]
+    pub fn process_id(&self) -> u32 { self.process_id }
+
+    pub fn select_word(&self, line: i32, column: usize) -> Result<(), String> {
+        let mut terminal = self.terminal.lock().map_err(|e| e.to_string())?;
+        terminal.selection = Some(Selection::new(SelectionType::Semantic,
+            Point::new(Line(line), Column(column)), Side::Left));
+        Ok(())
+    }
+
+    pub fn select_cells(&self, start: (i32, usize), end: (i32, usize)) -> Result<(), String> {
+        self.set_selection(Point::new(Line(start.0), Column(start.1)),
+            Point::new(Line(end.0), Column(end.1)))
+    }
+
+    pub fn clear_screen(&self) -> Result<(), String> { self.write_bytes(b"\x0c") }
+
+    pub fn scroll_display(&self, delta_lines: i32) -> Result<(), String> {
+        self.terminal
+            .lock()
+            .map_err(|_| "terminal lock poisoned".to_string())?
+            .scroll_display(Scroll::Delta(delta_lines));
+        Ok(())
+    }
+
+    pub fn scroll_to_bottom(&self) -> Result<(), String> {
+        self.terminal
+            .lock()
+            .map_err(|_| "terminal lock poisoned".to_string())?
+            .scroll_display(Scroll::Bottom);
+        Ok(())
+    }
+
+    pub fn scroll_to_line(&self, target_line: i32) -> Result<(), String> {
+        let mut terminal = self
+            .terminal
+            .lock()
+            .map_err(|_| "terminal lock poisoned".to_string())?;
+        let rows = terminal.grid().screen_lines() as i32;
+        let history = terminal.grid().history_size() as i32;
+        let desired_top = (target_line - rows / 3).clamp(-history, 0);
+        let desired_offset = (-desired_top).clamp(0, history) as usize;
+        let current_offset = terminal.grid().display_offset() as i32;
+        let delta = desired_offset as i32 - current_offset;
+        if delta != 0 {
+            terminal.scroll_display(Scroll::Delta(delta));
+        }
+        Ok(())
+    }
+
+    /// Returns the absolute scrollback-aware row coordinate of the cursor (`history_size + cursor.line`)
+    /// along with the trimmed text currently on the cursor's line (useful for timeline anchors).
+    pub fn cursor_anchor(&self) -> (i32, String) {
+        let Ok(terminal) = self.terminal.lock() else {
+            return (0, String::new());
+        };
+        let grid = terminal.grid();
+        let line = grid.cursor.point.line;
+        let cols = grid.columns();
+        let mut text = String::with_capacity(cols);
+        for col in 0..cols {
+            let cell = &grid[line][Column(col)];
+            if cell
+                .flags
+                .intersects(Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER)
+            {
+                continue;
+            }
+            text.push(cell.c);
+        }
+        (line.0, text.trim().to_string())
+    }
+
+    /// Returns the plain text of a specific visible/scrollback line for URL/path click detection.
+    pub fn line_text_with_cols(&self, line_idx: i32) -> Vec<(char, usize, usize)> {
+        let Ok(terminal) = self.terminal.lock() else {
+            return Vec::new();
+        };
+        let grid = terminal.grid();
+        let rows = grid.screen_lines() as i32;
+        let history = grid.history_size() as i32;
+        if line_idx < -history || line_idx >= rows {
+            return Vec::new();
+        }
+        let line = Line(line_idx);
+        let cols = grid.columns();
+        let mut out = Vec::with_capacity(cols);
+        for col in 0..cols {
+            let cell = &grid[line][Column(col)];
+            if cell
+                .flags
+                .intersects(Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER)
+            {
+                continue;
+            }
+            let span = if cell.flags.contains(Flags::WIDE_CHAR) {
+                2
+            } else {
+                1
+            };
+            out.push((cell.c, col, span));
+        }
+        out
+    }
+
+    /// Case-insensitive search across scrollback and visible grid.
+    /// Returns `(line, start_col, col_span)` tuples, capped at 500 matches.
+    pub fn search_matches(&self, query: &str) -> Vec<(i32, usize, usize)> {
+        let needle = query.trim().to_lowercase();
+        if needle.is_empty() {
+            return Vec::new();
+        }
+        let Ok(terminal) = self.terminal.lock() else {
+            return Vec::new();
+        };
+        let grid = terminal.grid();
+        let columns = grid.columns();
+        let rows = grid.screen_lines() as i32;
+        let history = grid.history_size() as i32;
+        let needle_chars: Vec<char> = needle.chars().collect();
+        let mut matches = Vec::new();
+        for line_idx in -history..rows {
+            let line = Line(line_idx);
+            let mut row_chars: Vec<(char, usize, usize)> = Vec::with_capacity(columns);
+            for col in 0..columns {
+                let cell = &grid[line][Column(col)];
+                if cell
+                    .flags
+                    .intersects(Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER)
+                {
+                    continue;
+                }
+                let span = if cell.flags.contains(Flags::WIDE_CHAR) {
+                    2
+                } else {
+                    1
+                };
+                for lc in cell.c.to_lowercase() {
+                    row_chars.push((lc, col, span));
+                }
+            }
+            if row_chars.len() < needle_chars.len() {
+                continue;
+            }
+            let mut i = 0;
+            while i + needle_chars.len() <= row_chars.len() {
+                if (0..needle_chars.len()).all(|k| row_chars[i + k].0 == needle_chars[k]) {
+                    let start_col = row_chars[i].1;
+                    let last = row_chars[i + needle_chars.len() - 1];
+                    let end_col = last.1 + last.2;
+                    matches.push((line_idx, start_col, end_col.saturating_sub(start_col).max(1)));
+                    if matches.len() >= 500 {
+                        return matches;
+                    }
+                    i += needle_chars.len();
+                } else {
+                    i += 1;
+                }
+            }
+        }
+        matches
+    }
+
+    pub fn set_selection(&self, start: Point, end: Point) -> Result<(), String> {
+        let mut terminal = self
+            .terminal
+            .lock()
+            .map_err(|_| "terminal lock poisoned".to_string())?;
+        terminal.selection = Some(Selection::new(SelectionType::Simple, start, Side::Left));
+        if let Some(selection) = terminal.selection.as_mut() {
+            selection.update(end, Side::Right);
+        }
+        Ok(())
+    }
+
+    pub fn clear_selection(&self) -> Result<(), String> {
+        self.terminal
+            .lock()
+            .map_err(|_| "terminal lock poisoned".to_string())?
+            .selection = None;
+        Ok(())
+    }
+
+    pub fn selected_text(&self) -> Option<String> {
+        self.terminal.lock().ok()?.selection_to_string()
+    }
+
+    pub fn state(&self) -> SessionState {
+        self.state
+            .lock()
+            .map(|state| *state)
+            .unwrap_or(SessionState::Exited(None))
+    }
+
+    pub fn modes(&self) -> TerminalModes {
+        let Ok(terminal) = self.terminal.lock() else {
+            return TerminalModes::default();
+        };
+        terminal_modes(*terminal.mode())
+    }
+
+    pub fn title(&self) -> Option<String> {
+        self.events.lock().ok()?.title.clone()
+    }
+
+    pub fn snapshot(&self) -> Result<RenderSnapshot, String> {
+        let terminal = self
+            .terminal
+            .lock()
+            .map_err(|_| "terminal lock poisoned".to_string())?;
+        let title = self
+            .events
+            .lock()
+            .map_err(|_| "terminal event lock poisoned".to_string())?
+            .title
+            .clone();
+        Ok(render_snapshot(&terminal, title))
+    }
+
+    pub fn wait_for_exit(&self, timeout: Duration) -> SessionState {
+        let deadline = Instant::now() + timeout;
+        while Instant::now() < deadline {
+            if !matches!(self.state(), SessionState::Running) {
+                return self.state();
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        self.state()
+    }
+
+    pub fn kill(&self) -> Result<(), String> {
+        if let Some(process) = self
+            .process
+            .lock()
+            .map_err(|_| "PTY process lock poisoned".to_string())?
+            .as_ref()
+        {
+            process.kill()?;
+        }
+        Ok(())
+    }
+}
+
+fn terminal_modes(mode: TermMode) -> TerminalModes {
+    TerminalModes {
+        app_cursor: mode.contains(TermMode::APP_CURSOR),
+        bracketed_paste: mode.contains(TermMode::BRACKETED_PASTE),
+        mouse_reporting: mode.intersects(TermMode::MOUSE_MODE),
+        sgr_mouse: mode.contains(TermMode::SGR_MOUSE),
+        mouse_motion: mode.contains(TermMode::MOUSE_MOTION),
+        mouse_drag: mode.contains(TermMode::MOUSE_DRAG),
+    }
+}
+
+impl Drop for TerminalSession {
+    fn drop(&mut self) {
+        if let Ok(mut process) = self.process.lock() {
+            process.take();
+        }
+        if let Some(thread) = self.reader_thread.take() {
+            let _ = thread.join();
+        }
+        if let Some(thread) = self.monitor_thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+fn render_snapshot(terminal: &Term<EventProxy>, title: Option<String>) -> RenderSnapshot {
+    let grid = terminal.grid();
+    let columns = grid.columns();
+    let rows = grid.screen_lines();
+    let mut cells = Vec::with_capacity(rows);
+    for row in 0..rows {
+        let line = Line(row as i32 - grid.display_offset() as i32);
+        let mut cells_row = Vec::with_capacity(columns);
+        for column in 0..columns {
+            cells_row.push(snapshot_cell(&grid[line][Column(column)]));
+        }
+        cells.push(cells_row);
+    }
+    let cursor = grid.cursor.point;
+    let selection_range = terminal
+        .selection
+        .as_ref()
+        .and_then(|selection| selection.to_range(terminal))
+        .map(|range| SelectionRangeSnapshot {
+            start_line: range.start.line.0,
+            start_column: range.start.column.0,
+            end_line: range.end.line.0,
+            end_column: range.end.column.0,
+            block: range.is_block,
+        });
+    RenderSnapshot {
+        columns,
+        rows,
+        cells,
+        cursor: CursorSnapshot {
+            column: cursor.column.0,
+            line: cursor.line.0 + grid.display_offset() as i32,
+            shape: terminal.cursor_style().shape,
+            visible: terminal.mode().contains(TermMode::SHOW_CURSOR),
+        },
+        title,
+        alternate_screen: terminal.mode().contains(TermMode::ALT_SCREEN),
+        display_offset: grid.display_offset(),
+        scrollback_lines: grid.total_lines().saturating_sub(rows),
+        selection: terminal.selection_to_string(),
+        selection_range,
+    }
+}
+
+fn snapshot_cell(cell: &Cell) -> CellSnapshot {
+    CellSnapshot {
+        character: cell.c,
+        combining: cell.zerowidth().unwrap_or_default().to_vec(),
+        wide: cell.flags.contains(Flags::WIDE_CHAR),
+        foreground: color_snapshot(cell.fg),
+        background: color_snapshot(cell.bg),
+        fg_ansi: ansi_index(cell.fg),
+        bg_ansi: ansi_index(cell.bg),
+        wide_char_spacer: cell
+            .flags
+            .intersects(Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER),
+        bold: cell.flags.contains(Flags::BOLD),
+        italic: cell.flags.contains(Flags::ITALIC),
+        underline: cell.flags.intersects(Flags::ALL_UNDERLINES),
+        inverse: cell.flags.contains(Flags::INVERSE),
+    }
+}
+
+fn ansi_index(color: Color) -> Option<u8> {
+    match color {
+        Color::Indexed(index) if index < 16 => Some(index),
+        Color::Named(named) => match named {
+            NamedColor::Black | NamedColor::DimBlack => Some(0),
+            NamedColor::Red | NamedColor::DimRed => Some(1),
+            NamedColor::Green | NamedColor::DimGreen => Some(2),
+            NamedColor::Yellow | NamedColor::DimYellow => Some(3),
+            NamedColor::Blue | NamedColor::DimBlue => Some(4),
+            NamedColor::Magenta | NamedColor::DimMagenta => Some(5),
+            NamedColor::Cyan | NamedColor::DimCyan => Some(6),
+            NamedColor::White | NamedColor::DimWhite => Some(7),
+            NamedColor::BrightBlack => Some(8),
+            NamedColor::BrightRed => Some(9),
+            NamedColor::BrightGreen => Some(10),
+            NamedColor::BrightYellow => Some(11),
+            NamedColor::BrightBlue => Some(12),
+            NamedColor::BrightMagenta => Some(13),
+            NamedColor::BrightCyan => Some(14),
+            NamedColor::BrightWhite => Some(15),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+fn color_snapshot(color: Color) -> Option<ColorSnapshot> {
+    match color {
+        Color::Spec(Rgb { r, g, b }) => Some(ColorSnapshot { r, g, b }),
+        Color::Indexed(index) => Some(indexed_color(index)),
+        Color::Named(named) => named_color(named),
+    }
+}
+
+fn named_color(color: NamedColor) -> Option<ColorSnapshot> {
+    let index = match color {
+        NamedColor::Foreground | NamedColor::BrightForeground | NamedColor::DimForeground
+        | NamedColor::Background => return None,
+        NamedColor::Cursor => return None,
+        NamedColor::DimBlack
+        | NamedColor::DimRed
+        | NamedColor::DimGreen
+        | NamedColor::DimYellow
+        | NamedColor::DimBlue
+        | NamedColor::DimMagenta
+        | NamedColor::DimCyan
+        | NamedColor::DimWhite
+        | NamedColor::Black
+        | NamedColor::Red
+        | NamedColor::Green
+        | NamedColor::Yellow
+        | NamedColor::Blue
+        | NamedColor::Magenta
+        | NamedColor::Cyan
+        | NamedColor::White
+        | NamedColor::BrightBlack
+        | NamedColor::BrightRed
+        | NamedColor::BrightGreen
+        | NamedColor::BrightYellow
+        | NamedColor::BrightBlue
+        | NamedColor::BrightMagenta
+        | NamedColor::BrightCyan
+        | NamedColor::BrightWhite => color as u8,
+    };
+    Some(indexed_color(index))
+}
+
+fn indexed_color(index: u8) -> ColorSnapshot {
+    const ANSI: [[u8; 3]; 16] = [
+        [0, 0, 0],
+        [205, 0, 0],
+        [0, 205, 0],
+        [205, 205, 0],
+        [0, 0, 238],
+        [205, 0, 205],
+        [0, 205, 205],
+        [229, 229, 229],
+        [127, 127, 127],
+        [255, 0, 0],
+        [0, 255, 0],
+        [255, 255, 0],
+        [92, 92, 255],
+        [255, 0, 255],
+        [0, 255, 255],
+        [255, 255, 255],
+    ];
+    if index < 16 {
+        let [r, g, b] = ANSI[index as usize];
+        return ColorSnapshot { r, g, b };
+    }
+    if index < 232 {
+        let value = index - 16;
+        let red = value / 36;
+        let green = (value % 36) / 6;
+        let blue = value % 6;
+        let scale = |value| if value == 0 { 0 } else { value * 40 + 55 };
+        return ColorSnapshot {
+            r: scale(red),
+            g: scale(green),
+            b: scale(blue),
+        };
+    }
+    let value = 8 + (index.saturating_sub(232)) * 10;
+    ColorSnapshot {
+        r: value,
+        g: value,
+        b: value,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use cm_pty::shell::PtySpawnSpec;
+
+    #[cfg(windows)]
+    #[test]
+    fn real_cmd_output_reaches_ansi_grid_and_exits() {
+        let mut spec = PtySpawnSpec::new("cmd.exe");
+        spec.args = vec!["/D".into(), "/C".into(), "echo ANSI_OK".into()];
+        let session = TerminalSession::spawn(spec, 80, 24).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let snapshot = session.snapshot().unwrap();
+            let text: String = snapshot
+                .cells
+                .iter()
+                .flat_map(|row| row.iter().map(|cell| cell.character))
+                .collect();
+            if text.contains("ANSI_OK") {
+                break;
+            }
+            assert!(Instant::now() < deadline, "ANSI_OK not found: {text:?}");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(
+            session.wait_for_exit(Duration::from_secs(2)),
+            SessionState::Exited(Some(0))
+        );
+    }
+
+    #[test]
+    fn ansi_parser_populates_snapshot_text_colors_and_selection() {
+        let events = Arc::new(Mutex::new(SessionEvents::default()));
+        let proxy = EventProxy {
+            events: Arc::clone(&events),
+            wake: None,
+        };
+        let size = alacritty_terminal::term::test::TermSize::new(24, 4);
+        let mut terminal = Term::new(
+            Config {
+                scrolling_history: 8,
+                ..Config::default()
+            },
+            &size,
+            proxy,
+        );
+        let mut parser: alacritty_terminal::vte::ansi::Processor<
+            alacritty_terminal::vte::ansi::StdSyncHandler,
+        > = alacritty_terminal::vte::ansi::Processor::new();
+        parser.advance(
+            &mut terminal,
+            b"\x1b]2;M2-test\x07\x1b[31mANSI_OK\x1b[0m\r\n\xe4\xb8\xad",
+        );
+        terminal.selection = Some(Selection::new(
+            SelectionType::Simple,
+            Point::new(Line(0), Column(0)),
+            Side::Left,
+        ));
+        if let Some(selection) = terminal.selection.as_mut() {
+            selection.update(Point::new(Line(0), Column(6)), Side::Right);
+        }
+        let snapshot = render_snapshot(&terminal, events.lock().unwrap().title.clone());
+        let text: String = snapshot
+            .cells
+            .iter()
+            .flat_map(|row| row.iter().map(|cell| cell.character))
+            .collect();
+        assert!(text.contains("ANSI_OK"), "grid text: {text:?}");
+        assert_eq!(snapshot.title.as_deref(), Some("M2-test"));
+        assert!(!snapshot.alternate_screen);
+        assert!(snapshot.selection_range.is_some());
+        let red = snapshot
+            .cells
+            .iter()
+            .flatten()
+            .find(|cell| cell.character == 'A')
+            .unwrap();
+        assert_eq!(red.foreground, Some(ColorSnapshot { r: 205, g: 0, b: 0 }));
+        assert!(
+            snapshot
+                .cells
+                .iter()
+                .flatten()
+                .any(|cell| cell.wide_char_spacer)
+        );
+        parser.advance(&mut terminal, b"\x1b[?1049hALT");
+        assert!(render_snapshot(&terminal, None).alternate_screen);
+    }
+
+    #[test]
+    fn indexed_color_palette_maps_to_rgb() {
+        let snapshot = indexed_color(196);
+        assert_eq!(snapshot, ColorSnapshot { r: 255, g: 0, b: 0 });
+    }
+
+    #[test]
+    fn reports_input_modes_for_keyboard_and_mouse_encoding() {
+        let modes = terminal_modes(
+            TermMode::APP_CURSOR
+                | TermMode::BRACKETED_PASTE
+                | TermMode::MOUSE_REPORT_CLICK
+                | TermMode::SGR_MOUSE,
+        );
+        assert!(modes.app_cursor);
+        assert!(modes.bracketed_paste);
+        assert!(modes.mouse_reporting);
+        assert!(modes.sgr_mouse);
+    }
+}

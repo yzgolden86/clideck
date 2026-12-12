@@ -1,0 +1,944 @@
+//! Ultra-lightweight AI Agent & Subagent runtime monitor (zero daemon, zero extra deps).
+//!
+//! Combines two layers:
+//! 1. Zero-config terminal telemetry: inspects OSC title spinners, BEL notifications,
+//!    output bursts, permission prompts, and Claude/Codex subagent lines (`· 2 agents`, etc.).
+//! 2. Optional loopback HTTP hook server (`127.0.0.1:<ephemeral>` / `/api/claude-hook`)
+//!    compatible with both `CLIDECK_*` and `CLI_MANAGER_NOTIFY_*` hook scripts, receiving
+//!    exact `SubagentStart` / `SubagentStop` / `PermissionRequest` / `ToolStart` / `Stop` events.
+
+use cm_terminal::{SessionActivity, SessionState, TabId};
+use std::{
+    collections::HashMap,
+    io::{Read, Write},
+    net::{TcpListener, TcpStream},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    thread::JoinHandle,
+    time::{Duration, Instant},
+};
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum AgentStatus {
+    #[default]
+    Idle,
+    Running,
+    Attention,
+    Done,
+    Failed,
+}
+
+impl AgentStatus {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Idle => "空闲",
+            Self::Running => "运行中",
+            Self::Attention => "待确认",
+            Self::Done => "已完成",
+            Self::Failed => "异常",
+        }
+    }
+
+    pub fn color_hex(self) -> u32 {
+        match self {
+            Self::Idle => 0x64748b,
+            Self::Running => 0x8b5cf6,
+            Self::Attention => 0xff9e64,
+            Self::Done => 0x3dd68c,
+            Self::Failed => 0xf25e5e,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct SubagentEntry {
+    pub id: String,
+    pub label: String,
+    pub detail: String,
+    pub active: bool,
+    pub from_hook: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum TimelineKind {
+    Prompt,
+    Tool,
+    Subagent,
+    Attention,
+    Done,
+    Error,
+}
+
+impl TimelineKind {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Prompt => "提问",
+            Self::Tool => "工具",
+            Self::Subagent => "子代理",
+            Self::Attention => "待确认",
+            Self::Done => "完成",
+            Self::Error => "异常",
+        }
+    }
+
+    pub fn color_hex(self) -> u32 {
+        match self {
+            Self::Prompt => 0x60a5fa,
+            Self::Tool => 0x38bdf8,
+            Self::Subagent => 0xa78bfa,
+            Self::Attention => 0xff9e64,
+            Self::Done => 0x3dd68c,
+            Self::Error => 0xf25e5e,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct TimelineEvent {
+    pub seq: u64,
+    pub time_label: String,
+    pub kind: TimelineKind,
+    pub title: String,
+    pub detail: String,
+    pub line: Option<i32>,
+}
+
+const MAX_TIMELINE_EVENTS: usize = 200;
+
+fn current_hms() -> String {
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    // Approximate local time via UTC+8 offset if TZ unavailable? Use chrono-free or simple HH:MM:SS?
+    // Actually cm-core already uses chrono, or we can format local time cleanly using std/Win32 or chrono!
+    // Let's format local HH:MM:SS via Win32 GetLocalTime on Windows, UTC fallback otherwise.
+    #[cfg(windows)]
+    {
+        #[repr(C)]
+        struct SystemTime {
+            w_year: u16,
+            w_month: u16,
+            w_day_of_week: u16,
+            w_day: u16,
+            w_hour: u16,
+            w_minute: u16,
+            w_second: u16,
+            w_milliseconds: u16,
+        }
+        unsafe extern "system" {
+            fn GetLocalTime(lp_system_time: *mut SystemTime);
+        }
+        let mut st = SystemTime {
+            w_year: 0,
+            w_month: 0,
+            w_day_of_week: 0,
+            w_day: 0,
+            w_hour: 0,
+            w_minute: 0,
+            w_second: 0,
+            w_milliseconds: 0,
+        };
+        unsafe { GetLocalTime(&mut st) };
+        let _ = secs;
+        format!("{:02}:{:02}:{:02}", st.w_hour, st.w_minute, st.w_second)
+    }
+    #[cfg(not(windows))]
+    {
+        let day_secs = secs % 86_400;
+        format!(
+            "{:02}:{:02}:{:02}",
+            day_secs / 3600,
+            (day_secs % 3600) / 60,
+            day_secs % 60
+        )
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+pub(crate) struct TabAgentTelemetry {
+    pub status: AgentStatus,
+    pub status_detail: Option<String>,
+    pub subagents: Vec<SubagentEntry>,
+    pub timeline: Vec<TimelineEvent>,
+    timeline_seq: u64,
+    pub screen_subagent_count: usize,
+    pub seen_running: bool,
+    pub hook_controlled: bool,
+    pub last_bell_count: u64,
+    pub last_output_bytes: u64,
+    pub last_output_seen_at: Option<Instant>,
+}
+
+impl TabAgentTelemetry {
+    pub fn push_timeline(
+        &mut self,
+        kind: TimelineKind,
+        title: impl Into<String>,
+        detail: impl Into<String>,
+        line: Option<i32>,
+    ) {
+        let title = title.into();
+        let detail = detail.into();
+        if title.trim().is_empty() && detail.trim().is_empty() {
+            return;
+        }
+        // Deduplicate back-to-back identical events.
+        if self
+            .timeline
+            .last()
+            .is_some_and(|last| last.kind == kind && last.title == title && last.detail == detail)
+        {
+            return;
+        }
+        self.timeline_seq = self.timeline_seq.wrapping_add(1);
+        if self.timeline.len() >= MAX_TIMELINE_EVENTS {
+            self.timeline.remove(0);
+        }
+        self.timeline.push(TimelineEvent {
+            seq: self.timeline_seq,
+            time_label: current_hms(),
+            kind,
+            title,
+            detail,
+            line,
+        });
+    }
+
+    pub fn record_user_prompt(&mut self, raw_line: &str, line: Option<i32>) {
+        let cleaned = raw_line
+            .trim()
+            .trim_start_matches(|c: char| matches!(c, '❯' | '›' | '>' | '$' | '#' | ' '))
+            .trim();
+        // Strip PowerShell prompt prefix like `PS E:\Dev\foo> `
+        let cleaned = if let Some(rest) = cleaned.strip_prefix("PS ") {
+            rest.split_once('>').map(|(_, r)| r.trim()).unwrap_or(cleaned)
+        } else {
+            cleaned
+        };
+        if cleaned.is_empty()
+            || cleaned.starts_with("Ask Codex")
+            || cleaned.starts_with("Try \"")
+        {
+            return;
+        }
+        let summary: String = cleaned.chars().take(120).collect();
+        self.push_timeline(TimelineKind::Prompt, "发送指令", summary, line);
+    }
+    pub fn active_subagents(&self) -> usize {
+        let hook_active = self.subagents.iter().filter(|s| s.active).count();
+        if self.hook_controlled {
+            hook_active
+        } else {
+            hook_active.max(self.screen_subagent_count)
+        }
+    }
+
+    pub fn mark_focused(&mut self) {
+        if self.status == AgentStatus::Done {
+            self.status = AgentStatus::Idle;
+            self.status_detail = None;
+        }
+    }
+
+    pub fn apply_hook(&mut self, event: &HookPayload, tab_focused: bool) {
+        if !self.hook_controlled {
+            self.subagents.retain(|s| s.from_hook);
+            self.hook_controlled = true;
+        }
+        match event.event.as_str() {
+            "SessionStart" => {
+                self.status = AgentStatus::Idle;
+                self.status_detail = event.source.clone();
+            }
+            "UserPromptSubmit" | "PreInvocation" => {
+                self.status = AgentStatus::Running;
+                self.seen_running = true;
+                self.status_detail = Some("思考中".into());
+                if event.event == "UserPromptSubmit" {
+                    let msg = event
+                        .message
+                        .as_deref()
+                        .filter(|s| !s.trim().is_empty())
+                        .unwrap_or("提交新一轮对话");
+                    self.push_timeline(TimelineKind::Prompt, "用户提问", msg, None);
+                }
+            }
+            "ToolStart" | "AgentToolStart" => {
+                self.status = AgentStatus::Running;
+                self.seen_running = true;
+                let tool = event
+                    .tool_name
+                    .as_deref()
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("工具");
+                self.status_detail = Some(format!("执行 {tool}"));
+                self.push_timeline(
+                    TimelineKind::Tool,
+                    format!("调用 {tool}"),
+                    event.message.as_deref().unwrap_or(""),
+                    None,
+                );
+            }
+            "ToolStop" | "AgentToolStop" => {
+                if self.status == AgentStatus::Running {
+                    self.status_detail = Some("处理结果".into());
+                }
+            }
+            "SubagentStart" => {
+                self.status = AgentStatus::Running;
+                self.seen_running = true;
+                let id = event
+                    .agent_id
+                    .clone()
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| format!("sub-{}", self.subagents.len() + 1));
+                let label = event
+                    .agent_type
+                    .clone()
+                    .filter(|s| !s.is_empty())
+                    .or_else(|| event.title.clone().filter(|s| !s.is_empty()))
+                    .unwrap_or_else(|| "Subagent".into());
+                let detail = event
+                    .message
+                    .clone()
+                    .filter(|s| !s.is_empty())
+                    .or_else(|| event.tool_name.clone().filter(|s| !s.is_empty()))
+                    .unwrap_or_else(|| "运行中".into());
+                if let Some(existing) = self.subagents.iter_mut().find(|s| s.id == id) {
+                    existing.label = label;
+                    existing.detail = detail;
+                    existing.active = true;
+                    existing.from_hook = true;
+                } else {
+                    if self.subagents.len() >= 24 {
+                        if let Some(pos) = self.subagents.iter().position(|s| !s.active) {
+                            self.subagents.remove(pos);
+                        }
+                    }
+                    self.subagents.push(SubagentEntry {
+                        id,
+                        label: label.clone(),
+                        detail: detail.clone(),
+                        active: true,
+                        from_hook: true,
+                    });
+                }
+                self.push_timeline(
+                    TimelineKind::Subagent,
+                    format!("子代理 · {}", event.agent_type.as_deref().unwrap_or("Subagent")),
+                    event.message.as_deref().unwrap_or("开始运行"),
+                    None,
+                );
+                self.status_detail = Some(format!("{} 个子代理运行中", self.active_subagents()));
+            }
+            "SubagentStop" => {
+                if let Some(id) = event.agent_id.as_deref().filter(|s| !s.is_empty()) {
+                    if let Some(entry) = self.subagents.iter_mut().find(|s| s.id == id) {
+                        entry.active = false;
+                        entry.detail = "已完成".into();
+                    }
+                } else if let Some(entry) = self.subagents.iter_mut().rev().find(|s| s.active) {
+                    entry.active = false;
+                    entry.detail = "已完成".into();
+                }
+                let remaining = self.active_subagents();
+                if remaining > 0 {
+                    self.status_detail = Some(format!("{remaining} 个子代理运行中"));
+                } else if self.status == AgentStatus::Running {
+                    self.status_detail = Some("汇总结果".into());
+                }
+            }
+            "PermissionRequest" | "Notification" => {
+                self.status = AgentStatus::Attention;
+                let detail = event
+                    .message
+                    .clone()
+                    .filter(|s| !s.is_empty())
+                    .or_else(|| event.tool_name.clone().map(|t| format!("等待授权: {t}")))
+                    .unwrap_or_else(|| "等待确认".into());
+                self.push_timeline(TimelineKind::Attention, "等待人工确认", &detail, None);
+                self.status_detail = Some(detail);
+            }
+            "PermissionResult" => {
+                self.status = AgentStatus::Running;
+                self.seen_running = true;
+                self.status_detail = Some("已继续执行".into());
+            }
+            "Stop" => {
+                for entry in &mut self.subagents {
+                    if entry.active {
+                        entry.active = false;
+                        entry.detail = "已结束".into();
+                    }
+                }
+                self.status = if tab_focused {
+                    AgentStatus::Idle
+                } else {
+                    AgentStatus::Done
+                };
+                self.push_timeline(
+                    TimelineKind::Done,
+                    "回合完成",
+                    event.message.as_deref().unwrap_or("智能体已结束当前任务"),
+                    None,
+                );
+                self.status_detail = if tab_focused {
+                    None
+                } else {
+                    Some("本轮已完成".into())
+                };
+            }
+            "StopFailure" | "Interrupt" => {
+                for entry in &mut self.subagents {
+                    entry.active = false;
+                }
+                self.status = if event.event == "StopFailure" {
+                    AgentStatus::Failed
+                } else {
+                    AgentStatus::Idle
+                };
+                if event.event == "StopFailure" {
+                    self.push_timeline(
+                        TimelineKind::Error,
+                        "执行异常",
+                        event.message.as_deref().unwrap_or("任务中断或报错"),
+                        None,
+                    );
+                }
+                self.status_detail = event.message.clone().or_else(|| {
+                    (event.event == "StopFailure").then(|| "执行异常".into())
+                });
+            }
+            _ => {}
+        }
+    }
+
+    pub fn update_from_terminal(
+        &mut self,
+        state: SessionState,
+        osc_title: Option<&str>,
+        activity: SessionActivity,
+        visible_lines: &[String],
+        tab_focused: bool,
+        now: Instant,
+    ) {
+        if let SessionState::Exited(code) = state {
+            for entry in &mut self.subagents {
+                entry.active = false;
+            }
+            self.screen_subagent_count = 0;
+            self.status = match code {
+                Some(0) | None => AgentStatus::Idle,
+                Some(_) => AgentStatus::Failed,
+            };
+            self.status_detail = code.filter(|c| *c != 0).map(|c| format!("退出码 {c}"));
+            return;
+        }
+
+        // Always detect subagent counters from live screen lines (even if hooks aren't installed).
+        let (detected_count, detected_names) = detect_screen_subagents(visible_lines);
+        self.screen_subagent_count = detected_count;
+        if !self.hook_controlled {
+            self.subagents.retain(|s| s.from_hook);
+            for (idx, name) in detected_names.into_iter().enumerate() {
+                self.subagents.push(SubagentEntry {
+                    id: format!("screen-{idx}"),
+                    label: name,
+                    detail: "运行中".into(),
+                    active: true,
+                    from_hook: false,
+                });
+            }
+        }
+
+        let new_bytes = activity.output_bytes > self.last_output_bytes;
+        if new_bytes {
+            self.last_output_bytes = activity.output_bytes;
+            self.last_output_seen_at = Some(now);
+        }
+        let new_bell = activity.bell_count > self.last_bell_count;
+        if new_bell {
+            self.last_bell_count = activity.bell_count;
+        }
+
+        if self.hook_controlled {
+            return;
+        }
+
+        let title_spinning = osc_title.is_some_and(has_spinner_or_active_title);
+        let tail_start = visible_lines.len().saturating_sub(14);
+        let tail = &visible_lines[tail_start..];
+        let screen_attention = tail.iter().any(|line| looks_like_attention_prompt(line));
+        let screen_working = tail.iter().any(|line| looks_like_working_line(line));
+        let screen_prompt = tail.iter().rev().take(5).any(|line| looks_like_ready_prompt(line));
+        let recent_output = self
+            .last_output_seen_at
+            .is_some_and(|t| now.duration_since(t) < Duration::from_millis(1600));
+        let quiet_long_enough = self
+            .last_output_seen_at
+            .is_some_and(|t| now.duration_since(t) >= Duration::from_secs(2));
+
+        if screen_attention || (new_bell && !tab_focused) {
+            self.status = AgentStatus::Attention;
+            self.status_detail = Some("等待确认".into());
+        } else if title_spinning || screen_working || (detected_count > 0 && recent_output) {
+            self.status = AgentStatus::Running;
+            self.seen_running = true;
+            self.status_detail = if detected_count > 0 {
+                Some(format!("{detected_count} 个子代理"))
+            } else {
+                Some("运行中".into())
+            };
+        } else if self.seen_running && !tab_focused && quiet_long_enough && screen_prompt {
+            self.status = AgentStatus::Done;
+            self.seen_running = false;
+            self.status_detail = Some("本轮已完成".into());
+        } else if !recent_output && self.status == AgentStatus::Running {
+            if !tab_focused && self.seen_running {
+                self.status = AgentStatus::Done;
+                self.seen_running = false;
+                self.status_detail = Some("本轮已完成".into());
+            } else {
+                self.status = AgentStatus::Idle;
+                self.status_detail = None;
+            }
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct HookPayload {
+    pub tab_id: String,
+    pub event: String,
+    pub source: Option<String>,
+    pub title: Option<String>,
+    pub message: Option<String>,
+    pub agent_id: Option<String>,
+    pub agent_type: Option<String>,
+    pub tool_name: Option<String>,
+}
+
+impl HookPayload {
+    fn from_json_slice(bytes: &[u8]) -> Option<Self> {
+        let val: serde_json::Value = serde_json::from_slice(bytes).ok()?;
+        let obj = val.as_object()?;
+        let str_field = |k: &str| {
+            obj.get(k)
+                .and_then(|v| v.as_str())
+                .map(|s| s.to_string())
+        };
+        Some(Self {
+            tab_id: str_field("tabId")?,
+            event: str_field("event")?,
+            source: str_field("source"),
+            title: str_field("title"),
+            message: str_field("message"),
+            agent_id: str_field("agentId"),
+            agent_type: str_field("agentType"),
+            tool_name: str_field("toolName"),
+        })
+    }
+}
+
+pub(crate) struct AgentHookServer {
+    pub port: u16,
+    pub token: String,
+    stop: Arc<AtomicBool>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl AgentHookServer {
+    pub fn start() -> Result<(Self, async_channel::Receiver<HookPayload>), String> {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).map_err(|e| e.to_string())?;
+        let port = listener.local_addr().map_err(|e| e.to_string())?.port();
+        listener.set_nonblocking(true).map_err(|e| e.to_string())?;
+        let now_nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos() as u64)
+            .unwrap_or(0);
+        let token = format!(
+            "{:016x}{:016x}",
+            (std::process::id() as u64)
+                .wrapping_mul(0x517c_c1b7_2722_0a95)
+                ^ now_nanos,
+            now_nanos ^ (port as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15)
+        );
+        let (sender, receiver) = async_channel::bounded(128);
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_flag = stop.clone();
+        let expected_token = token.clone();
+        let thread = std::thread::Builder::new()
+            .name("clideck-hook-server".into())
+            .spawn(move || {
+                while !stop_flag.load(Ordering::Acquire) {
+                    match listener.accept() {
+                        Ok((stream, _)) => {
+                            let _ = handle_hook_connection(stream, &expected_token, &sender);
+                        }
+                        Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                            std::thread::sleep(Duration::from_millis(60));
+                        }
+                        Err(_) => break,
+                    }
+                }
+            })
+            .map_err(|e| e.to_string())?;
+        Ok((
+            Self {
+                port,
+                token,
+                stop,
+                thread: Some(thread),
+            },
+            receiver,
+        ))
+    }
+
+    pub fn inject_env(&self, tab_id: TabId, env: &mut HashMap<String, String>) {
+        let port = self.port.to_string();
+        let tab = format!("clideck-tab-{}", tab_id.0);
+        let url = format!("http://127.0.0.1:{port}/api/claude-hook");
+        env.entry("CLIDECK_HOOK_URL".into()).or_insert(url);
+        env.entry("CLIDECK_HOOK_PORT".into()).or_insert_with(|| port.clone());
+        env.entry("CLIDECK_HOOK_TOKEN".into())
+            .or_insert_with(|| self.token.clone());
+        env.entry("CLIDECK_TAB_ID".into())
+            .or_insert_with(|| tab.clone());
+        // Compatible with existing Claude Code / Codex hooks configured for CLI-Manager.
+        env.entry("CLI_MANAGER_NOTIFY_PORT".into()).or_insert(port);
+        env.entry("CLI_MANAGER_NOTIFY_TOKEN".into())
+            .or_insert_with(|| self.token.clone());
+        env.entry("CLI_MANAGER_TAB_ID".into()).or_insert(tab);
+    }
+}
+
+impl Drop for AgentHookServer {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Release);
+        if let Some(handle) = self.thread.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+pub(crate) fn parse_hook_tab_id(raw: &str) -> Option<TabId> {
+    raw.trim()
+        .strip_prefix("clideck-tab-")
+        .and_then(|id| id.parse::<u64>().ok())
+        .map(TabId)
+}
+
+fn handle_hook_connection(
+    mut stream: TcpStream,
+    expected_token: &str,
+    sender: &async_channel::Sender<HookPayload>,
+) -> std::io::Result<()> {
+    stream.set_nonblocking(false)?;
+    stream.set_read_timeout(Some(Duration::from_secs(2)))?;
+    stream.set_write_timeout(Some(Duration::from_secs(2)))?;
+
+    let mut buf = Vec::with_capacity(2048);
+    let mut chunk = [0u8; 2048];
+    let mut header_end = None;
+    let mut content_length = 0usize;
+    while buf.len() < 64 * 1024 {
+        let n = stream.read(&mut chunk)?;
+        if n == 0 {
+            break;
+        }
+        buf.extend_from_slice(&chunk[..n]);
+        if header_end.is_none() {
+            if let Some(pos) = find_subsequence(&buf, b"\r\n\r\n") {
+                header_end = Some(pos + 4);
+                let headers = String::from_utf8_lossy(&buf[..pos]);
+                for line in headers.lines().skip(1) {
+                    if let Some((k, v)) = line.split_once(':') {
+                        if k.trim().eq_ignore_ascii_case("content-length") {
+                            content_length = v.trim().parse().unwrap_or(0).min(64 * 1024);
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(end) = header_end {
+            if buf.len() >= end + content_length {
+                break;
+            }
+        }
+    }
+
+    let Some(end) = header_end else {
+        let _ = stream.write_all(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\n\r\n");
+        return Ok(());
+    };
+    let head = String::from_utf8_lossy(&buf[..end]);
+    let first_line = head.lines().next().unwrap_or("");
+    if !first_line.starts_with("POST ") {
+        let _ = stream.write_all(b"HTTP/1.1 405 Method Not Allowed\r\nContent-Length: 0\r\n\r\n");
+        return Ok(());
+    }
+    let authorized = head.lines().skip(1).any(|line| {
+        line.split_once(':').is_some_and(|(k, v)| {
+            k.trim().eq_ignore_ascii_case("authorization")
+                && v.trim().strip_prefix("Bearer ") == Some(expected_token)
+        })
+    });
+    if !authorized {
+        let _ = stream.write_all(b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\n\r\n");
+        return Ok(());
+    }
+    let body_end = (end + content_length).min(buf.len());
+    let body = &buf[end..body_end];
+    if let Some(payload) = HookPayload::from_json_slice(body) {
+        let _ = sender.try_send(payload);
+        let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}");
+    } else {
+        let _ = stream.write_all(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\n\r\n");
+    }
+    Ok(())
+}
+
+fn find_subsequence(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    haystack.windows(needle.len()).position(|w| w == needle)
+}
+
+fn has_spinner_or_active_title(title: &str) -> bool {
+    title
+        .chars()
+        .any(|c| ('\u{2800}'..='\u{28ff}').contains(&c) || matches!(c, '✳' | '✻' | '✽' | '✢' | '✶'))
+}
+
+fn looks_like_working_line(line: &str) -> bool {
+    let lower = line.to_ascii_lowercase();
+    if line
+        .chars()
+        .any(|c| ('\u{2801}'..='\u{28ff}').contains(&c))
+    {
+        return true;
+    }
+    lower.contains("esc to interrupt")
+        || lower.contains("ctrl+c to interrupt")
+        || lower.contains("thinking...")
+        || lower.contains("working...")
+        || lower.contains("running tool")
+        || lower.contains("running subagent")
+        || lower.contains("searching...")
+}
+
+fn looks_like_attention_prompt(line: &str) -> bool {
+    let lower = line.to_ascii_lowercase();
+    lower.contains("do you want to proceed")
+        || lower.contains("allow once")
+        || lower.contains("allow for this session")
+        || lower.contains("yes, allow")
+        || lower.contains("approve this")
+        || lower.contains("[y/n]")
+        || lower.contains("(y/n)")
+        || lower.contains("waiting for approval")
+}
+
+fn looks_like_ready_prompt(line: &str) -> bool {
+    let trimmed = line.trim();
+    trimmed.starts_with('❯')
+        || trimmed.starts_with("› ")
+        || trimmed.starts_with("> ")
+        || trimmed.contains("Ask Codex")
+        || trimmed.contains("Try \"")
+        || trimmed.ends_with("> ")
+        || (trimmed.starts_with("PS ") && trimmed.ends_with('>'))
+}
+
+/// Parse live subagent counts from Claude Code / Codex status bars and task rows,
+/// e.g. `← 1 agent`, `· 2 local agents`, `Running 3 subagents`, `Task(Explore)`.
+pub(crate) fn detect_screen_subagents(lines: &[String]) -> (usize, Vec<String>) {
+    let mut max_count = 0usize;
+    let mut names: Vec<String> = Vec::new();
+    let tail_start = lines.len().saturating_sub(22);
+    for line in &lines[tail_start..] {
+        let lower = line.to_ascii_lowercase();
+        if lower.contains("agent") || lower.contains("subagent") || lower.contains("background task")
+        {
+            let tokens: Vec<&str> = lower
+                .split(|c: char| !c.is_ascii_alphanumeric())
+                .filter(|t| !t.is_empty())
+                .collect();
+            for window in tokens.windows(2) {
+                if let Ok(n) = window[0].parse::<usize>() {
+                    if n > 0
+                        && n <= 64
+                        && matches!(
+                            window[1],
+                            "agent" | "agents" | "subagent" | "subagents" | "local" | "background"
+                        )
+                    {
+                        max_count = max_count.max(n);
+                    }
+                }
+            }
+            for window in tokens.windows(3) {
+                if let Ok(n) = window[0].parse::<usize>() {
+                    if n > 0
+                        && n <= 64
+                        && matches!(window[1], "local" | "running" | "active" | "background")
+                        && matches!(window[2], "agent" | "agents" | "subagent" | "subagents" | "task" | "tasks")
+                    {
+                        max_count = max_count.max(n);
+                    }
+                }
+            }
+        }
+        // Detect named subagent invocations like `Task(Explore)` or `Agent(Researcher)`
+        for prefix in ["Task(", "Agent(", "Subagent("] {
+            if let Some(rest) = line.split(prefix).nth(1) {
+                if let Some(name) = rest.split([')', ',', ':']).next() {
+                    let clean = name.trim().trim_matches('"').trim_matches('\'');
+                    if !clean.is_empty() && clean.len() <= 32 && !names.iter().any(|n| n == clean) {
+                        names.push(clean.to_string());
+                    }
+                }
+            }
+        }
+    }
+    if max_count > names.len() {
+        for idx in names.len()..max_count {
+            names.push(format!("子代理 #{}", idx + 1));
+        }
+    }
+    (max_count.max(names.len()), names)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_claude_and_codex_subagent_lines_without_false_positives() {
+        let static_codex_hint = vec!["← for agents · ? for shortcuts".to_string()];
+        assert_eq!(detect_screen_subagents(&static_codex_hint), (0, vec![]));
+
+        let claude_running = vec![
+            "▸ bypass permissions on (shift+tab to cycle) · ← 1 agent".to_string(),
+        ];
+        let (count, names) = detect_screen_subagents(&claude_running);
+        assert_eq!(count, 1);
+        assert_eq!(names.len(), 1);
+
+        let multi = vec![
+            "Task(Codebase Explorer) searching crates".to_string(),
+            "Running 2 local agents in background".to_string(),
+        ];
+        let (count, names) = detect_screen_subagents(&multi);
+        assert_eq!(count, 2);
+        assert_eq!(names[0], "Codebase Explorer");
+    }
+
+    #[test]
+    fn hook_lifecycle_tracks_subagents_attention_and_done_transitions() {
+        let mut t = TabAgentTelemetry::default();
+        t.apply_hook(
+            &HookPayload {
+                tab_id: "clideck-tab-2".into(),
+                event: "SubagentStart".into(),
+                source: Some("claude".into()),
+                title: None,
+                message: Some("Inspecting conpty.rs".into()),
+                agent_id: Some("ag-1".into()),
+                agent_type: Some("Explore".into()),
+                tool_name: None,
+            },
+            false,
+        );
+        assert_eq!(t.status, AgentStatus::Running);
+        assert_eq!(t.active_subagents(), 1);
+        assert_eq!(t.subagents[0].label, "Explore");
+
+        t.apply_hook(
+            &HookPayload {
+                tab_id: "clideck-tab-2".into(),
+                event: "PermissionRequest".into(),
+                source: Some("claude".into()),
+                title: None,
+                message: None,
+                agent_id: None,
+                agent_type: None,
+                tool_name: Some("Bash".into()),
+            },
+            false,
+        );
+        assert_eq!(t.status, AgentStatus::Attention);
+
+        t.apply_hook(
+            &HookPayload {
+                tab_id: "clideck-tab-2".into(),
+                event: "Stop".into(),
+                source: Some("claude".into()),
+                title: None,
+                message: None,
+                agent_id: None,
+                agent_type: None,
+                tool_name: None,
+            },
+            false,
+        );
+        assert_eq!(t.status, AgentStatus::Done);
+        assert_eq!(t.active_subagents(), 0);
+        t.mark_focused();
+        assert_eq!(t.status, AgentStatus::Idle);
+    }
+
+    #[test]
+    fn hook_server_validates_bearer_token_and_delivers_payload() {
+        let (server, rx) = AgentHookServer::start().unwrap();
+        let body = r#"{"tabId":"clideck-tab-7","event":"SubagentStart","agentId":"a1","agentType":"Researcher"}"#;
+        let mut bad = TcpStream::connect(("127.0.0.1", server.port)).unwrap();
+        let bad_req = format!(
+            "POST /api/claude-hook HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer wrong\r\nContent-Length: {}\r\n\r\n{}",
+            body.len(),
+            body
+        );
+        bad.write_all(bad_req.as_bytes()).unwrap();
+        let mut resp = [0u8; 64];
+        let n = bad.read(&mut resp).unwrap();
+        assert!(String::from_utf8_lossy(&resp[..n]).contains("401"));
+
+        let mut ok = TcpStream::connect(("127.0.0.1", server.port)).unwrap();
+        let ok_req = format!(
+            "POST /api/claude-hook HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {}\r\nContent-Length: {}\r\n\r\n{}",
+            server.token,
+            body.len(),
+            body
+        );
+        ok.write_all(ok_req.as_bytes()).unwrap();
+        let n = ok.read(&mut resp).unwrap();
+        assert!(String::from_utf8_lossy(&resp[..n]).contains("200"));
+
+        let received = rx.recv_blocking().unwrap();
+        assert_eq!(parse_hook_tab_id(&received.tab_id), Some(TabId(7)));
+        assert_eq!(received.agent_type.as_deref(), Some("Researcher"));
+    }
+
+    #[test]
+    fn timeline_records_prompts_strips_prefixes_and_enforces_cap() {
+        let mut t = TabAgentTelemetry::default();
+        t.record_user_prompt("PS E:\\Dev> cargo test --workspace", Some(-42));
+        assert_eq!(t.timeline.len(), 1);
+        assert_eq!(t.timeline[0].kind, TimelineKind::Prompt);
+        assert_eq!(t.timeline[0].title, "发送指令");
+        assert_eq!(t.timeline[0].detail, "cargo test --workspace");
+        assert_eq!(t.timeline[0].line, Some(-42));
+
+        // Empty or prompt-only lines are ignored
+        t.record_user_prompt("   >   ", Some(-41));
+        assert_eq!(t.timeline.len(), 1);
+
+        // Cap at MAX_TIMELINE_EVENTS
+        for i in 0..(MAX_TIMELINE_EVENTS + 15) {
+            t.push_timeline(TimelineKind::Tool, format!("tool-{i}"), "", Some(-(i as i32)));
+        }
+        assert_eq!(t.timeline.len(), MAX_TIMELINE_EVENTS);
+        assert_eq!(t.timeline.last().unwrap().title, format!("tool-{}", MAX_TIMELINE_EVENTS + 14));
+    }
+}

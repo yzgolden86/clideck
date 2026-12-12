@@ -1,0 +1,903 @@
+use crate::{
+    modals::Modal,
+    state::ItemId,
+    ui::{
+        AppView, ContextMenu, OpenPalette,
+        components::{ButtonStyle, button, icon_button},
+        icons::{Icon, cli_icon_for, icon},
+        theme::{Theme, color},
+    },
+};
+use cm_core::{
+    model::{ProjectFilter, TreeNode},
+    presets::find_preset,
+};
+use gpui::{
+    AnyElement, Context, CursorStyle, FontWeight, IntoElement, MouseButton, Render, Window,
+    anchored, deferred, div, prelude::*, px,
+};
+
+#[derive(Clone)]
+struct TreeDrag {
+    item: ItemId,
+    label: String,
+    theme: Theme,
+}
+impl Render for TreeDrag {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .px(px(12.))
+            .py(px(7.))
+            .bg(self.theme.surface)
+            .text_color(self.theme.text)
+            .rounded(px(8.))
+            .border_1()
+            .border_color(self.theme.accent)
+            .shadow_md()
+            .child(self.label.clone())
+    }
+}
+
+struct Tooltip(String, Theme);
+impl Render for Tooltip {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .max_w(px(480.))
+            .p(px(9.))
+            .rounded(px(7.))
+            .bg(self.1.surface)
+            .border_1()
+            .border_color(self.1.border_strong)
+            .text_color(self.1.text)
+            .text_size(px(11.))
+            .child(self.0.clone())
+    }
+}
+
+fn indent_guides(depth: usize, t: Theme) -> gpui::Div {
+    div()
+        .absolute()
+        .inset_0()
+        .children((0..depth).map(|level| {
+            div()
+                .absolute()
+                .left(px(12. + level as f32 * 14.))
+                .top_0()
+                .bottom_0()
+                .w(px(1.))
+                .bg(t.border_subtle)
+        }))
+}
+
+impl AppView {
+    pub fn render_sidebar(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        let t = self.t();
+        if self.sidebar_hidden {
+            return div().into_any_element();
+        }
+        let tree = self.state.tree(self.search.read(cx).value());
+        let empty = tree.is_empty();
+        let mut rows = Vec::new();
+        self.tree_rows(tree, 0, cx, &mut rows);
+        let counts = [
+            self.state.projects.len(),
+            self.state.open_ids.len(),
+            self.state.projects.iter().filter(|p| p.pinned).count(),
+        ];
+        let width = self.active_sidebar_width();
+        div()
+            .flex()
+            .h_full()
+            .w(px(width + 4.))
+            .flex_shrink_0()
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .w(px(width))
+                    .h_full()
+                    .bg(t.sidebar)
+                    .border_r_1()
+                    .border_color(t.border_subtle)
+                    .child(
+                        div()
+                            .px(px(12.))
+                            .pt(px(6.))
+                            .pb(px(10.))
+                            .flex()
+                            .flex_col()
+                            .gap(px(9.))
+                            // Top row matching upstream CLI-Manager: Projects + compact icons + pill "+ 新建"
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(5.))
+                                    .child(
+                                        div()
+                                            .text_size(px(14.))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(t.accent)
+                                            .child("Projects"),
+                                    )
+                                    .child(div().flex_1())
+                                    .child(
+                                        icon_button(
+                                            "collapse-sidebar",
+                                            Icon::PanelLeftClose,
+                                            "收起侧边栏 (Ctrl+B)",
+                                            t,
+                                        )
+                                        .rounded_full()
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.sidebar_hidden = true;
+                                            cx.notify();
+                                        })),
+                                    )
+                                    .child(
+                                        icon_button(
+                                            "new-group",
+                                            Icon::FolderPlus,
+                                            "新建分组 (Ctrl+Shift+N)",
+                                            t,
+                                        )
+                                        .rounded_full()
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.open_group(None, None, window, cx)
+                                        })),
+                                    )
+                                    .child(
+                                        button("new-project", "", ButtonStyle::Primary, t)
+                                            .w(px(26.))
+                                            .h(px(26.))
+                                            .px(px(0.))
+                                            .rounded_full()
+                                            .flex_shrink_0()
+                                            .child(icon(Icon::Plus, 13.5, t.accent_fg))
+                                            .tooltip(move |_, cx| {
+                                                cx.new(|_| Tooltip("新建项目 (Ctrl+N)".into(), t))
+                                                    .into()
+                                            })
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                this.open_project(None, None, false, window, cx)
+                                            })),
+                                    ),
+                            )
+                            // Whisper-quiet search input
+                            .child(
+                                div()
+                                    .h(px(30.))
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(7.))
+                                    .px(px(10.))
+                                    .rounded(px(10.))
+                                    .bg(t.input_bg)
+                                    .border_1()
+                                    .border_color(t.border.opacity(0.65))
+                                    .child(icon(Icon::Search, 12.5, t.muted))
+                                    .child(div().flex_1().min_w_0().child(self.search.clone()))
+                                    .when(!self.search.read(cx).value().is_empty(), |s| {
+                                        s.child(
+                                            icon_button("clear-search", Icon::X, "清空搜索", t)
+                                                .w(px(18.))
+                                                .h(px(18.))
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.search
+                                                        .update(cx, |input, cx| input.set("", cx))
+                                                })),
+                                        )
+                                    }),
+                            )
+                            // Clean recessed segmented filter track
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .p(px(2.))
+                                    .gap(px(2.))
+                                    .rounded(px(8.))
+                                    .bg(t.input_bg)
+                                    .border_1()
+                                    .border_color(t.border_subtle)
+                                    .children(
+                                        [
+                                            (ProjectFilter::All, "全部"),
+                                            (ProjectFilter::Open, "运行中"),
+                                            (ProjectFilter::Pinned, "置顶"),
+                                        ]
+                                        .into_iter()
+                                        .enumerate()
+                                        .map(|(index, (filter, label))| {
+                                            let active = self.state.filter == filter;
+                                            button(
+                                                format!("filter-{index}"),
+                                                "",
+                                                ButtonStyle::Ghost,
+                                                t,
+                                            )
+                                            .flex_1()
+                                            .h(px(23.))
+                                            .px(px(5.))
+                                            .gap(px(4.))
+                                            .text_size(px(11.))
+                                            .rounded(px(6.))
+                                            .when(active, |s| {
+                                                s.bg(t.surface)
+                                                    .border_color(t.border.opacity(0.75))
+                                                    .text_color(t.text)
+                                            })
+                                            .child(label)
+                                            .child(
+                                                div()
+                                                    .text_size(px(9.5))
+                                                    .text_color(if active {
+                                                        t.accent
+                                                    } else {
+                                                        t.muted
+                                                    })
+                                                    .child(counts[index].to_string()),
+                                            )
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.state.filter = filter;
+                                                cx.notify();
+                                            }))
+                                        }),
+                                    ),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .id("project-tree")
+                            .flex_1()
+                            .min_h_0()
+                            .overflow_y_scroll()
+                            .px(px(8.))
+                            .children(rows)
+                            .when(empty, |s| {
+                                s.child(
+                                    div()
+                                        .p(px(18.))
+                                        .text_size(px(11.5))
+                                        .text_color(t.muted)
+                                        .child(if self.state.projects.is_empty() {
+                                            "点击上方“+ 新建”添加第一个项目。"
+                                        } else {
+                                            "没有匹配的项目"
+                                        }),
+                                )
+                            })
+                            .child(
+                                div()
+                                    .id("root-drop")
+                                    .h(px(24.))
+                                    .mt(px(4.))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .rounded(px(7.))
+                                    .text_size(px(10.))
+                                    .text_color(gpui::transparent_black())
+                                    .drag_over::<TreeDrag>(move |s, _, _, _| {
+                                        s.bg(t.selected)
+                                            .border_1()
+                                            .border_color(t.accent)
+                                            .text_color(t.accent)
+                                    })
+                                    .on_drop(cx.listener(|this, drag: &TreeDrag, _, cx| {
+                                        let result = this.state.move_item(&drag.item, None, None);
+                                        this.changed(result, cx);
+                                    }))
+                                    .child("拖放到根级"),
+                            ),
+                    )
+                    // Ultra-clean icon-only bottom utility dock (Command Palette, Theme toggle, Settings)
+                    .child(
+                        div()
+                            .h(px(40.))
+                            .px(px(10.))
+                            .flex_shrink_0()
+                            .border_t_1()
+                            .border_color(t.border_subtle)
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(6.))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(4.))
+                                    .child(
+                                        icon_button(
+                                            "palette-button",
+                                            Icon::Command,
+                                            "快捷面板 (Ctrl+P)",
+                                            t,
+                                        )
+                                        .w(px(30.))
+                                        .h(px(28.))
+                                        .rounded(px(7.))
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.open_palette(&OpenPalette, window, cx)
+                                        })),
+                                    )
+                                    .child(
+                                        icon_button(
+                                            "quick-theme-button",
+                                            if t.is_dark { Icon::Sun } else { Icon::Moon },
+                                            if t.is_dark {
+                                                "切换到浅色模式"
+                                            } else {
+                                                "切换到深色模式"
+                                            },
+                                            t,
+                                        )
+                                        .w(px(30.))
+                                        .h(px(28.))
+                                        .rounded(px(7.))
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.toggle_dark_light(cx)
+                                        })),
+                                    ),
+                            )
+                            .child(
+                                icon_button("settings-button", Icon::Settings, "设置 (Ctrl+,)", t)
+                                    .w(px(30.))
+                                    .h(px(28.))
+                                    .rounded(px(7.))
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.open_settings(window, cx)
+                                    })),
+                            ),
+                    ),
+            )
+            .child(
+                div()
+                    .id("sidebar-resize")
+                    .w(px(4.))
+                    .h_full()
+                    .cursor(CursorStyle::ResizeLeftRight)
+                    .hover(|s| s.bg(t.accent.opacity(0.35)))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, event: &gpui::MouseDownEvent, _, cx| {
+                            this.resizing = true;
+                            this.resize_start =
+                                f32::from(event.position.x) - this.state.settings.sidebar_width;
+                            cx.stop_propagation();
+                        }),
+                    ),
+            )
+            .into_any_element()
+    }
+
+    fn tree_rows(
+        &self,
+        nodes: Vec<TreeNode>,
+        depth: usize,
+        cx: &mut Context<Self>,
+        rows: &mut Vec<AnyElement>,
+    ) {
+        let t = self.t();
+        let searching = !self.search.read(cx).value().trim().is_empty()
+            || self.state.filter != ProjectFilter::All;
+        for node in nodes {
+            match node {
+                TreeNode::Group {
+                    group,
+                    children,
+                    project_count,
+                } => {
+                    let item = ItemId::Group(group.id.clone());
+                    let select_id = group.id.clone();
+                    let menu_item = item.clone();
+                    let drop_id = group.id.clone();
+                    let reorder_target = item.clone();
+                    let reorder_parent = group.parent_id.clone();
+                    let expanded = !group.collapsed || searching;
+                    rows.push(
+                        div()
+                            .id(gpui::SharedString::from(format!(
+                                "before-group-{}",
+                                group.id
+                            )))
+                            .h(px(3.))
+                            .w_full()
+                            .drag_over::<TreeDrag>(move |s, _, _, _| s.bg(t.accent))
+                            .on_drop(cx.listener(move |this, drag: &TreeDrag, _, cx| {
+                                let result = this.state.move_item(
+                                    &drag.item,
+                                    reorder_parent.as_deref(),
+                                    Some(&reorder_target),
+                                );
+                                this.changed(result, cx);
+                            }))
+                            .into_any_element(),
+                    );
+                    rows.push(
+                        div()
+                            .id(gpui::SharedString::from(format!("group-{}", group.id)))
+                            .relative()
+                            .flex()
+                            .items_center()
+                            .h(px(31.))
+                            .gap(px(6.))
+                            .pl(px(6. + depth as f32 * 14.))
+                            .pr(px(8.))
+                            .rounded(px(8.))
+                            .cursor_pointer()
+                            .hover(|s| s.bg(t.surface_hover))
+                            .drag_over::<TreeDrag>(move |s, _, _, _| {
+                                s.bg(t.selected).border_1().border_color(t.accent)
+                            })
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                window.focus(&this.focus);
+                                let result = this.state.collapse(&select_id);
+                                this.changed(result, cx);
+                            }))
+                            .on_mouse_down(
+                                MouseButton::Right,
+                                cx.listener(
+                                    move |this, event: &gpui::MouseDownEvent, window, cx| {
+                                        window.focus(&this.focus);
+                                        this.menu = Some(ContextMenu {
+                                            item: menu_item.clone(),
+                                            position: event.position,
+                                        });
+                                        cx.stop_propagation();
+                                        cx.notify();
+                                    },
+                                ),
+                            )
+                            .on_drag(
+                                TreeDrag {
+                                    item,
+                                    label: group.name.clone(),
+                                    theme: t,
+                                },
+                                |drag, _, _, cx| cx.new(|_| drag.clone()),
+                            )
+                            .on_drop(cx.listener(move |this, drag: &TreeDrag, _, cx| {
+                                let result =
+                                    this.state.move_item(&drag.item, Some(&drop_id), None);
+                                this.changed(result, cx);
+                            }))
+                            .child(indent_guides(depth, t))
+                            .child(icon(
+                                if expanded {
+                                    Icon::ChevronDown
+                                } else {
+                                    Icon::ChevronRight
+                                },
+                                11.,
+                                t.muted,
+                            ))
+                            .child(icon(
+                                if expanded {
+                                    Icon::FolderOpen
+                                } else {
+                                    Icon::Folder
+                                },
+                                15.,
+                                color(&group.color, t.accent),
+                            ))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .text_ellipsis()
+                                    .text_size(px(12.))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(t.text)
+                                    .child(group.name),
+                            )
+                            .when(!group.bound_path.is_empty(), |s| {
+                                s.child(icon(Icon::Link, 11., t.muted))
+                            })
+                            .child(
+                                div()
+                                    .text_color(t.muted)
+                                    .text_size(px(10.5))
+                                    .child(project_count.to_string()),
+                            )
+                            .into_any_element(),
+                    );
+                    if expanded {
+                        self.tree_rows(children, depth + 1, cx, rows);
+                    }
+                }
+                TreeNode::Project { project } => {
+                    let item = ItemId::Project(project.id.clone());
+                    let id = project.id.clone();
+                    let menu_item = item.clone();
+                    let target = item.clone();
+                    let parent = project.group_id.clone();
+                    let preset = find_preset(&project.cli_tool);
+                    let accent = color(
+                        &project.color,
+                        preset
+                            .map(|p| color(p.accent_hex, t.accent))
+                            .unwrap_or(t.accent),
+                    );
+                    let selected = self.state.selected.as_deref() == Some(&project.id);
+                    let info = self.state.health.get(&project.id);
+                    let invalid = info.is_some_and(|i| !i.healthy);
+                    let branch = info.and_then(|i| i.branch.clone());
+                    let path = self.state.path(&project);
+                    let tip = if invalid {
+                        format!("目录不存在或不是文件夹：{path}")
+                    } else {
+                        path
+                    };
+                    let ext_id = project.id.clone();
+                    let row_group: gpui::SharedString = format!("proj-row-{}", project.id).into();
+                    rows.push(
+                        div()
+                            .id(gpui::SharedString::from(format!("project-{}", project.id)))
+                            .group(row_group.clone())
+                            .relative()
+                            .flex()
+                            .items_center()
+                            .h(px(33.))
+                            .my(px(1.))
+                            .gap(px(8.))
+                            .pl(px(18. + depth as f32 * 14.))
+                            .pr(px(6.))
+                            .rounded(px(8.))
+                            .cursor_pointer()
+                            .hover(|s| s.bg(t.surface_hover.opacity(0.72)))
+                            .when(selected, |s| s.bg(t.accent.opacity(0.11)))
+                            .when(selected, |s| {
+                                // Upstream project-tree.css restraint: 2.5px left accent bar + soft tint, no loud border box.
+                                s.child(
+                                    div()
+                                        .absolute()
+                                        .left(px(3.))
+                                        .top(px(7.))
+                                        .bottom(px(7.))
+                                        .w(px(2.5))
+                                        .rounded_full()
+                                        .bg(accent),
+                                )
+                            })
+                            .drag_over::<TreeDrag>(move |s, _, _, _| {
+                                s.border_t_2().border_color(t.accent)
+                            })
+                            .on_click(cx.listener(
+                                move |this, event: &gpui::ClickEvent, window, cx| {
+                                    window.focus(&this.focus);
+                                    this.state.selected = Some(id.clone());
+                                    if event.click_count() == 2 {
+                                        this.launch(&id, false, cx);
+                                    }
+                                    cx.notify();
+                                },
+                            ))
+                            .on_mouse_down(
+                                MouseButton::Right,
+                                cx.listener(
+                                    move |this, event: &gpui::MouseDownEvent, window, cx| {
+                                        window.focus(&this.focus);
+                                        this.state.selected = Some(menu_item.id().to_owned());
+                                        this.menu = Some(ContextMenu {
+                                            item: menu_item.clone(),
+                                            position: event.position,
+                                        });
+                                        cx.stop_propagation();
+                                        cx.notify();
+                                    },
+                                ),
+                            )
+                            .on_drag(
+                                TreeDrag {
+                                    item,
+                                    label: project.name.clone(),
+                                    theme: t,
+                                },
+                                |drag, _, _, cx| cx.new(|_| drag.clone()),
+                            )
+                            .on_drop(cx.listener(move |this, drag: &TreeDrag, _, cx| {
+                                let result = this.state.move_item(
+                                    &drag.item,
+                                    parent.as_deref(),
+                                    Some(&target),
+                                );
+                                this.changed(result, cx);
+                            }))
+                            .when(self.modal.is_none() && self.menu.is_none(), |s| {
+                                s.tooltip(move |_, cx| cx.new(|_| Tooltip(tip.clone(), t)).into())
+                            })
+                            .child(indent_guides(depth, t))
+                            // Pure colorful brand SVG directly on the row (no boxy grey rectangle)
+                            .child(icon(cli_icon_for(&project.cli_tool), 15.5, accent))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .text_size(px(12.5))
+                                    .when(selected, |s| s.font_weight(FontWeight::MEDIUM))
+                                    .text_color(if selected { t.text } else { t.text_secondary })
+                                    .text_ellipsis()
+                                    .child(project.name),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(5.))
+                                    .flex_shrink_0()
+                                    .when_some(branch, |s, branch| {
+                                        s.child(
+                                            div()
+                                                .flex()
+                                                .items_center()
+                                                .gap(px(3.))
+                                                .max_w(px(68.))
+                                                .h(px(17.))
+                                                .px(px(5.))
+                                                .rounded_full()
+                                                .bg(t.green_soft)
+                                                .text_color(t.green)
+                                                .text_size(px(9.5))
+                                                .child(icon(Icon::GitBranch, 9., t.green))
+                                                .child(
+                                                    div()
+                                                        .min_w_0()
+                                                        .text_ellipsis()
+                                                        .child(branch),
+                                                ),
+                                        )
+                                    })
+                                    .when(project.pinned, |s| {
+                                        s.child(icon(Icon::Pin, 10.5, t.accent))
+                                    })
+                                    .when(self.state.open_ids.contains(&project.id), |s| {
+                                        let id = project.id.clone();
+                                        let (agent_st, sub_count) =
+                                            self.project_agent_summary(&id, cx);
+                                        let dot_color: gpui::Hsla = match agent_st {
+                                            Some(
+                                                crate::workspace::agent_monitor::AgentStatus::Idle,
+                                            )
+                                            | None => t.green,
+                                            Some(other) => gpui::rgb(other.color_hex()).into(),
+                                        };
+                                        let purple: gpui::Hsla = gpui::rgb(0xa78bfa).into();
+                                        s.when(sub_count > 0, |s| {
+                                            s.child(
+                                                div()
+                                                    .h(px(16.))
+                                                    .px(px(4.))
+                                                    .rounded_full()
+                                                    .bg(purple.opacity(0.16))
+                                                    .flex()
+                                                    .items_center()
+                                                    .gap(px(2.))
+                                                    .text_size(px(9.))
+                                                    .text_color(purple)
+                                                    .child(icon(Icon::Zap, 8.5, purple))
+                                                    .child(format!("{sub_count}")),
+                                            )
+                                        })
+                                        .child(
+                                            div()
+                                                .id(gpui::SharedString::from(format!(
+                                                    "running-{id}"
+                                                )))
+                                                .w(px(14.))
+                                                .h(px(22.))
+                                                .flex()
+                                                .items_center()
+                                                .justify_center()
+                                                .child(
+                                                    div()
+                                                        .w(px(7.))
+                                                        .h(px(7.))
+                                                        .rounded_full()
+                                                        .bg(dot_color),
+                                                )
+                                                .on_click(cx.listener(
+                                                    move |this, _, window, cx| {
+                                                        cx.stop_propagation();
+                                                        this.focus_project_terminal(
+                                                            &id, window, cx,
+                                                        );
+                                                    },
+                                                )),
+                                        )
+                                    })
+                                    .when(invalid, |s| {
+                                        s.child(icon(Icon::AlertTriangle, 12.5, t.danger))
+                                    })
+                                    .child(
+                                        icon_button(
+                                            format!("proj-ext-{}", project.id),
+                                            Icon::ExternalLink,
+                                            "在外部终端打开",
+                                            t,
+                                        )
+                                        .w(px(20.))
+                                        .h(px(20.))
+                                        .rounded(px(5.))
+                                        .opacity(0.)
+                                        .group_hover(row_group, |s| s.opacity(0.9))
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            cx.stop_propagation();
+                                            this.launch(&ext_id, true, cx);
+                                        })),
+                                    ),
+                            )
+                            .into_any_element(),
+                    );
+                }
+            }
+        }
+    }
+
+    pub fn render_context_menu(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let menu = self.menu.as_ref()?;
+        let item = menu.item.clone();
+        let t = self.t();
+        let entries: Vec<(&str, &str, Icon)> = match &item {
+            ItemId::Project(id) => vec![
+                ("open", "打开终端", Icon::Terminal),
+                ("embedded", "在内置终端打开", Icon::Terminal),
+                ("external", "在外部终端打开", Icon::ExternalLink),
+                ("explorer", "在资源管理器中打开", Icon::FolderSearch),
+                (
+                    "pin",
+                    if self.state.project(id).is_some_and(|p| p.pinned) {
+                        "取消置顶"
+                    } else {
+                        "置顶项目"
+                    },
+                    Icon::Pin,
+                ),
+                ("edit", "编辑项目", Icon::Edit),
+                ("clone", "克隆项目", Icon::Copy),
+                ("move", "移动到分组…", Icon::Move),
+                ("up", "上移", Icon::ArrowUp),
+                ("down", "下移", Icon::ArrowDown),
+                ("closed", "从运行中列表移除", Icon::X),
+                ("delete", "删除项目…", Icon::Trash),
+            ],
+            ItemId::Group(_) => vec![
+                ("batch", "外部终端打开全部项目", Icon::ExternalLink),
+                ("new-project", "新建子项目", Icon::Plus),
+                ("new-group", "新建子分组", Icon::FolderPlus),
+                ("edit", "编辑分组", Icon::Edit),
+                ("move", "移动到分组…", Icon::Move),
+                ("up", "上移", Icon::ArrowUp),
+                ("down", "下移", Icon::ArrowDown),
+                ("delete", "删除分组…", Icon::Trash),
+            ],
+        };
+        Some(
+            deferred(
+                anchored().position(menu.position).snap_to_window().child(
+                    div()
+                        .id("context-menu")
+                        .w(px(224.))
+                        .p(px(5.))
+                        .rounded(px(10.))
+                        .bg(t.surface)
+                        .border_1()
+                        .border_color(t.border_strong)
+                        .shadow_lg()
+                        .occlude()
+                        .on_mouse_down_out(cx.listener(|this, _, _, cx| {
+                            this.menu = None;
+                            cx.notify();
+                        }))
+                        .children(entries.into_iter().map(|(action, label, mark)| {
+                            let item = item.clone();
+                            let danger = action == "delete";
+                            div()
+                                .when(matches!(action, "pin" | "edit" | "delete"), |s| {
+                                    s.pt(px(4.))
+                                        .mt(px(4.))
+                                        .border_t_1()
+                                        .border_color(t.border_subtle)
+                                })
+                                .child(
+                                    button(
+                                        format!("menu-{action}"),
+                                        "",
+                                        if danger {
+                                            ButtonStyle::Danger
+                                        } else {
+                                            ButtonStyle::Ghost
+                                        },
+                                        t,
+                                    )
+                                    .w_full()
+                                    .justify_start()
+                                    .h(px(29.))
+                                    .px(px(8.))
+                                    .gap(px(9.))
+                                    .text_color(if danger {
+                                        t.danger
+                                    } else {
+                                        t.text_secondary
+                                    })
+                                    .child(icon(mark, 13., if danger { t.danger } else { t.muted }))
+                                    .child(label)
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.menu = None;
+                                        this.menu_action(action, item.clone(), window, cx);
+                                    })),
+                                )
+                        })),
+                ),
+            )
+            .with_priority(3)
+            .into_any_element(),
+        )
+    }
+
+    fn menu_action(
+        &mut self,
+        action: &str,
+        item: ItemId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let id = item.id().to_owned();
+        match action {
+            "open" => self.launch(&id, false, cx),
+            "external" => self.launch(&id, true, cx),
+            "embedded" => {
+                let mode = self.state.settings.default_open_mode;
+                self.state.settings.default_open_mode = cm_core::settings::OpenMode::Embedded;
+                self.launch(&id, false, cx);
+                self.state.settings.default_open_mode = mode;
+            }
+            "explorer" => {
+                if let Some(p) = self.state.project(&id) {
+                    let result = cm_pty::external::open_in_explorer(std::path::Path::new(
+                        &self.state.path(p),
+                    ));
+                    self.changed(result, cx);
+                }
+            }
+            "pin" => {
+                let result = self.state.pin(&id);
+                self.changed(result, cx);
+            }
+            "edit" => match item {
+                ItemId::Project(_) => self.open_project(Some(&id), None, false, window, cx),
+                ItemId::Group(_) => self.open_group(Some(&id), None, window, cx),
+            },
+            "clone" => self.open_project(Some(&id), None, true, window, cx),
+            "new-project" => self.open_project(None, Some(&id), false, window, cx),
+            "new-group" => self.open_group(None, Some(&id), window, cx),
+            "up" | "down" => {
+                let result = self.state.nudge(&item, action == "down");
+                self.changed(result, cx);
+            }
+            "move" => {
+                self.modal = Some(Modal::Move(item));
+                self.dropdown = None;
+                window.focus(&self.focus);
+            }
+            "delete" => {
+                self.modal = Some(Modal::Delete(item));
+                self.dropdown = None;
+                window.focus(&self.focus);
+            }
+            "closed" => {
+                self.state.open_ids.remove(&id);
+                self.workspace.external_ids.remove(&id);
+                self.sync_running(cx);
+            }
+            "batch" => {
+                for id in self.state.descendant_projects(&id) {
+                    self.launch(&id, true, cx);
+                }
+            }
+            _ => {}
+        }
+        cx.notify();
+    }
+}
