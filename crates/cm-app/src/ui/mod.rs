@@ -83,6 +83,7 @@ pub(crate) struct AppView {
     pub system_fonts: Vec<String>,
     pub busy: bool,
     pub force_quit: bool,
+    pub update_state: crate::updater::UpdateState,
     pub sidebar_hidden: bool,
     pub resizing: bool,
     pub resize_start: f32,
@@ -168,6 +169,7 @@ impl AppView {
             system_fonts,
             busy: false,
             force_quit: false,
+            update_state: crate::updater::UpdateState::Idle,
             sidebar_hidden: false,
             resizing: false,
             resize_start: 0.,
@@ -198,7 +200,106 @@ impl AppView {
             }
         })
         .detach();
+        if smoke_test_ms.is_none() {
+            cx.spawn(async move |this, cx| {
+                cx.background_executor().timer(Duration::from_secs(3)).await;
+                let _ = this.update(cx, |this, cx| {
+                    this.check_for_updates(false, cx);
+                });
+            })
+            .detach();
+        }
         view
+    }
+
+    pub fn check_for_updates(&mut self, manual: bool, cx: &mut Context<Self>) {
+        if matches!(
+            self.update_state,
+            crate::updater::UpdateState::Checking | crate::updater::UpdateState::Downloading(_)
+        ) {
+            return;
+        }
+        self.update_state = crate::updater::UpdateState::Checking;
+        cx.notify();
+        let worker = cx
+            .background_executor()
+            .spawn(async { crate::updater::check_latest_release() });
+        cx.spawn(async move |this, cx| {
+            let result = worker.await;
+            let _ = this.update(cx, |this, cx| {
+                match result {
+                    Ok(Some(info)) => {
+                        let ver = info.version.clone();
+                        this.update_state = crate::updater::UpdateState::Available(info);
+                        if manual {
+                            this.modal = Some(Modal::Update);
+                        } else {
+                            this.message(Ok(format!("发现新版本 v{ver}，点击右下角可查看更新")), cx);
+                        }
+                    }
+                    Ok(None) => {
+                        this.update_state = crate::updater::UpdateState::UpToDate;
+                        if manual {
+                            this.message(
+                                Ok(format!(
+                                    "当前已是最新版本 v{}",
+                                    crate::updater::CURRENT_VERSION
+                                )),
+                                cx,
+                            );
+                        }
+                    }
+                    Err(err) => {
+                        if manual {
+                            this.update_state = crate::updater::UpdateState::Error(err.clone());
+                            this.message(Err(err), cx);
+                        } else {
+                            this.update_state = crate::updater::UpdateState::Idle;
+                        }
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub fn download_and_install_update(&mut self, cx: &mut Context<Self>) {
+        let info = match &self.update_state {
+            crate::updater::UpdateState::Available(info) => info.clone(),
+            _ => return,
+        };
+        self.update_state = crate::updater::UpdateState::Downloading(info.clone());
+        self.message(Ok(format!("正在下载 CliDeck v{} 安装包…", info.version)), cx);
+        cx.notify();
+
+        let dl_info = info.clone();
+        let worker = cx
+            .background_executor()
+            .spawn(async move { crate::updater::download_installer(&dl_info) });
+        cx.spawn(async move |this, cx| {
+            let result = worker.await;
+            let _ = this.update(cx, |this, cx| match result {
+                Ok(path) => match crate::updater::launch_installer(&path) {
+                    Ok(()) => {
+                        this.force_quit = true;
+                        this.shutdown_terminals(cx);
+                        cx.quit();
+                    }
+                    Err(err) => {
+                        this.update_state = crate::updater::UpdateState::Available(info);
+                        this.message(Err(err), cx);
+                        cx.notify();
+                    }
+                },
+                Err(err) => {
+                    this.update_state = crate::updater::UpdateState::Available(info);
+                    this.message(Err(err), cx);
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
     }
     pub fn active_settings(&self) -> &cm_core::settings::AppSettings {
         match &self.modal {

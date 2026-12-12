@@ -44,6 +44,7 @@ pub(crate) enum Modal {
     Move(ItemId),
     Restore(PathBuf),
     ConfirmClose(usize),
+    Update,
 }
 
 #[derive(Clone, Copy)]
@@ -387,6 +388,126 @@ impl AppView {
                 Some("仍然退出"),
                 460.,
             ),
+            Modal::Update => {
+                let (info_opt, downloading) = match &self.update_state {
+                    crate::updater::UpdateState::Available(info) => (Some(info.clone()), false),
+                    crate::updater::UpdateState::Downloading(info) => (Some(info.clone()), true),
+                    _ => (None, false),
+                };
+                if let Some(info) = info_opt {
+                    let html_url = info.html_url.clone();
+                    let has_installer = info.installer_url.is_some();
+                    let body = div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(12.))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(8.))
+                                        .child(
+                                            div()
+                                                .px(px(8.))
+                                                .py(px(3.))
+                                                .rounded_full()
+                                                .bg(t.pane_header)
+                                                .text_size(px(11.))
+                                                .text_color(t.muted)
+                                                .child(format!(
+                                                    "v{}",
+                                                    crate::updater::CURRENT_VERSION
+                                                )),
+                                        )
+                                        .child(div().text_color(t.muted).child("→"))
+                                        .child(
+                                            div()
+                                                .px(px(8.))
+                                                .py(px(3.))
+                                                .rounded_full()
+                                                .bg(t.accent.opacity(0.16))
+                                                .text_size(px(11.))
+                                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                                .text_color(t.accent)
+                                                .child(format!("v{}", info.version)),
+                                        ),
+                                )
+                                .child(
+                                    button("open-release-page", "在 GitHub 查看", ButtonStyle::Ghost, t)
+                                        .h(px(26.))
+                                        .px(px(8.))
+                                        .text_size(px(11.))
+                                        .on_click(cx.listener(move |_, _, _, _| {
+                                            let _ = std::process::Command::new("cmd")
+                                                .args(["/C", "start", "", &html_url])
+                                                .spawn();
+                                        })),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(11.5))
+                                .font_weight(gpui::FontWeight::MEDIUM)
+                                .text_color(t.text_secondary)
+                                .child("简要更新日志"),
+                        )
+                        .child(
+                            div()
+                                .id("update-notes")
+                                .max_h(px(220.))
+                                .overflow_y_scroll()
+                                .p(px(12.))
+                                .rounded(px(8.))
+                                .bg(t.input_bg)
+                                .border_1()
+                                .border_color(t.border_subtle)
+                                .text_size(px(12.))
+                                .text_color(t.text_secondary)
+                                .child(info.notes),
+                        )
+                        .when(downloading, |s| {
+                            s.child(
+                                div()
+                                    .text_size(px(11.5))
+                                    .text_color(t.accent)
+                                    .child("正在后台下载安装包，下载完成后将自动启动安装向导…"),
+                            )
+                        })
+                        .into_any_element();
+                    (
+                        "发现 CliDeck 新版本",
+                        "点击下方按钮可直接下载安装包并升级",
+                        body,
+                        if downloading {
+                            None
+                        } else if has_installer {
+                            Some("下载并安装更新")
+                        } else {
+                            None
+                        },
+                        520.,
+                    )
+                } else {
+                    (
+                        "软件更新",
+                        "",
+                        div()
+                            .text_color(t.muted)
+                            .child(format!(
+                                "当前已是最新版本 v{}",
+                                crate::updater::CURRENT_VERSION
+                            ))
+                            .into_any_element(),
+                        None,
+                        420.,
+                    )
+                }
+            }
         };
         let height = (f32::from(window.viewport_size().height) - 48.).max(300.);
         let viewport_width = (f32::from(window.viewport_size().width) - 40.).max(300.);
@@ -566,6 +687,9 @@ impl AppView {
                 self.modal = None;
                 self.shutdown_terminals(cx);
                 cx.quit();
+            }
+            Some(Modal::Update) => {
+                self.download_and_install_update(cx);
             }
             Some(Modal::Move(_)) => {}
             None => {

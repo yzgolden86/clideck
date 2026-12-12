@@ -5,6 +5,7 @@ mod modals;
 mod sidebar;
 mod state;
 mod ui;
+mod updater;
 mod workspace;
 
 use std::{

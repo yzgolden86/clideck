@@ -2541,13 +2541,50 @@ impl AppView {
                                 )
                             }),
                     )
-                    // Right: live terminal cols×rows + zoom badge + clickable theme pill
+                    // Right: live update badge + terminal cols×rows + zoom badge + clickable theme pill
                     .child(
                         div()
                             .flex_shrink_0()
                             .flex()
                             .items_center()
                             .gap(px(7.))
+                            .when_some(
+                                match &self.update_state {
+                                    crate::updater::UpdateState::Available(info) => {
+                                        Some((format!("发现新版本 v{}", info.version), false))
+                                    }
+                                    crate::updater::UpdateState::Downloading(info) => {
+                                        Some((format!("正在下载 v{}…", info.version), true))
+                                    }
+                                    _ => None,
+                                },
+                                |s, (label, _)| {
+                                    s.child(
+                                        div()
+                                            .id("status-update-pill")
+                                            .h(px(18.))
+                                            .px(px(7.))
+                                            .rounded_full()
+                                            .bg(t.accent.opacity(0.18))
+                                            .border_1()
+                                            .border_color(t.accent.opacity(0.45))
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(4.))
+                                            .cursor_pointer()
+                                            .text_size(px(10.))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(t.accent)
+                                            .hover(|h| h.bg(t.accent.opacity(0.28)))
+                                            .child(div().w(px(5.)).h(px(5.)).rounded_full().bg(t.accent))
+                                            .child(label)
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.modal = Some(crate::modals::Modal::Update);
+                                                cx.notify();
+                                            })),
+                                    )
+                                },
+                            )
                             .when_some(active_info, |s, (_, (cols, rows), font_size)| {
                                 s.child(
                                     div()

@@ -1696,6 +1696,64 @@ impl AppView {
                     ),
                 t,
             ))
+            .child(settings_section(
+                "软件更新",
+                {
+                    let (status_text, btn_label, open_modal) = match &self.update_state {
+                        crate::updater::UpdateState::Checking => {
+                            ("正在连接 GitHub 检查最新版本…".to_string(), "检查中…", false)
+                        }
+                        crate::updater::UpdateState::UpToDate => (
+                            format!("当前已是最新版本 v{}", crate::updater::CURRENT_VERSION),
+                            "重新检查",
+                            false,
+                        ),
+                        crate::updater::UpdateState::Available(info) => (
+                            format!("发现新版本 v{}（当前 v{}）", info.version, crate::updater::CURRENT_VERSION),
+                            "查看并更新",
+                            true,
+                        ),
+                        crate::updater::UpdateState::Downloading(info) => (
+                            format!("正在下载 v{} 安装包…", info.version),
+                            "查看进度",
+                            true,
+                        ),
+                        crate::updater::UpdateState::Error(err) => (err.clone(), "重试检查", false),
+                        crate::updater::UpdateState::Idle => (
+                            format!("当前版本 v{} · 来源 GitHub Releases", crate::updater::CURRENT_VERSION),
+                            "检查更新",
+                            false,
+                        ),
+                    };
+                    settings_row(
+                        "自动更新检测",
+                        &status_text,
+                        button(
+                            "settings-check-update",
+                            btn_label,
+                            if open_modal {
+                                ButtonStyle::Primary
+                            } else {
+                                ButtonStyle::Secondary
+                            },
+                            t,
+                        )
+                        .h(px(30.))
+                        .px(px(12.))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            if open_modal {
+                                this.modal = Some(Modal::Update);
+                                cx.notify();
+                            } else {
+                                this.check_for_updates(true, cx);
+                            }
+                        })),
+                        true,
+                        t,
+                    )
+                },
+                t,
+            ))
             .into_any_element()
     }
 
