@@ -11,7 +11,7 @@ use crate::{
 use cm_core::{db::Database, git_head::read_git_branch, settings::OpenMode};
 use cm_pty::{
     external::{launch_external_console, launch_windows_terminal},
-    shell::{ShellInfo, build_shell_launch, detect_shells},
+    shell::{ShellInfo, apply_shell_history_isolation, build_shell_launch, detect_shells},
 };
 use components::text_input::TextInput;
 use gpui::{
@@ -614,7 +614,9 @@ impl AppView {
                 tab.startup_cmd.as_deref(),
                 &tab.env_vars,
             ) {
-                Ok(spec) => {
+                Ok(mut spec) => {
+                    let history_mode = self.shell_history_mode(Some(&project.id));
+                    apply_shell_history_isolation(&mut spec, &tab.shell, &history_mode);
                     let request = OpenEmbeddedTerminal {
                         project_id: project.id,
                         title: project.name,

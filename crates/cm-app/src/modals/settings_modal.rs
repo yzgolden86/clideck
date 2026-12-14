@@ -1020,6 +1020,52 @@ impl AppView {
                             .child(switch_knob(f.settings.copy_on_select, t)),
                         false,
                         t,
+                    ))
+                    .child(settings_row(
+                        "终端历史指令隔离",
+                        "控制 PowerShell / Git Bash 中按 ↑ 回看历史命令的范围（默认仅本次标签页有效，不串台、不写盘）",
+                        div()
+                            .flex()
+                            .p(px(2.))
+                            .gap(px(2.))
+                            .rounded(px(8.))
+                            .bg(t.input_bg)
+                            .border_1()
+                            .border_color(t.border_subtle)
+                            .children(
+                                [
+                                    ("session", "仅本次标签页"),
+                                    ("project", "按项目隔离"),
+                                    ("global", "系统全局"),
+                                ]
+                                .into_iter()
+                                .map(|(val, label)| {
+                                    let active = f.settings.terminal_history_mode == val;
+                                    button(
+                                        format!("history-mode-{val}"),
+                                        label,
+                                        ButtonStyle::Ghost,
+                                        t,
+                                    )
+                                    .h(px(26.))
+                                    .px(px(10.))
+                                    .rounded(px(6.))
+                                    .text_size(px(11.5))
+                                    .when(active, |s| {
+                                        s.bg(t.surface)
+                                            .border_color(t.border)
+                                            .text_color(t.text)
+                                    })
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        if let Some(Modal::Settings(form)) = &mut this.modal {
+                                            form.settings.terminal_history_mode = val.into();
+                                        }
+                                        cx.notify();
+                                    }))
+                                }),
+                            ),
+                        false,
+                        t,
                     )),
                 t,
             ))

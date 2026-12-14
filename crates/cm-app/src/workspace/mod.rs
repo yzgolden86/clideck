@@ -19,7 +19,7 @@ use herdr_bridge::{HerdrServerInfo, HerdrTerminalInfo, HerdrUpdateState};
 use cm_core::git_head::read_git_branch;
 use cm_pty::{
     external::{ExternalTab, launch_external_console, launch_windows_terminal},
-    shell::{PtySpawnSpec, build_shell_launch},
+    shell::{PtySpawnSpec, ShellHistoryMode, apply_shell_history_isolation, build_shell_launch},
 };
 use cm_terminal::{DropEdge, LayoutManager, PaneId, PaneNode, SplitAxis, SplitId, TabId};
 use gpui::{
@@ -652,6 +652,32 @@ impl AppView {
             .count()
     }
 
+    pub(crate) fn shell_history_mode(&self, project_id: Option<&str>) -> ShellHistoryMode {
+        match self.state.settings.terminal_history_mode.as_str() {
+            "global" => ShellHistoryMode::Global,
+            "project" => {
+                if let Some(id) = project_id.filter(|s| !s.trim().is_empty()) {
+                    let safe: String = id
+                        .chars()
+                        .map(|c| {
+                            if c.is_ascii_alphanumeric() || matches!(c, '-' | '_') {
+                                c
+                            } else {
+                                '_'
+                            }
+                        })
+                        .collect();
+                    ShellHistoryMode::Project(
+                        self.state.paths.history_dir().join(format!("proj-{safe}.txt")),
+                    )
+                } else {
+                    ShellHistoryMode::Session
+                }
+            }
+            _ => ShellHistoryMode::Session,
+        }
+    }
+
     fn default_terminal_cwd(&self) -> PathBuf {
         std::env::var_os("USERPROFILE")
             .or_else(|| std::env::var_os("HOME"))
@@ -667,7 +693,9 @@ impl AppView {
             &self.state.settings.default_shell
         };
         let cwd = self.default_terminal_cwd();
-        let spec = build_shell_launch(shell, Some(&cwd), None, &HashMap::new())?;
+        let mut spec = build_shell_launch(shell, Some(&cwd), None, &HashMap::new())?;
+        let history_mode = self.shell_history_mode(None);
+        apply_shell_history_isolation(&mut spec, shell, &history_mode);
         Ok(OpenEmbeddedTerminal {
             project_id: String::new(),
             title: "Shell".into(),
@@ -797,7 +825,11 @@ impl AppView {
             tab.startup_cmd.as_deref(),
             &tab.env_vars,
         ) {
-            Ok(spec) => spec,
+            Ok(mut spec) => {
+                let history_mode = self.shell_history_mode(Some(&project.id));
+                apply_shell_history_isolation(&mut spec, &tab.shell, &history_mode);
+                spec
+            }
             Err(e) => {
                 self.message(Err(e), cx);
                 return;
@@ -1304,11 +1336,16 @@ impl AppView {
                     None,
                     &active.spec.env,
                 )
-                .map(|spec| OpenEmbeddedTerminal {
-                    project_id: active.project_id,
-                    title: active.title,
-                    spec,
-                    herdr_address: None,
+                .map(|mut spec| {
+                    let pid = (!active.project_id.is_empty()).then_some(active.project_id.as_str());
+                    let history_mode = self.shell_history_mode(pid);
+                    apply_shell_history_isolation(&mut spec, split_shell, &history_mode);
+                    OpenEmbeddedTerminal {
+                        project_id: active.project_id,
+                        title: active.title,
+                        spec,
+                        herdr_address: None,
+                    }
                 })
             }
             None => self.default_request(),

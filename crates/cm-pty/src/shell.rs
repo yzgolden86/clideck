@@ -112,6 +112,89 @@ pub fn detect_shells() -> Vec<ShellInfo> {
     .collect()
 }
 
+/// Controls how interactive shell command history (`↑` / PSReadLine / Bash `HISTFILE`) is scoped.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ShellHistoryMode {
+    /// Tab-local in-memory history only; never reads or writes global history files.
+    Session,
+    /// Dedicated per-project history file so each project keeps its own persistent history.
+    Project(PathBuf),
+    /// Native OS / shell global history behavior.
+    Global,
+}
+
+/// Apply shell command history isolation to a built [`PtySpawnSpec`].
+pub fn apply_shell_history_isolation(
+    spec: &mut PtySpawnSpec,
+    shell_key: &str,
+    mode: &ShellHistoryMode,
+) {
+    if matches!(mode, ShellHistoryMode::Global) {
+        return;
+    }
+    let key = normalize_shell_key(shell_key);
+    let effective = if key.contains(['\\', '/']) {
+        Path::new(&key)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .map(normalize_shell_key)
+            .unwrap_or(key)
+    } else {
+        key
+    };
+    match effective.as_str() {
+        "pwsh" | "powershell" => {
+            let filter = "{ param($l) -not $l.Contains('Set-PSReadLineOption -HistorySaveStyle') }";
+            let snippet = match mode {
+                ShellHistoryMode::Session => {
+                    let empty = env::temp_dir().join("clideck-empty-history.txt");
+                    let escaped = empty.to_string_lossy().replace('\'', "''");
+                    format!(
+                        "try {{ Set-PSReadLineOption -HistorySaveStyle SaveNothing -HistorySavePath '{escaped}' -AddToHistoryHandler {filter} }} catch {{}}; $global:__cm_p=$function:prompt; function global:prompt {{ $function:prompt=$global:__cm_p; Remove-Variable __cm_p -Scope Global -EA SilentlyContinue; Clear-History -EA SilentlyContinue; try {{ [Microsoft.PowerShell.PSConsoleReadLine]::ClearHistory() }} catch {{}}; & $function:prompt }}"
+                    )
+                }
+                ShellHistoryMode::Project(path) => {
+                    if let Some(parent) = path.parent() {
+                        let _ = std::fs::create_dir_all(parent);
+                    }
+                    let escaped = path.to_string_lossy().replace('\'', "''");
+                    format!(
+                        "try {{ Set-PSReadLineOption -HistorySaveStyle SaveIncrementally -HistorySavePath '{escaped}' -AddToHistoryHandler {filter} }} catch {{}}"
+                    )
+                }
+                ShellHistoryMode::Global => return,
+            };
+            if let Some(pos) = spec
+                .args
+                .iter()
+                .position(|arg| arg.eq_ignore_ascii_case("-Command"))
+            {
+                if let Some(existing) = spec.args.get_mut(pos + 1) {
+                    *existing = format!("{snippet}; {existing}");
+                }
+            } else {
+                spec.args.extend(["-Command".into(), snippet]);
+            }
+        }
+        "gitbash" | "bash" | "bash.exe" => match mode {
+            ShellHistoryMode::Session => {
+                spec.env.insert("HISTFILE".into(), "/dev/null".into());
+            }
+            ShellHistoryMode::Project(path) => {
+                if let Some(parent) = path.parent() {
+                    let _ = std::fs::create_dir_all(parent);
+                }
+                spec.env.insert(
+                    "HISTFILE".into(),
+                    path.to_string_lossy().replace('\\', "/"),
+                );
+            }
+            ShellHistoryMode::Global => {}
+        },
+        _ => {}
+    }
+}
+
 /// Build an interactive shell launch specification.
 pub fn build_shell_launch(
     shell_key: &str,
@@ -417,5 +500,33 @@ mod tests {
         let cmd = build_shell_launch("cmd.exe", None, None, &HashMap::new()).unwrap();
         assert_eq!(cmd.exe, "cmd.exe");
         assert_eq!(cmd.args, ["/D", "/K"]);
+    }
+
+    #[test]
+    fn history_isolation_configures_powershell_and_gitbash() {
+        let env = HashMap::new();
+        let mut blank_pwsh = build_shell_launch("pwsh", None, None, &env).unwrap();
+        apply_shell_history_isolation(&mut blank_pwsh, "pwsh", &ShellHistoryMode::Session);
+        assert_eq!(blank_pwsh.args[2], "-Command");
+        assert!(blank_pwsh.args[3].contains("SaveNothing"));
+        assert!(blank_pwsh.args[3].contains("clideck-empty-history.txt"));
+
+        let mut cmd_pwsh = build_shell_launch("pwsh", None, Some("codex"), &env).unwrap();
+        let hist = PathBuf::from(r"C:\tmp\proj-1.txt");
+        apply_shell_history_isolation(&mut cmd_pwsh, "pwsh", &ShellHistoryMode::Project(hist));
+        assert_eq!(cmd_pwsh.args[2], "-Command");
+        assert!(cmd_pwsh.args[3].contains("SaveIncrementally"));
+        assert!(cmd_pwsh.args[3].ends_with("; codex"));
+
+        let mut global_pwsh = build_shell_launch("pwsh", None, None, &env).unwrap();
+        apply_shell_history_isolation(&mut global_pwsh, "pwsh", &ShellHistoryMode::Global);
+        assert_eq!(global_pwsh.args, ["-NoLogo", "-NoExit"]);
+
+        let mut bash_spec = PtySpawnSpec::new("bash.exe");
+        apply_shell_history_isolation(&mut bash_spec, "gitbash", &ShellHistoryMode::Session);
+        assert_eq!(
+            bash_spec.env.get("HISTFILE").map(String::as_str),
+            Some("/dev/null")
+        );
     }
 }

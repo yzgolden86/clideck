@@ -21,9 +21,9 @@ mod windows_impl {
         COORD, ClosePseudoConsole, CreatePseudoConsole, HPCON, ResizePseudoConsole,
     };
     use windows_sys::Win32::System::JobObjects::{
-        AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
-        JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
-        SetInformationJobObject, TerminateJobObject,
+        AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_BREAKAWAY_OK,
+        JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+        JobObjectExtendedLimitInformation, SetInformationJobObject, TerminateJobObject,
     };
     use windows_sys::Win32::System::Pipes::CreatePipe;
     use windows_sys::Win32::System::Threading::{
@@ -66,7 +66,11 @@ mod windows_impl {
                 }
                 let handle = Handle(job);
                 let mut limits: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = zeroed();
-                limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+                // Allow explicit detached daemons (e.g. `codex app-server --managed-daemon`, `herdr-core`)
+                // to break away so closing one tab never kills shared background servers used by other tabs,
+                // while still cleanly terminating normal tab child processes on Job close.
+                limits.BasicLimitInformation.LimitFlags =
+                    JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | JOB_OBJECT_LIMIT_BREAKAWAY_OK;
                 if SetInformationJobObject(
                     handle.0,
                     JobObjectExtendedLimitInformation,
@@ -304,6 +308,25 @@ mod windows_impl {
             self.job.terminate();
             Ok(())
         }
+        #[cfg(test)]
+        pub(crate) fn job_limit_flags(&self) -> Result<u32, String> {
+            use windows_sys::Win32::System::JobObjects::QueryInformationJobObject;
+            let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = unsafe { zeroed() };
+            let ok = unsafe {
+                QueryInformationJobObject(
+                    self.job.0.0,
+                    JobObjectExtendedLimitInformation,
+                    &mut info as *mut _ as *mut c_void,
+                    size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+                    null_mut(),
+                )
+            };
+            if ok == 0 {
+                Err(last_error("QueryInformationJobObject"))
+            } else {
+                Ok(info.BasicLimitInformation.LimitFlags)
+            }
+        }
     }
 
     impl Drop for PtyProcess {
@@ -473,5 +496,76 @@ mod tests {
         read_result.unwrap();
         assert!(output.contains("HELLO_CM_PTY"), "output was {output:?}");
         assert_eq!(exit_code, Some(0));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn job_allows_explicit_breakaway_while_keeping_kill_on_close() {
+        use windows_sys::Win32::System::JobObjects::{
+            JOB_OBJECT_LIMIT_BREAKAWAY_OK, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+        };
+        let mut spec = PtySpawnSpec::new("cmd.exe");
+        spec.args = vec!["/D".into(), "/C".into(), "echo BREAKAWAY_TEST".into()];
+        let process = PtyProcess::spawn(&spec, 80, 24).unwrap();
+        let flags = process.job_limit_flags().unwrap();
+        assert_ne!(flags & JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, 0);
+        assert_ne!(flags & JOB_OBJECT_LIMIT_BREAKAWAY_OK, 0);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn pwsh_session_history_isolation_keeps_up_arrow_clean() {
+        let shell_key = if crate::shell::detect_shells().iter().any(|s| s.key == "pwsh") {
+            "pwsh"
+        } else {
+            "powershell"
+        };
+        let mut spec =
+            crate::shell::build_shell_launch(shell_key, None, None, &Default::default()).unwrap();
+        crate::shell::apply_shell_history_isolation(
+            &mut spec,
+            shell_key,
+            &crate::shell::ShellHistoryMode::Session,
+        );
+        let mut process = PtyProcess::spawn(&spec, 120, 30).unwrap();
+        let mut reader = process.take_reader().unwrap();
+        let collected = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
+        let reader_buf = std::sync::Arc::clone(&collected);
+        let reader_thread = std::thread::spawn(move || {
+            let mut buf = [0u8; 4096];
+            while let Ok(n) = reader.read(&mut buf) {
+                if n == 0 {
+                    break;
+                }
+                if let Ok(mut guard) = reader_buf.lock() {
+                    guard.push_str(&String::from_utf8_lossy(&buf[..n]));
+                }
+            }
+        });
+        let wait_for = |needle: &str, timeout_ms: u64| {
+            let deadline = Instant::now() + Duration::from_millis(timeout_ms);
+            while Instant::now() < deadline {
+                if collected.lock().is_ok_and(|s| s.contains(needle)) {
+                    return true;
+                }
+                std::thread::sleep(Duration::from_millis(40));
+            }
+            false
+        };
+        assert!(wait_for("PS ", 8000), "shell prompt never appeared");
+        std::thread::sleep(Duration::from_millis(200));
+        let _ = process.write_input(b"\x1b[A\x1b[A");
+        std::thread::sleep(Duration::from_millis(300));
+        let _ = process.write_input(b"echo CLEAN_TAB_HISTORY_OK\r\n");
+        assert!(wait_for("CLEAN_TAB_HISTORY_OK", 6000), "echo never appeared");
+        let _ = process.write_input(b"exit\r\n");
+        std::thread::sleep(Duration::from_millis(400));
+        drop(process);
+        let _ = reader_thread.join();
+        let output = collected.lock().unwrap().clone();
+        assert!(
+            !output.contains("Set-PSReadLineOption"),
+            "bootstrap command leaked into Up Arrow history: {output:?}"
+        );
     }
 }

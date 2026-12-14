@@ -43,6 +43,7 @@ pub struct AppSettings {
     pub taskbar_flash_on_notify: bool,
     pub copy_on_select: bool,
     pub right_click_action: String,
+    pub terminal_history_mode: String,
     pub close_action: String,
     pub ui_font_family: String,
     pub sidebar_width: f32,
@@ -72,6 +73,7 @@ impl Default for AppSettings {
             taskbar_flash_on_notify: true,
             copy_on_select: true,
             right_click_action: "menu".into(),
+            terminal_history_mode: "session".into(),
             close_action: "ask".into(),
             ui_font_family: "Microsoft YaHei UI".into(),
             sidebar_width: 260.0,
@@ -185,6 +187,14 @@ impl AppSettings {
         ) {
             return Err(CoreError::InvalidInput(
                 "right_click_action must be menu, smart, or paste".into(),
+            ));
+        }
+        if !matches!(
+            self.terminal_history_mode.as_str(),
+            "session" | "project" | "global"
+        ) {
+            return Err(CoreError::InvalidInput(
+                "terminal_history_mode must be session, project, or global".into(),
             ));
         }
         if !matches!(self.close_action.as_str(), "ask" | "minimize" | "exit") {
@@ -354,5 +364,9 @@ impl AppPaths {
 
     pub fn backgrounds_dir(&self) -> PathBuf {
         self.data_dir.join("backgrounds")
+    }
+
+    pub fn history_dir(&self) -> PathBuf {
+        self.data_dir.join("history")
     }
 }
