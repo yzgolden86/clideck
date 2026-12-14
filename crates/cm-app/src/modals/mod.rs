@@ -262,6 +262,9 @@ impl AppView {
         if let Modal::Settings(form) = modal {
             return Some(self.render_settings_shell(form, window, cx));
         }
+        if let Modal::ConfirmClose(state) = modal {
+            return Some(self.render_close_confirm_shell(*state, cx));
+        }
         let (title, subtitle, content, confirm, width) = match modal {
             Modal::Project(form) => (
                 if form.editing {
@@ -383,185 +386,7 @@ impl AppView {
                 Some("替换并恢复"),
                 500.,
             ),
-            Modal::ConfirmClose(state) => {
-                let state = *state;
-                let summary = if state.running_agents > 0 {
-                    format!(
-                        "当前有 {} 个活跃终端（其中 {} 个 AI 智能体或子代理正在运行）",
-                        state.terminal_count, state.running_agents
-                    )
-                } else if state.terminal_count > 0 {
-                    format!(
-                        "当前有 {} 个活跃终端标签，直接退出将终止这些终端会话",
-                        state.terminal_count
-                    )
-                } else {
-                    "点击右上角关闭按钮后，希望执行什么操作？".to_string()
-                };
-                let confirm_label = match state.choice {
-                    CloseChoice::Minimize => "最小化窗口",
-                    CloseChoice::Exit => "退出程序",
-                };
-                let radio_card = |id: &'static str,
-                                  choice: CloseChoice,
-                                  title: &'static str,
-                                  desc: &'static str,
-                                  mark: Icon,
-                                  accent_color: gpui::Hsla| {
-                    let active = state.choice == choice;
-                    div()
-                        .id(id)
-                        .p(px(11.))
-                        .rounded(px(9.))
-                        .cursor_pointer()
-                        .bg(if active {
-                            accent_color.opacity(0.11)
-                        } else {
-                            t.pane_header
-                        })
-                        .border_1()
-                        .border_color(if active {
-                            accent_color.opacity(0.55)
-                        } else {
-                            t.border_subtle
-                        })
-                        .hover(|s| s.border_color(accent_color.opacity(0.45)))
-                        .flex()
-                        .items_center()
-                        .gap(px(10.))
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            if let Some(Modal::ConfirmClose(st)) = &mut this.modal {
-                                st.choice = choice;
-                            }
-                            cx.notify();
-                        }))
-                        .child(
-                            div()
-                                .w(px(16.))
-                                .h(px(16.))
-                                .rounded_full()
-                                .flex_shrink_0()
-                                .border_1()
-                                .border_color(if active { accent_color } else { t.border_strong })
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .when(active, |s| {
-                                    s.child(
-                                        div()
-                                            .w(px(8.))
-                                            .h(px(8.))
-                                            .rounded_full()
-                                            .bg(accent_color),
-                                    )
-                                }),
-                        )
-                        .child(icon(mark, 15., accent_color))
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .flex()
-                                .flex_col()
-                                .gap(px(2.))
-                                .child(
-                                    div()
-                                        .text_size(px(12.5))
-                                        .font_weight(gpui::FontWeight::MEDIUM)
-                                        .text_color(t.text)
-                                        .child(title),
-                                )
-                                .child(
-                                    div()
-                                        .text_size(px(11.))
-                                        .text_color(t.muted)
-                                        .child(desc),
-                                ),
-                        )
-                };
-                (
-                    "关闭窗口确认",
-                    "防止误点关闭按钮导致当前终端与智能体会话中断",
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap(px(10.))
-                        .child(
-                            div()
-                                .text_size(px(12.))
-                                .text_color(if state.running_agents > 0 {
-                                    gpui::rgb(0xff9e64).into()
-                                } else {
-                                    t.text_secondary
-                                })
-                                .child(summary),
-                        )
-                        .child(radio_card(
-                            "close-opt-minimize",
-                            CloseChoice::Minimize,
-                            "最小化窗口（推荐）",
-                            "最小化到任务栏，保留全部终端与 AI 智能体会话不中断",
-                            Icon::Minimize,
-                            t.accent,
-                        ))
-                        .child(radio_card(
-                            "close-opt-exit",
-                            CloseChoice::Exit,
-                            "退出 CliDeck",
-                            "终止全部活跃终端与子代理进程并关闭程序",
-                            Icon::X,
-                            t.danger,
-                        ))
-                        .child(
-                            div()
-                                .id("close-remember")
-                                .mt(px(2.))
-                                .py(px(4.))
-                                .cursor_pointer()
-                                .flex()
-                                .items_center()
-                                .gap(px(8.))
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    if let Some(Modal::ConfirmClose(st)) = &mut this.modal {
-                                        st.remember = !st.remember;
-                                    }
-                                    cx.notify();
-                                }))
-                                .child(
-                                    div()
-                                        .w(px(15.))
-                                        .h(px(15.))
-                                        .rounded(px(4.))
-                                        .border_1()
-                                        .border_color(if state.remember {
-                                            t.accent
-                                        } else {
-                                            t.border_strong
-                                        })
-                                        .bg(if state.remember {
-                                            t.accent
-                                        } else {
-                                            t.input_bg
-                                        })
-                                        .flex()
-                                        .items_center()
-                                        .justify_center()
-                                        .when(state.remember, |s| {
-                                            s.child(icon(Icon::Check, 10.5, t.accent_fg))
-                                        }),
-                                )
-                                .child(
-                                    div()
-                                        .text_size(px(11.5))
-                                        .text_color(t.text_secondary)
-                                        .child("记住我的选择（后续可在「设置 → 工作区与智能体」修改）"),
-                                ),
-                        )
-                        .into_any_element(),
-                    Some(confirm_label),
-                    480.,
-                )
-            }
+            Modal::ConfirmClose(_) => unreachable!(),
             Modal::Update => {
                 let (info_opt, downloading) = match &self.update_state {
                     crate::updater::UpdateState::Available(info) => (Some(info.clone()), false),
@@ -819,6 +644,221 @@ impl AppView {
                 )
                 .into_any_element(),
         )
+    }
+
+    fn render_close_confirm_shell(
+        &self,
+        state: CloseConfirmState,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let t = self.t();
+        let amber: gpui::Hsla = gpui::rgb(0xf59e0b).into();
+        let title_text = if state.running_agents > 0 {
+            format!("有 {} 个智能体运行中，确定关闭？", state.running_agents)
+        } else if state.terminal_count > 0 {
+            format!("有 {} 个活跃终端，确定关闭？", state.terminal_count)
+        } else {
+            "点击关闭按钮时执行：".to_string()
+        };
+        let radio_row = |id: &'static str, choice: CloseChoice, label: &'static str| {
+            let active = state.choice == choice;
+            let ring_color = if choice == CloseChoice::Exit && active {
+                t.danger
+            } else if active {
+                t.accent
+            } else {
+                t.border_strong
+            };
+            div()
+                .id(id)
+                .h(px(28.))
+                .px(px(6.))
+                .rounded(px(6.))
+                .cursor_pointer()
+                .hover(|s| s.bg(t.surface_hover))
+                .flex()
+                .items_center()
+                .gap(px(8.))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    if let Some(Modal::ConfirmClose(st)) = &mut this.modal {
+                        st.choice = choice;
+                    }
+                    cx.notify();
+                }))
+                .child(
+                    div()
+                        .w(px(14.))
+                        .h(px(14.))
+                        .rounded_full()
+                        .flex_shrink_0()
+                        .border_1()
+                        .border_color(ring_color)
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .when(active, |s| {
+                            s.child(div().w(px(7.)).h(px(7.)).rounded_full().bg(ring_color))
+                        }),
+                )
+                .child(
+                    div()
+                        .text_size(px(12.5))
+                        .text_color(if active { t.text } else { t.text_secondary })
+                        .child(label),
+                )
+        };
+
+        div()
+            .absolute()
+            .inset_0()
+            .bg(rgba(if t.is_dark { 0x00000080 } else { 0x00000040 }))
+            .flex()
+            .items_center()
+            .justify_center()
+            .occlude()
+            .child(
+                div()
+                    .id("close-confirm-panel")
+                    .w(px(316.))
+                    .p(px(16.))
+                    .rounded(px(11.))
+                    .bg(t.surface)
+                    .border_1()
+                    .border_color(t.border_strong)
+                    .shadow_lg()
+                    .occlude()
+                    .flex()
+                    .flex_col()
+                    .on_mouse_down_out(cx.listener(|this, _, window, cx| {
+                        this.close_modal(window, cx);
+                    }))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(8.))
+                            .child(icon(Icon::AlertTriangle, 15., amber))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .text_size(px(13.))
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .text_color(t.text)
+                                    .child(title_text),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .mt(px(10.))
+                            .ml(px(18.))
+                            .flex()
+                            .flex_col()
+                            .gap(px(2.))
+                            .child(radio_row(
+                                "close-opt-minimize",
+                                CloseChoice::Minimize,
+                                "最小化到任务栏",
+                            ))
+                            .child(radio_row(
+                                "close-opt-exit",
+                                CloseChoice::Exit,
+                                "退出程序",
+                            )),
+                    )
+                    .child(
+                        div()
+                            .mt(px(14.))
+                            .pt(px(10.))
+                            .border_t_1()
+                            .border_color(t.border_subtle)
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(8.))
+                            .child(
+                                div()
+                                    .id("close-remember")
+                                    .cursor_pointer()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(6.))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        if let Some(Modal::ConfirmClose(st)) = &mut this.modal {
+                                            st.remember = !st.remember;
+                                        }
+                                        cx.notify();
+                                    }))
+                                    .child(
+                                        div()
+                                            .w(px(13.))
+                                            .h(px(13.))
+                                            .rounded(px(3.5))
+                                            .border_1()
+                                            .border_color(if state.remember {
+                                                t.accent
+                                            } else {
+                                                t.border_strong
+                                            })
+                                            .bg(if state.remember {
+                                                t.accent
+                                            } else {
+                                                t.input_bg
+                                            })
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .when(state.remember, |s| {
+                                                s.child(icon(Icon::Check, 9.5, t.accent_fg))
+                                            }),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(11.))
+                                            .text_color(t.muted)
+                                            .child("记住选择"),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(6.))
+                                    .child(
+                                        button("cancel-close", "取消", ButtonStyle::Secondary, t)
+                                            .h(px(27.))
+                                            .px(px(10.))
+                                            .text_size(px(11.5))
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                this.close_modal(window, cx);
+                                            })),
+                                    )
+                                    .child(
+                                        button(
+                                            "confirm-close",
+                                            if state.choice == CloseChoice::Exit {
+                                                "退出"
+                                            } else {
+                                                "确定"
+                                            },
+                                            if state.choice == CloseChoice::Exit {
+                                                ButtonStyle::Danger
+                                            } else {
+                                                ButtonStyle::Primary
+                                            },
+                                            t,
+                                        )
+                                        .h(px(27.))
+                                        .px(px(12.))
+                                        .text_size(px(11.5))
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.confirm_current(false, window, cx);
+                                        })),
+                                    ),
+                            ),
+                    ),
+            )
+            .into_any_element()
     }
 
     pub fn confirm_current(&mut self, external: bool, window: &mut Window, cx: &mut Context<Self>) {
