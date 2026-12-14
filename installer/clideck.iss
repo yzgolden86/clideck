@@ -24,6 +24,11 @@ DefaultDirName={autopf}\{#MyAppName}
 DefaultGroupName={#MyAppName}
 PrivilegesRequired=lowest
 PrivilegesRequiredOverridesAllowed=dialog
+#if VER >= 0x06070000
+; Prevent Inno Setup 6.7+/7.x from inheriting EnforceRedirectionTrust (os error 448)
+; into the post-install launched CliDeck & child CLI tools (e.g. Codex NTFS junctions).
+RedirectionGuard=no
+#endif
 ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
 DisableProgramGroupPage=yes
