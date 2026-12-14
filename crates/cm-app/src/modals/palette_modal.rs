@@ -1,8 +1,7 @@
 use crate::ui::{
     AppView,
     components::{ButtonStyle, button, kbd},
-    icons::{Icon, cli_icon_for, icon},
-    theme::color,
+    icons::{Icon, cli_brand_badge, icon},
 };
 use cm_core::presets::find_preset;
 use gpui::{AnyElement, Context, FontWeight, Hsla, Window, div, prelude::*, px, rgba};
@@ -13,6 +12,7 @@ pub(crate) struct PaletteEntry {
     pub title: String,
     pub group: String,
     pub detail: String,
+    pub cli_tool: Option<String>,
     pub mark: Icon,
     pub accent: Hsla,
 }
@@ -47,13 +47,9 @@ impl AppView {
                     title: project.name.clone(),
                     group: group.into(),
                     detail: detail.into(),
-                    mark: cli_icon_for(&project.cli_tool),
-                    accent: color(
-                        &project.color,
-                        preset
-                            .map(|p| color(p.accent_hex, t.accent))
-                            .unwrap_or(t.accent),
-                    ),
+                    cli_tool: Some(project.cli_tool.clone()),
+                    mark: Icon::CliShell,
+                    accent: t.accent,
                 });
             }
         }
@@ -77,6 +73,7 @@ impl AppView {
                     title: title.into(),
                     group: String::new(),
                     detail: detail.into(),
+                    cli_tool: None,
                     mark,
                     accent: t.accent,
                 });
@@ -127,7 +124,10 @@ impl AppView {
                     })
                     .text_color(t.text)
                     .when(selected, |s| s.bg(t.accent.opacity(0.11)))
-                    .child(icon(entry.mark, 15.5, entry.accent))
+                    .child(match &entry.cli_tool {
+                        Some(tool) => cli_brand_badge(tool, 20., t).into_any_element(),
+                        None => icon(entry.mark, 15.5, entry.accent).into_any_element(),
+                    })
                     .child(
                         div()
                             .min_w_0()

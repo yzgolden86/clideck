@@ -15,21 +15,21 @@ pub const CLI_PRESETS: &[CliPreset] = &[
         command: "",
         label: "Shell",
         badge: ">_",
-        accent_hex: "#A8A29E",
+        accent_hex: "#22C58B",
     },
     CliPreset {
         id: "claude",
         command: "claude",
         label: "Claude Code",
         badge: "CL",
-        accent_hex: "#D97757",
+        accent_hex: "#E57A54",
     },
     CliPreset {
         id: "codex",
         command: "codex",
         label: "Codex CLI",
         badge: "CX",
-        accent_hex: "#22C59B",
+        accent_hex: "#F8FAFC",
     },
     CliPreset {
         id: "gemini",
@@ -43,7 +43,7 @@ pub const CLI_PRESETS: &[CliPreset] = &[
         command: "agy",
         label: "Antigravity CLI",
         badge: "AG",
-        accent_hex: "#A78BFA",
+        accent_hex: "#38BDF8",
     },
     CliPreset {
         id: "opencode",
@@ -64,14 +64,14 @@ pub const CLI_PRESETS: &[CliPreset] = &[
         command: "qwen",
         label: "Qwen Code",
         badge: "QW",
-        accent_hex: "#818CF8",
+        accent_hex: "#8B6CFF",
     },
     CliPreset {
         id: "pi",
         command: "pi",
         label: "Pi Coding Agent",
         badge: "PI",
-        accent_hex: "#FBBF24",
+        accent_hex: "#F59E0B",
     },
     CliPreset {
         id: "copilot",
@@ -85,14 +85,14 @@ pub const CLI_PRESETS: &[CliPreset] = &[
         command: "grok",
         label: "Grok Build",
         badge: "GK",
-        accent_hex: "#E2E8F0",
+        accent_hex: "#F1F5F9",
     },
     CliPreset {
         id: "dsh-tui",
         command: "dsh-tui",
         label: "DeepSeek Harness",
         badge: "DS",
-        accent_hex: "#4D8BFF",
+        accent_hex: "#4D6BFE",
     },
 ];
 

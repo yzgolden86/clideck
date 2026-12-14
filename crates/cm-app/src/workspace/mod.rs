@@ -9,7 +9,7 @@ mod terminal_view;
 use crate::ui::{
     AppView,
     components::{ButtonStyle, button, icon_button, text_input::TextInput},
-    icons::{Icon, cli_icon_for, clideck_logo, icon},
+    icons::{Icon, cli_brand_badge, clideck_logo, icon},
     theme::{Theme, resolve_terminal_colors},
 };
 use agent_monitor::{
@@ -112,8 +112,7 @@ struct TabDrag {
     tab: TabId,
     source_pane: PaneId,
     title: String,
-    mark: Icon,
-    accent: Hsla,
+    cli_tool: String,
     theme: Theme,
 }
 
@@ -133,7 +132,7 @@ impl gpui::Render for TabDrag {
             .text_size(px(11.5))
             .font_weight(FontWeight::MEDIUM)
             .text_color(self.theme.text)
-            .child(icon(self.mark, 13., self.accent))
+            .child(cli_brand_badge(&self.cli_tool, 16., self.theme))
             .child(self.title.clone())
     }
 }
@@ -1665,28 +1664,22 @@ impl AppView {
                     let tooltip_status = (agent_status != AgentStatus::Idle).then_some(agent_status);
                     let herdr_address = view.request.herdr_address.clone();
                     let tooltip_herdr = herdr_address.clone();
-                    let preset = self
+                    let tab_cli_tool = self
                         .state
                         .project(&view.request.project_id)
-                        .and_then(|p| cm_core::presets::find_preset(&p.cli_tool));
-                    let accent = preset
-                        .map(|p| crate::ui::theme::color(p.accent_hex, t.accent))
+                        .map(|p| p.cli_tool.clone())
                         .unwrap_or_else(|| {
-                            if herdr_address.is_some() {
-                                rgb(0x14b8a6).into()
+                            if !view.request.cli_tool.is_empty() {
+                                view.request.cli_tool.clone()
+                            } else if herdr_address.is_some() {
+                                title
+                                    .split('·')
+                                    .next()
+                                    .unwrap_or(&title)
+                                    .trim()
+                                    .to_owned()
                             } else {
-                                t.accent
-                            }
-                        });
-                    let mark = self
-                        .state
-                        .project(&view.request.project_id)
-                        .map(|p| cli_icon_for(&p.cli_tool))
-                        .unwrap_or_else(|| {
-                            if herdr_address.is_some() {
-                                cli_icon_for(title.split('·').next().unwrap_or(&title).trim())
-                            } else {
-                                Icon::CliShell
+                                String::new()
                             }
                         });
 
@@ -1708,8 +1701,7 @@ impl AppView {
                         tab,
                         source_pane: pane,
                         title: title.clone(),
-                        mark,
-                        accent,
+                        cli_tool: tab_cli_tool.clone(),
                         theme: t,
                     };
 
@@ -1813,7 +1805,7 @@ impl AppView {
                                         ),
                                 )
                             })
-                            .child(icon(mark, 13.5, accent))
+                            .child(cli_brand_badge(&tab_cli_tool, 16.5, t))
                             .child(
                                 div()
                                     .flex_1()

@@ -3,8 +3,8 @@ use crate::{
     state::normalize_project_path,
     ui::{
         AppView,
-        components::{ButtonStyle, button, field, select, text_input::TextInput, toggle_switch},
-        icons::{Icon, icon},
+        components::{ButtonStyle, button, field, text_input::TextInput, toggle_switch},
+        icons::{Icon, cli_brand_badge, cli_brand_style, icon},
         theme::color,
     },
 };
@@ -12,7 +12,10 @@ use cm_core::{
     model::{PathMode, Project},
     presets::{CLI_PRESETS, find_preset},
 };
-use gpui::{AnyElement, Context, Entity, Window, div, prelude::*, px};
+use gpui::{
+    AnyElement, BoxShadow, Context, Entity, FontWeight, Window, div, hsla, linear_color_stop,
+    linear_gradient, point, prelude::*, px, rgb,
+};
 
 pub(crate) struct ProjectForm {
     pub project: Project,
@@ -110,9 +113,8 @@ impl AppView {
         preview.cli_tool = f.cli.read(cx).value().into();
         preview.cli_args = f.args.read(cx).value().into();
         preview.startup_cmd = f.command.read(cx).value().into();
-        let preview = preview
-            .build_effective_startup_cmd()
-            .unwrap_or_else(|| "交互式 Shell".into());
+        let has_custom_startup = !preview.startup_cmd.trim().is_empty();
+        let effective_cmd = preview.build_effective_startup_cmd();
         let path = f.path.clone();
         let name = f.name.clone();
         let shells = self.shell_options(true);
@@ -121,6 +123,11 @@ impl AppView {
             .find(|(key, _)| key == &f.project.shell)
             .map(|(_, v)| v.clone())
             .unwrap_or_else(|| format!("{}（当前不可用）", f.project.shell));
+        let shell_pill_label = if f.project.shell.is_empty() {
+            "默认 Shell".to_owned()
+        } else {
+            shell_label.clone()
+        };
         let inherited = f.project.path_mode == PathMode::Inherit;
         let current_group = f.project.group_id.clone().unwrap_or_default();
         let current_cli = if f.custom_cli {
@@ -128,7 +135,80 @@ impl AppView {
         } else {
             f.cli.read(cx).value().trim().to_owned()
         };
+        let cli_for_preview = f.cli.read(cx).value().trim().to_owned();
+        let preview_brand_key = if has_custom_startup {
+            effective_cmd
+                .as_deref()
+                .and_then(|c| c.split_whitespace().next())
+                .filter(|first| find_preset(first).is_some())
+                .unwrap_or(cli_for_preview.as_str())
+        } else {
+            cli_for_preview.as_str()
+        };
+        let preview_style = cli_brand_style(preview_brand_key, t.is_dark);
         let current_shell = f.project.shell.clone();
+        let mut cli_options: Vec<_> = CLI_PRESETS
+            .iter()
+            .map(|p| (p.command.into(), p.label.into()))
+            .collect();
+        cli_options.push(("__custom".into(), "自定义命令…".into()));
+        let amber: gpui::Hsla = rgb(0xf59e0b).into();
+        let teal: gpui::Hsla = rgb(0x14b8a6).into();
+        let arg_color: gpui::Hsla = if t.is_dark {
+            rgb(0x7dd3fc).into()
+        } else {
+            rgb(0x0369a1).into()
+        };
+        let (preview_caption, preview_head, preview_rest) = match effective_cmd.as_deref() {
+            Some(cmd) => {
+                let trimmed = cmd.trim();
+                let (head, rest) = match trimmed.split_once(char::is_whitespace) {
+                    Some((h, r)) => (h.to_owned(), r.trim_start().to_owned()),
+                    None => (trimmed.to_owned(), String::new()),
+                };
+                (
+                    if has_custom_startup {
+                        "自定义启动命令"
+                    } else {
+                        "启动命令预览"
+                    },
+                    head,
+                    rest,
+                )
+            }
+            None => ("默认交互终端", "交互式 Shell".to_owned(), String::new()),
+        };
+        let prompt_glyph = if current_shell.eq_ignore_ascii_case("cmd") {
+            ">"
+        } else {
+            "$"
+        };
+        let is_obsidian_brand = matches!(
+            preview_style.icon,
+            Icon::CliCodex | Icon::CliGrok | Icon::CliOpencode
+        );
+        let stripe_top = if is_obsidian_brand {
+            preview_style.accent
+        } else {
+            preview_style.top
+        };
+        let stripe_bottom = if is_obsidian_brand {
+            preview_style.accent.opacity(0.45)
+        } else {
+            preview_style.bottom
+        };
+        let card_glow = if is_obsidian_brand {
+            preview_style.accent.opacity(if t.is_dark { 0.11 } else { 0.06 })
+        } else {
+            preview_style.top.opacity(if t.is_dark { 0.17 } else { 0.09 })
+        };
+        let card_border = if is_obsidian_brand {
+            preview_style.accent.opacity(if t.is_dark { 0.26 } else { 0.22 })
+        } else if t.is_dark {
+            preview_style.accent.opacity(0.32)
+        } else {
+            preview_style.top.opacity(0.34)
+        };
         div()
             .flex()
             .flex_col()
@@ -141,17 +221,26 @@ impl AppView {
                     .child(field("项目名称", f.name.clone(), t))
                     .child(field(
                         "所属分组",
-                        select("project-group", group_label, t).on_click(cx.listener(
-                            move |this, event: &gpui::ClickEvent, _, cx| {
-                                this.show_select(
-                                    SelectTarget::ProjectGroup,
-                                    event.position(),
-                                    groups.clone(),
-                                    &current_group,
-                                    cx,
+                        self.select_trigger(
+                            "project-group",
+                            SelectTarget::ProjectGroup,
+                            group_label,
+                            Some(
+                                icon(
+                                    Icon::Folder,
+                                    13.5,
+                                    if current_group.is_empty() {
+                                        t.muted
+                                    } else {
+                                        amber.opacity(0.88)
+                                    },
                                 )
-                            },
-                        )),
+                                .into_any_element(),
+                            ),
+                            groups,
+                            current_group,
+                            cx,
+                        ),
                         t,
                     )),
             )
@@ -159,6 +248,7 @@ impl AppView {
                 "目录路径",
                 div().flex().gap(px(7.)).child(f.path.clone()).child(
                     button("choose-project-path", "", ButtonStyle::Secondary, t)
+                        .gap(px(6.))
                         .child(icon(Icon::FolderSearch, 13., t.muted))
                         .child("选择目录")
                         .flex_shrink_0()
@@ -195,22 +285,15 @@ impl AppView {
             })
             .child(field(
                 "CLI 智能体类型",
-                select("project-cli", cli_label, t).on_click(cx.listener(
-                    move |this, event: &gpui::ClickEvent, _, cx| {
-                        let mut options: Vec<_> = CLI_PRESETS
-                            .iter()
-                            .map(|p| (p.command.into(), p.label.into()))
-                            .collect();
-                        options.push(("__custom".into(), "自定义命令…".into()));
-                        this.show_select(
-                            SelectTarget::ProjectCli,
-                            event.position(),
-                            options,
-                            &current_cli,
-                            cx,
-                        );
-                    },
-                )),
+                self.select_trigger(
+                    "project-cli",
+                    SelectTarget::ProjectCli,
+                    cli_label,
+                    Some(cli_brand_badge(&current_cli, 19., t).into_any_element()),
+                    cli_options,
+                    current_cli,
+                    cx,
+                ),
                 t,
             ))
             .when(f.custom_cli, |s| {
@@ -220,38 +303,149 @@ impl AppView {
             .child(field("自定义启动命令（优先执行）", f.command.clone(), t))
             .child(
                 div()
-                    .rounded(px(7.))
-                    .p(px(10.))
-                    .bg(t.input_bg)
+                    .relative()
+                    .rounded(px(10.))
+                    .overflow_hidden()
                     .border_1()
-                    .border_color(t.border_subtle)
+                    .border_color(card_border)
+                    .bg(linear_gradient(
+                        135.,
+                        linear_color_stop(card_glow, 0.),
+                        linear_color_stop(t.input_bg, 0.76),
+                    ))
+                    .shadow(vec![BoxShadow {
+                        color: hsla(0., 0., 0., if t.is_dark { 0.24 } else { 0.07 }),
+                        offset: point(px(0.), px(2.)),
+                        blur_radius: px(8.),
+                        spread_radius: px(0.),
+                    }])
                     .flex()
-                    .items_start()
-                    .gap(px(8.))
-                    .text_size(px(11.))
-                    .text_color(t.green)
-                    .child(icon(Icon::Terminal, 14., t.green))
+                    .child(
+                        div()
+                            .absolute()
+                            .top_0()
+                            .bottom_0()
+                            .left_0()
+                            .w(px(3.5))
+                            .bg(linear_gradient(
+                                180.,
+                                linear_color_stop(stripe_top, 0.),
+                                linear_color_stop(stripe_bottom, 1.),
+                            )),
+                    )
                     .child(
                         div()
                             .flex_1()
                             .min_w_0()
-                            .font_family("Cascadia Mono")
-                            .child(preview),
+                            .pl(px(15.5))
+                            .pr(px(12.))
+                            .py(px(10.))
+                            .flex()
+                            .items_center()
+                            .gap(px(11.))
+                            .child(cli_brand_badge(preview_brand_key, 30., t))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(4.))
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .justify_between()
+                                            .gap(px(8.))
+                                            .child(
+                                                div()
+                                                    .text_size(px(10.5))
+                                                    .text_color(t.muted)
+                                                    .child(preview_caption),
+                                            )
+                                            .child(
+                                                div()
+                                                    .flex()
+                                                    .items_center()
+                                                    .gap(px(5.))
+                                                    .flex_shrink_0()
+                                                    .child(
+                                                        div()
+                                                            .px(px(7.))
+                                                            .py(px(1.5))
+                                                            .rounded_full()
+                                                            .bg(t.surface)
+                                                            .border_1()
+                                                            .border_color(t.border_subtle)
+                                                            .text_size(px(10.))
+                                                            .text_color(t.text_secondary)
+                                                            .child(shell_pill_label),
+                                                    )
+                                                    .when(f.project.use_herdr, |s| {
+                                                        s.child(
+                                                            div()
+                                                                .px(px(7.))
+                                                                .py(px(1.5))
+                                                                .rounded_full()
+                                                                .bg(teal.opacity(0.16))
+                                                                .border_1()
+                                                                .border_color(teal.opacity(0.38))
+                                                                .text_size(px(10.))
+                                                                .font_weight(FontWeight::MEDIUM)
+                                                                .text_color(teal)
+                                                                .child("Herdr 编排"),
+                                                        )
+                                                    }),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .w_full()
+                                            .min_w_0()
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(6.))
+                                            .font_family("Cascadia Mono")
+                                            .text_size(px(12.5))
+                                            .child(
+                                                div()
+                                                    .flex_shrink_0()
+                                                    .text_color(preview_style.accent.opacity(0.72))
+                                                    .child(prompt_glyph),
+                                            )
+                                            .child(
+                                                div()
+                                                    .flex_shrink_0()
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .text_color(preview_style.accent)
+                                                    .child(preview_head),
+                                            )
+                                            .when(!preview_rest.is_empty(), |s| {
+                                                s.child(
+                                                    div()
+                                                        .flex_1()
+                                                        .min_w_0()
+                                                        .overflow_hidden()
+                                                        .whitespace_nowrap()
+                                                        .text_color(arg_color)
+                                                        .child(preview_rest),
+                                                )
+                                            }),
+                                    ),
+                            ),
                     ),
             )
             .child(field(
                 "Shell 环境",
-                select("project-shell", shell_label, t).on_click(cx.listener(
-                    move |this, event: &gpui::ClickEvent, _, cx| {
-                        this.show_select(
-                            SelectTarget::ProjectShell,
-                            event.position(),
-                            shells.clone(),
-                            &current_shell,
-                            cx,
-                        )
-                    },
-                )),
+                self.select_trigger(
+                    "project-shell",
+                    SelectTarget::ProjectShell,
+                    shell_label,
+                    Some(icon(Icon::Terminal, 13.5, t.green.opacity(0.88)).into_any_element()),
+                    shells,
+                    current_shell,
+                    cx,
+                ),
                 t,
             ))
             .when(

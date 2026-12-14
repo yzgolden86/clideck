@@ -1,7 +1,11 @@
 //! Embedded, font-free SVG masks and high-DPI CliDeck brand PNG.
 //! GPUI requires an explicit `.text_color(...)` tint on each `Svg` element.
+use super::theme::Theme;
 use cm_core::presets::find_preset;
-use gpui::{AssetSource, Hsla, Img, SharedString, Svg, img, prelude::*, px, svg};
+use gpui::{
+    AssetSource, BoxShadow, Div, Hsla, Img, SharedString, Svg, div, hsla, img, linear_color_stop,
+    linear_gradient, point, prelude::*, px, rgb, svg,
+};
 use std::borrow::Cow;
 
 pub(crate) const BRAND_LOGO_PATH: &str = "brand/clideck.png";
@@ -89,7 +93,7 @@ define_icons! {
     CliCopilot, "24", r##"<g transform="translate(1.5 1.5) scale(0.875)" fill="#000000" fill-rule="evenodd" stroke="none"><path d="M19.245 5.364c1.322 1.36 1.877 3.216 2.11 5.817.622 0 1.2.135 1.592.654l.73.964c.21.278.323.61.323.955v2.62c0 .339-.173.669-.453.868C20.239 19.602 16.157 21.5 12 21.5c-4.6 0-9.205-2.583-11.547-4.258-.28-.2-.452-.53-.453-.868v-2.62c0-.345.113-.679.321-.956l.73-.963c.392-.517.974-.654 1.593-.654l.029-.297c.25-2.446.81-4.213 2.082-5.52 2.461-2.54 5.71-2.851 7.146-2.864h.198c1.436.013 4.685.323 7.146 2.864zm-7.244 4.328c-.284 0-.613.016-.962.05-.123.447-.305.85-.57 1.108-1.05 1.023-2.316 1.18-2.994 1.18-.638 0-1.306-.13-1.851-.464-.516.165-1.012.403-1.044.996a65.882 65.882 0 00-.063 2.884l-.002.48c-.002.563-.005 1.126-.013 1.69.002.326.204.63.51.765 2.482 1.102 4.83 1.657 6.99 1.657 2.156 0 4.504-.555 6.985-1.657a.854.854 0 00.51-.766c.03-1.682.006-3.372-.076-5.053-.031-.596-.528-.83-1.046-.996-.546.333-1.212.464-1.85.464-.677 0-1.942-.157-2.993-1.18-.266-.258-.447-.661-.57-1.108-.32-.032-.64-.049-.96-.05zm-2.525 4.013c.539 0 .976.426.976.95v1.753c0 .525-.437.95-.976.95a.964.964 0 01-.976-.95v-1.752c0-.525.437-.951.976-.951zm5 0c.539 0 .976.426.976.95v1.753c0 .525-.437.95-.976.95a.964.964 0 01-.976-.95v-1.752c0-.525.437-.951.976-.951zM7.635 5.087c-1.05.102-1.935.438-2.385.906-.975 1.037-.765 3.668-.21 4.224.405.394 1.17.657 1.995.657h.09c.649-.013 1.785-.176 2.73-1.11.435-.41.705-1.433.675-2.47-.03-.834-.27-1.52-.63-1.813-.39-.336-1.275-.482-2.265-.394zm6.465.394c-.36.292-.6.98-.63 1.813-.03 1.037.24 2.06.675 2.47.968.957 2.136 1.104 2.776 1.11h.044c.825 0 1.59-.263 1.995-.657.555-.556.765-3.187-.21-4.224-.45-.468-1.335-.804-2.385-.906-.99-.088-1.875.058-2.265.394zM12 7.615c-.24 0-.525.015-.84.044.03.16.045.336.06.526l-.001.159a2.94 2.94 0 01-.014.25c.225-.022.425-.027.612-.028h.366c.187 0 .387.006.612.028-.015-.146-.015-.277-.015-.409.015-.19.03-.365.06-.526a9.29 9.29 0 00-.84-.044z"/></g>"##;
     CliGrok, "24", r##"<g transform="translate(1.5 1.5) scale(0.875)" fill="#000000" fill-rule="evenodd" stroke="none"><path d="M9.27 15.29l7.978-5.897c.391-.29.95-.177 1.137.272.98 2.369.542 5.215-1.41 7.169-1.951 1.954-4.667 2.382-7.149 1.406l-2.711 1.257c3.889 2.661 8.611 2.003 11.562-.953 2.341-2.344 3.066-5.539 2.388-8.42l.006.007c-.983-4.232.242-5.924 2.75-9.383.06-.082.12-.164.179-.248l-3.301 3.305v-.01L9.267 15.292M7.623 16.723c-2.792-2.67-2.31-6.801.071-9.184 1.761-1.763 4.647-2.483 7.166-1.425l2.705-1.25a7.808 7.808 0 00-1.829-1A8.975 8.975 0 005.984 5.83c-2.533 2.536-3.33 6.436-1.962 9.764 1.022 2.487-.653 4.246-2.34 6.022-.599.63-1.199 1.259-1.682 1.925l7.62-6.815"/></g>"##;
     CliDeepseek, "24", r##"<g transform="translate(1.5 2) scale(0.875)" fill="#000000" fill-rule="evenodd" stroke="none"><path d="M23.748 4.482c-.254-.124-.364.113-.512.234-.051.039-.094.09-.137.136-.372.397-.806.657-1.373.626-.829-.046-1.537.214-2.163.848-.133-.782-.575-1.248-1.247-1.548-.352-.156-.708-.311-.955-.65-.172-.241-.219-.51-.305-.774-.055-.16-.11-.323-.293-.35-.2-.031-.278.136-.356.276-.313.572-.434 1.202-.422 1.84.027 1.436.633 2.58 1.838 3.393.137.093.172.187.129.323-.082.28-.18.552-.266.833-.055.179-.137.217-.329.14a5.526 5.526 0 01-1.736-1.18c-.857-.828-1.631-1.742-2.597-2.458a11.365 11.365 0 00-.689-.471c-.985-.957.13-1.743.388-1.836.27-.098.093-.432-.779-.428-.872.004-1.67.295-2.687.684a3.055 3.055 0 01-.465.137 9.597 9.597 0 00-2.883-.102c-1.885.21-3.39 1.102-4.497 2.623C.082 8.606-.231 10.684.152 12.85c.403 2.284 1.569 4.175 3.36 5.653 1.858 1.533 3.997 2.284 6.438 2.14 1.482-.085 3.133-.284 4.994-1.86.47.234.962.327 1.78.397.63.059 1.236-.03 1.705-.128.735-.156.684-.837.419-.961-2.155-1.004-1.682-.595-2.113-.926 1.096-1.296 2.746-2.642 3.392-7.003.05-.347.007-.565 0-.845-.004-.17.035-.237.23-.256a4.173 4.173 0 001.545-.475c1.396-.763 1.96-2.015 2.093-3.517.02-.23-.004-.467-.247-.588zM11.581 18c-2.089-1.642-3.102-2.183-3.52-2.16-.392.024-.321.471-.235.763.09.288.207.486.371.739.114.167.192.416-.113.603-.673.416-1.842-.14-1.897-.167-1.361-.802-2.5-1.86-3.301-3.307-.774-1.393-1.224-2.887-1.298-4.482-.02-.386.093-.522.477-.592a4.696 4.696 0 011.529-.039c2.132.312 3.946 1.265 5.468 2.774.868.86 1.525 1.887 2.202 2.891.72 1.066 1.494 2.082 2.48 2.914.348.292.625.514.891.677-.802.09-2.14.11-3.054-.614zm1-6.44a.306.306 0 01.415-.287.302.302 0 01.2.288.306.306 0 01-.31.307.303.303 0 01-.304-.308zm3.11 1.596c-.2.081-.399.151-.59.16a1.245 1.245 0 01-.798-.254c-.274-.23-.47-.358-.552-.758a1.73 1.73 0 01.016-.588c.07-.327-.008-.537-.239-.727-.187-.156-.426-.199-.688-.199a.559.559 0 01-.254-.078c-.11-.054-.2-.19-.114-.358.028-.054.16-.186.192-.21.356-.202.767-.136 1.146.016.352.144.618.408 1.001.782.391.451.462.576.685.914.176.265.336.537.445.848.067.195-.019.354-.25.452z"/></g>"##;
-    CliShell, "24", r##"<rect x="3" y="4.5" width="18" height="15" rx="3" fill="#000000" fill-opacity="0.16"/><path d="m7.5 9.5 3.2 2.5-3.2 2.5m5.5 0h3.5" stroke-width="1.8"/>"##;
+    CliShell, "24", r#"<path d="m5.5 7.5 5.2 4.5-5.2 4.5M12.5 16.5h6" stroke-width="2.2"/>"#;
 }
 
 pub struct EmbeddedAssets;
@@ -147,6 +151,228 @@ pub(crate) fn cli_icon_for(cli_tool: &str) -> Icon {
         Some("dsh-tui") => Icon::CliDeepseek,
         _ => Icon::CliShell,
     }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct CliBrandStyle {
+    pub icon: Icon,
+    pub top: Hsla,
+    pub bottom: Hsla,
+    pub glyph: Hsla,
+    pub rim: Hsla,
+    pub accent: Hsla,
+}
+
+/// Curated, iconic brand color tokens for each AI CLI agent.
+/// OpenAI / Codex intentionally uses its signature pure-white emblem on sculpted obsidian.
+pub(crate) fn cli_brand_style(cli_tool: &str, is_dark: bool) -> CliBrandStyle {
+    let white: Hsla = rgb(0xffffff).into();
+    if cli_tool.trim() == "__custom" {
+        return CliBrandStyle {
+            icon: Icon::Command,
+            top: rgb(0x64748b).into(),
+            bottom: rgb(0x334155).into(),
+            glyph: white,
+            rim: white.opacity(0.24),
+            accent: if is_dark {
+                rgb(0x94a3b8).into()
+            } else {
+                rgb(0x475569).into()
+            },
+        };
+    }
+    let icon_mark = cli_icon_for(cli_tool);
+    match icon_mark {
+        Icon::CliClaude => CliBrandStyle {
+            icon: icon_mark,
+            top: rgb(0xec8962).into(),
+            bottom: rgb(0xc45a35).into(),
+            glyph: rgb(0xfffcf9).into(),
+            rim: rgb(0xffc9b3).into(),
+            accent: if is_dark {
+                rgb(0xf08c67).into()
+            } else {
+                rgb(0xc85c37).into()
+            },
+        },
+        Icon::CliCodex => CliBrandStyle {
+            icon: icon_mark,
+            top: rgb(0x343b48).into(),
+            bottom: rgb(0x141820).into(),
+            glyph: white,
+            rim: white.opacity(if is_dark { 0.44 } else { 0.22 }),
+            accent: if is_dark {
+                rgb(0xf8fafc).into()
+            } else {
+                rgb(0x0f172a).into()
+            },
+        },
+        Icon::CliGemini => CliBrandStyle {
+            icon: icon_mark,
+            top: rgb(0x4f93ff).into(),
+            bottom: rgb(0x6355f6).into(),
+            glyph: white,
+            rim: rgb(0xbcd6ff).into(),
+            accent: if is_dark {
+                rgb(0x73adff).into()
+            } else {
+                rgb(0x2563eb).into()
+            },
+        },
+        Icon::CliAgy => CliBrandStyle {
+            icon: icon_mark,
+            top: rgb(0x38bdf8).into(),
+            bottom: rgb(0x4f46e5).into(),
+            glyph: white,
+            rim: rgb(0xbae6fd).into(),
+            accent: if is_dark {
+                rgb(0x38bdf8).into()
+            } else {
+                rgb(0x0284c7).into()
+            },
+        },
+        Icon::CliOpencode => CliBrandStyle {
+            icon: icon_mark,
+            top: rgb(0x475569).into(),
+            bottom: rgb(0x1e293b).into(),
+            glyph: rgb(0xf8fafc).into(),
+            rim: white.opacity(0.24),
+            accent: if is_dark {
+                rgb(0xcbd5e1).into()
+            } else {
+                rgb(0x334155).into()
+            },
+        },
+        Icon::CliKimi => CliBrandStyle {
+            icon: icon_mark,
+            top: rgb(0x38bdf8).into(),
+            bottom: rgb(0x1d4ed8).into(),
+            glyph: white,
+            rim: rgb(0xbae6fd).into(),
+            accent: if is_dark {
+                rgb(0x60a5fa).into()
+            } else {
+                rgb(0x1d4ed8).into()
+            },
+        },
+        Icon::CliQwen => CliBrandStyle {
+            icon: icon_mark,
+            top: rgb(0x9470ff).into(),
+            bottom: rgb(0x5b3ce6).into(),
+            glyph: white,
+            rim: rgb(0xd8ccff).into(),
+            accent: if is_dark {
+                rgb(0xa78bfa).into()
+            } else {
+                rgb(0x6d28d9).into()
+            },
+        },
+        Icon::CliPi => CliBrandStyle {
+            icon: icon_mark,
+            top: rgb(0xfbbf24).into(),
+            bottom: rgb(0xd97706).into(),
+            glyph: white,
+            rim: rgb(0xfef08a).into(),
+            accent: if is_dark {
+                rgb(0xfbbf24).into()
+            } else {
+                rgb(0xb45309).into()
+            },
+        },
+        Icon::CliCopilot => CliBrandStyle {
+            icon: icon_mark,
+            top: rgb(0x7c6cf6).into(),
+            bottom: rgb(0x0284c7).into(),
+            glyph: white,
+            rim: rgb(0xc7d2fe).into(),
+            accent: if is_dark {
+                rgb(0x818cf8).into()
+            } else {
+                rgb(0x4f46e5).into()
+            },
+        },
+        Icon::CliGrok => CliBrandStyle {
+            icon: icon_mark,
+            top: rgb(0x32353d).into(),
+            bottom: rgb(0x0b0c10).into(),
+            glyph: white,
+            rim: white.opacity(if is_dark { 0.28 } else { 0.16 }),
+            accent: if is_dark {
+                rgb(0xf1f5f9).into()
+            } else {
+                rgb(0x18181b).into()
+            },
+        },
+        Icon::CliDeepseek => CliBrandStyle {
+            icon: icon_mark,
+            top: rgb(0x5e7eff).into(),
+            bottom: rgb(0x324fd9).into(),
+            glyph: white,
+            rim: rgb(0xc7d6ff).into(),
+            accent: if is_dark {
+                rgb(0x6e8bff).into()
+            } else {
+                rgb(0x2f4ad4).into()
+            },
+        },
+        _ => CliBrandStyle {
+            icon: icon_mark,
+            top: rgb(0x22c58b).into(),
+            bottom: rgb(0x0b8d63).into(),
+            glyph: white,
+            rim: rgb(0xa7f3d0).into(),
+            accent: if is_dark {
+                rgb(0x34d399).into()
+            } else {
+                rgb(0x059669).into()
+            },
+        },
+    }
+}
+
+/// Sculpted 3D enamel squircle brand badge with subtle gradient, top specular sheen, and drop shadow.
+pub(crate) fn cli_brand_badge(cli_tool: &str, size: f32, t: Theme) -> Div {
+    let style = cli_brand_style(cli_tool, t.is_dark);
+    let radius = (size * 0.29).clamp(4.2, 9.0);
+    let glyph_size = (size * 0.70).max(11.0);
+    div()
+        .relative()
+        .w(px(size))
+        .h(px(size))
+        .flex_shrink_0()
+        .rounded(px(radius))
+        .overflow_hidden()
+        .border_1()
+        .border_color(style.rim.opacity(0.46))
+        .bg(linear_gradient(
+            180.,
+            linear_color_stop(style.top, 0.),
+            linear_color_stop(style.bottom, 1.),
+        ))
+        .shadow(vec![BoxShadow {
+            color: hsla(0., 0., 0., if t.is_dark { 0.36 } else { 0.16 }),
+            offset: point(px(0.), px(1.5)),
+            blur_radius: px(3.5),
+            spread_radius: px(0.),
+        }])
+        .flex()
+        .items_center()
+        .justify_center()
+        // Subtle top-half glass sheen for tactile dimensional lift.
+        .child(
+            div()
+                .absolute()
+                .top_0()
+                .left_0()
+                .right_0()
+                .h(px((size * 0.46).max(6.)))
+                .bg(linear_gradient(
+                    180.,
+                    linear_color_stop(hsla(0., 0., 1., 0.22), 0.),
+                    linear_color_stop(hsla(0., 0., 1., 0.0), 1.),
+                )),
+        )
+        .child(icon(style.icon, glyph_size, style.glyph))
 }
 
 #[cfg(test)]

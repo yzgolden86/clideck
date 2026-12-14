@@ -5,7 +5,7 @@
 use super::{Modal, SelectTarget};
 use crate::ui::{
     AppView,
-    components::{ButtonStyle, button, icon_button, kbd, select, switch_knob},
+    components::{ButtonStyle, button, icon_button, kbd, switch_knob},
     icons::{Icon, clideck_logo, icon},
     theme::{PALETTES, PaletteSpec, TERMINAL_SCHEMES, Theme, resolve_terminal_colors},
 };
@@ -765,19 +765,15 @@ impl AppView {
                 settings_row(
                     "界面显示字体",
                     "从本机已安装字体中选择，优先推荐清晰中文字体",
-                    div().w(px(230.)).child(
-                        select("settings-ui-font", ui_font_label, t).on_click(cx.listener(
-                            move |this, event: &gpui::ClickEvent, _, cx| {
-                                this.show_select(
-                                    SelectTarget::SettingsUiFont,
-                                    event.position(),
-                                    ui_fonts.clone(),
-                                    &current_ui_font,
-                                    cx,
-                                )
-                            },
-                        )),
-                    ),
+                    div().w(px(230.)).child(self.select_trigger(
+                        "settings-ui-font",
+                        SelectTarget::SettingsUiFont,
+                        ui_font_label,
+                        None,
+                        ui_fonts,
+                        current_ui_font,
+                        cx,
+                    )),
                     true,
                     t,
                 ),
@@ -917,38 +913,30 @@ impl AppView {
                     .child(settings_row(
                         "默认 Shell 环境",
                         "自动探测本机可用的 PowerShell / CMD / Git Bash / WSL",
-                        div().w(px(230.)).child(
-                            select("settings-shell", shell_label, t).on_click(cx.listener(
-                                move |this, event: &gpui::ClickEvent, _, cx| {
-                                    this.show_select(
-                                        SelectTarget::SettingsShell,
-                                        event.position(),
-                                        shells.clone(),
-                                        &current_shell,
-                                        cx,
-                                    )
-                                },
-                            )),
-                        ),
+                        div().w(px(230.)).child(self.select_trigger(
+                            "settings-shell",
+                            SelectTarget::SettingsShell,
+                            shell_label,
+                            None,
+                            shells,
+                            current_shell,
+                            cx,
+                        )),
                         false,
                         t,
                     ))
                     .child(settings_row(
                         "外部终端程序",
                         "使用外部终端打开或 Shift+Enter 时拉起的程序",
-                        div().w(px(230.)).child(
-                            select("settings-external", ext_label, t).on_click(cx.listener(
-                                move |this, event: &gpui::ClickEvent, _, cx| {
-                                    this.show_select(
-                                        SelectTarget::SettingsExternal,
-                                        event.position(),
-                                        ext_options.clone(),
-                                        &current_ext,
-                                        cx,
-                                    )
-                                },
-                            )),
-                        ),
+                        div().w(px(230.)).child(self.select_trigger(
+                            "settings-external",
+                            SelectTarget::SettingsExternal,
+                            ext_label,
+                            None,
+                            ext_options,
+                            current_ext,
+                            cx,
+                        )),
                         false,
                         t,
                     )),
@@ -1077,38 +1065,30 @@ impl AppView {
                     .child(settings_row(
                         "终端 ANSI 配色方案",
                         "可独立于界面主题选择 12 套精选终端色板",
-                        div().w(px(230.)).child(
-                            select("settings-term-scheme", scheme_label, t).on_click(cx.listener(
-                                move |this, event: &gpui::ClickEvent, _, cx| {
-                                    this.show_select(
-                                        SelectTarget::SettingsTermScheme,
-                                        event.position(),
-                                        scheme_options.clone(),
-                                        &current_scheme,
-                                        cx,
-                                    )
-                                },
-                            )),
-                        ),
+                        div().w(px(230.)).child(self.select_trigger(
+                            "settings-term-scheme",
+                            SelectTarget::SettingsTermScheme,
+                            scheme_label,
+                            None,
+                            scheme_options,
+                            current_scheme,
+                            cx,
+                        )),
                         true,
                         t,
                     ))
                     .child(settings_row(
                         "终端等宽字体",
                         "推荐 Cascadia Mono / JetBrains Mono / Consolas",
-                        div().w(px(230.)).child(
-                            select("settings-term-font", term_font_label, t).on_click(cx.listener(
-                                move |this, event: &gpui::ClickEvent, _, cx| {
-                                    this.show_select(
-                                        SelectTarget::SettingsTermFont,
-                                        event.position(),
-                                        term_fonts.clone(),
-                                        &current_term_font,
-                                        cx,
-                                    )
-                                },
-                            )),
-                        ),
+                        div().w(px(230.)).child(self.select_trigger(
+                            "settings-term-font",
+                            SelectTarget::SettingsTermFont,
+                            term_font_label,
+                            None,
+                            term_fonts,
+                            current_term_font,
+                            cx,
+                        )),
                         false,
                         t,
                     ))
@@ -1134,24 +1114,15 @@ impl AppView {
                                         cx.notify();
                                     })),
                             )
-                            .child(div().w(px(94.)).child(
-                                select(
-                                    "settings-term-size",
-                                    format!("{current_size_key} px"),
-                                    t,
-                                )
-                                .on_click(cx.listener(
-                                    move |this, event: &gpui::ClickEvent, _, cx| {
-                                        this.show_select(
-                                            SelectTarget::SettingsTermFontSize,
-                                            event.position(),
-                                            size_options.clone(),
-                                            &current_size_key,
-                                            cx,
-                                        )
-                                    },
-                                )),
-                            ))
+                            .child(div().w(px(94.)).child(self.select_trigger(
+                                "settings-term-size",
+                                SelectTarget::SettingsTermFontSize,
+                                format!("{current_size_key} px"),
+                                None,
+                                size_options,
+                                current_size_key,
+                                cx,
+                            )))
                             .child(
                                 icon_button("font-size-inc", Icon::Plus, "增大字号", t)
                                     .w(px(28.))
@@ -1167,19 +1138,15 @@ impl AppView {
                                         cx.notify();
                                     })),
                             )
-                            .child(div().w(px(140.)).child(
-                                select("settings-line-height", lh_label, t).on_click(cx.listener(
-                                    move |this, event: &gpui::ClickEvent, _, cx| {
-                                        this.show_select(
-                                            SelectTarget::SettingsLineHeight,
-                                            event.position(),
-                                            lh_options.clone(),
-                                            &lh_key,
-                                            cx,
-                                        )
-                                    },
-                                )),
-                            )),
+                            .child(div().w(px(140.)).child(self.select_trigger(
+                                "settings-line-height",
+                                SelectTarget::SettingsLineHeight,
+                                lh_label,
+                                None,
+                                lh_options,
+                                lh_key,
+                                cx,
+                            ))),
                         false,
                         t,
                     ))
@@ -1492,20 +1459,15 @@ impl AppView {
                                                 this.sync_theme(cx);
                                             })),
                                     )
-                                    .child(div().w(px(74.)).child(
-                                        select("settings-bg-opacity", format!("{opacity_pct}%"), t)
-                                            .on_click(cx.listener(
-                                                move |this, event: &gpui::ClickEvent, _, cx| {
-                                                    this.show_select(
-                                                        SelectTarget::SettingsBgOpacity,
-                                                        event.position(),
-                                                        opacity_options.clone(),
-                                                        &opacity_key,
-                                                        cx,
-                                                    )
-                                                },
-                                            )),
-                                    ))
+                                    .child(div().w(px(74.)).child(self.select_trigger(
+                                        "settings-bg-opacity",
+                                        SelectTarget::SettingsBgOpacity,
+                                        format!("{opacity_pct}%"),
+                                        None,
+                                        opacity_options,
+                                        opacity_key,
+                                        cx,
+                                    )))
                                     .child(
                                         icon_button("bg-op-inc", Icon::Plus, "提高透明度", t)
                                             .w(px(24.))
@@ -1542,20 +1504,15 @@ impl AppView {
                                                 this.sync_theme(cx);
                                             })),
                                     )
-                                    .child(div().w(px(74.)).child(
-                                        select("settings-bg-darken", format!("{darken_pct}%"), t)
-                                            .on_click(cx.listener(
-                                                move |this, event: &gpui::ClickEvent, _, cx| {
-                                                    this.show_select(
-                                                        SelectTarget::SettingsBgDarken,
-                                                        event.position(),
-                                                        darken_options.clone(),
-                                                        &darken_key,
-                                                        cx,
-                                                    )
-                                                },
-                                            )),
-                                    ))
+                                    .child(div().w(px(74.)).child(self.select_trigger(
+                                        "settings-bg-darken",
+                                        SelectTarget::SettingsBgDarken,
+                                        format!("{darken_pct}%"),
+                                        None,
+                                        darken_options,
+                                        darken_key,
+                                        cx,
+                                    )))
                                     .child(
                                         icon_button("bg-dk-inc", Icon::Plus, "加强遮罩", t)
                                             .w(px(24.))
@@ -1680,19 +1637,15 @@ impl AppView {
                     .child(settings_row(
                         "侧边栏默认宽度",
                         "可直接拖动分隔线，或在此选择常用预设宽度",
-                        div().w(px(210.)).child(
-                            select("settings-sidebar-width", width_label, t).on_click(cx.listener(
-                                move |this, event: &gpui::ClickEvent, _, cx| {
-                                    this.show_select(
-                                        SelectTarget::SettingsSidebarWidth,
-                                        event.position(),
-                                        width_options.clone(),
-                                        &current_width,
-                                        cx,
-                                    )
-                                },
-                            )),
-                        ),
+                        div().w(px(210.)).child(self.select_trigger(
+                            "settings-sidebar-width",
+                            SelectTarget::SettingsSidebarWidth,
+                            width_label,
+                            None,
+                            width_options,
+                            current_width,
+                            cx,
+                        )),
                         false,
                         t,
                     ))

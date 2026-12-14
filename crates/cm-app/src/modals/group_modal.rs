@@ -1,7 +1,7 @@
 use super::{Modal, SelectTarget};
 use crate::ui::{
     AppView,
-    components::{ButtonStyle, button, field, select, text_input::TextInput},
+    components::{ButtonStyle, button, field, text_input::TextInput},
     icons::{Icon, icon},
 };
 use cm_core::model::Group;
@@ -76,17 +76,15 @@ impl AppView {
                     .child(field("分组名称", f.name.clone(), t))
                     .child(field(
                         "父级分组",
-                        select("group-parent", label, t).on_click(cx.listener(
-                            move |this, event: &gpui::ClickEvent, _, cx| {
-                                this.show_select(
-                                    SelectTarget::GroupParent,
-                                    event.position(),
-                                    options.clone(),
-                                    &current_parent,
-                                    cx,
-                                )
-                            },
-                        )),
+                        self.select_trigger(
+                            "group-parent",
+                            SelectTarget::GroupParent,
+                            label,
+                            Some(icon(Icon::Folder, 13.5, t.muted).into_any_element()),
+                            options,
+                            current_parent,
+                            cx,
+                        ),
                         t,
                     )),
             )

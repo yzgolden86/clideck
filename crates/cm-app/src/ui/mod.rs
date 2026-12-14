@@ -78,6 +78,11 @@ pub(crate) struct AppView {
     pub palette_scroll: gpui::ScrollHandle,
     pub modal: Option<Modal>,
     pub dropdown: Option<Dropdown>,
+    pub select_bounds: Rc<
+        std::cell::RefCell<
+            std::collections::HashMap<crate::modals::SelectTarget, gpui::Bounds<Pixels>>,
+        >,
+    >,
     pub menu: Option<ContextMenu>,
     pub notice: Option<(String, bool)>,
     pub notice_seq: u64,
@@ -200,6 +205,7 @@ impl AppView {
             palette_scroll: gpui::ScrollHandle::new(),
             modal: None,
             dropdown: None,
+            select_bounds: Rc::new(std::cell::RefCell::new(std::collections::HashMap::new())),
             menu: None,
             notice: None,
             notice_seq: 0,
@@ -842,7 +848,7 @@ impl Render for AppView {
         let modal = self.render_modal(window, cx);
         let menu = self.render_context_menu(cx);
         let herdr_menu = self.render_herdr_context_menu(cx);
-        let dropdown = self.render_dropdown(cx);
+        let dropdown = self.render_dropdown(window, cx);
         div()
             .id("app")
             .relative()

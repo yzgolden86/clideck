@@ -169,25 +169,3 @@ pub(crate) fn field(label: &str, element: impl IntoElement, t: Theme) -> Div {
         )
         .child(element)
 }
-
-pub(crate) fn select(
-    id: impl Into<SharedString>,
-    label: impl Into<SharedString>,
-    t: Theme,
-) -> Stateful<Div> {
-    button(id, "", ButtonStyle::Secondary, t)
-        .w_full()
-        .justify_between()
-        .border_1()
-        .border_color(t.border)
-        .child(
-            div()
-                .flex_1()
-                .min_w_0()
-                .text_left()
-                .overflow_hidden()
-                .whitespace_nowrap()
-                .child(label.into()),
-        )
-        .child(icon(Icon::ChevronDown, 12., t.muted))
-}

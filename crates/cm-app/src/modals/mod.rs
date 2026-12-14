@@ -8,11 +8,12 @@ use crate::{
     ui::{
         AppView,
         components::{ButtonStyle, button, icon_button},
-        icons::{Icon, cli_icon_for, icon},
+        icons::{Icon, cli_brand_badge, icon},
     },
 };
 use gpui::{
-    AnyElement, Context, Pixels, Point, Window, anchored, deferred, div, prelude::*, px, rgba,
+    AnyElement, Bounds, BoxShadow, Context, Pixels, SharedString, Window, anchored, deferred, div,
+    hsla, point, prelude::*, px, rgb, rgba, size,
 };
 pub(crate) use group_modal::GroupForm;
 pub(crate) use project_modal::ProjectForm;
@@ -61,7 +62,7 @@ pub(crate) enum Modal {
     Update,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum SelectTarget {
     ProjectGroup,
     ProjectCli,
@@ -80,7 +81,7 @@ pub(crate) enum SelectTarget {
 }
 
 pub(crate) struct Dropdown {
-    position: Point<Pixels>,
+    anchor: Bounds<Pixels>,
     options: Vec<(String, String)>,
     target: SelectTarget,
     index: usize,
@@ -90,22 +91,100 @@ impl AppView {
     pub fn show_select(
         &mut self,
         target: SelectTarget,
-        position: Point<Pixels>,
+        fallback_position: gpui::Point<Pixels>,
         options: Vec<(String, String)>,
         current_value: &str,
         cx: &mut Context<Self>,
     ) {
+        if self.dropdown.as_ref().is_some_and(|d| d.target == target) {
+            self.dropdown = None;
+            cx.notify();
+            return;
+        }
+        let anchor = self
+            .select_bounds
+            .borrow()
+            .get(&target)
+            .copied()
+            .unwrap_or_else(|| Bounds::new(fallback_position, size(px(260.), px(32.))));
         let index = options
             .iter()
             .position(|(v, _)| v == current_value)
             .unwrap_or(0);
         self.dropdown = Some(Dropdown {
             target,
-            position,
+            anchor,
             options,
             index,
         });
         cx.notify();
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn select_trigger(
+        &self,
+        id: &'static str,
+        target: SelectTarget,
+        label: impl Into<SharedString>,
+        leading: Option<AnyElement>,
+        options: Vec<(String, String)>,
+        current_value: String,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let t = self.t();
+        let is_open = self.dropdown.as_ref().is_some_and(|d| d.target == target);
+        let bounds_store = self.select_bounds.clone();
+        let trigger = button(id, "", ButtonStyle::Secondary, t)
+            .w_full()
+            .h(px(34.))
+            .px(px(10.))
+            .gap(px(8.))
+            .justify_between()
+            .border_1()
+            .border_color(if is_open { t.accent } else { t.border })
+            .when(is_open, |s| s.bg(t.surface_hover))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .when_some(leading, |s, el| s.child(el))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .text_left()
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .child(label.into()),
+                    ),
+            )
+            .child(icon(
+                Icon::ChevronDown,
+                12.5,
+                if is_open { t.accent } else { t.muted },
+            ))
+            .on_click(cx.listener(move |this, event: &gpui::ClickEvent, _, cx| {
+                this.show_select(
+                    target,
+                    event.position(),
+                    options.clone(),
+                    &current_value,
+                    cx,
+                );
+            }));
+
+        div()
+            .w_full()
+            .on_children_prepainted(move |bounds, _, _| {
+                if let Some(rect) = bounds.first().copied() {
+                    bounds_store.borrow_mut().insert(target, rect);
+                }
+            })
+            .child(trigger)
+            .into_any_element()
     }
 
     pub fn select_value(&mut self, target: SelectTarget, value: &str, cx: &mut Context<Self>) {
@@ -174,27 +253,73 @@ impl AppView {
         cx.notify();
     }
 
-    pub fn render_dropdown(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+    pub fn render_dropdown(&self, window: &Window, cx: &mut Context<Self>) -> Option<AnyElement> {
         let dropdown = self.dropdown.as_ref()?;
         let target = dropdown.target;
         let t = self.t();
+        let is_cli = matches!(target, SelectTarget::ProjectCli);
+        let row_h = if is_cli { 38.0_f32 } else { 32.0_f32 };
+        let max_h = if is_cli { 320.0_f32 } else { 280.0_f32 };
+        let est_h = (dropdown.options.len() as f32 * row_h + 12.0).min(max_h);
+        let viewport = window.viewport_size();
+        let popup_w = dropdown
+            .anchor
+            .size
+            .width
+            .max(px(156.))
+            .min((viewport.width - px(20.)).max(px(156.)));
+        let gap = px(4.);
+        let margin = px(10.);
+        let mut x = dropdown.anchor.left();
+        if x + popup_w > viewport.width - margin {
+            x = (viewport.width - margin - popup_w).max(margin);
+        }
+        if x < margin {
+            x = margin;
+        }
+        let below_y = dropdown.anchor.bottom() + gap;
+        let y = if below_y + px(est_h) <= viewport.height - margin {
+            below_y
+        } else {
+            let above_y = dropdown.anchor.top() - px(est_h) - gap;
+            if above_y >= margin {
+                above_y
+            } else {
+                (viewport.height - margin - px(est_h)).max(margin)
+            }
+        };
+        let amber: gpui::Hsla = rgb(0xf59e0b).into();
+        let sky: gpui::Hsla = rgb(0x38bdf8).into();
         Some(
             deferred(
                 anchored()
-                    .position(dropdown.position)
+                    .position(point(x, y))
                     .snap_to_window()
                     .child(
                         div()
                             .id("select-list")
-                            .w(px(300.))
-                            .max_h(px(280.))
+                            .w(popup_w)
+                            .max_h(px(max_h))
                             .overflow_y_scroll()
                             .p(px(5.))
                             .rounded(px(10.))
                             .bg(t.surface)
                             .border_1()
                             .border_color(t.border_strong)
-                            .shadow_lg()
+                            .shadow(vec![
+                                BoxShadow {
+                                    color: hsla(0., 0., 0., if t.is_dark { 0.52 } else { 0.16 }),
+                                    offset: point(px(0.), px(10.)),
+                                    blur_radius: px(24.),
+                                    spread_radius: px(-4.),
+                                },
+                                BoxShadow {
+                                    color: hsla(0., 0., 0., if t.is_dark { 0.28 } else { 0.08 }),
+                                    offset: point(px(0.), px(2.)),
+                                    blur_radius: px(6.),
+                                    spread_radius: px(0.),
+                                },
+                            ])
                             .occlude()
                             .on_mouse_down_out(cx.listener(|this, _, _, cx| {
                                 this.dropdown = None;
@@ -204,6 +329,51 @@ impl AppView {
                                 |(index, (value, label))| {
                                     let value = value.clone();
                                     let active = index == dropdown.index;
+                                    let leading = if is_cli {
+                                        cli_brand_badge(&value, 22., t).into_any_element()
+                                    } else {
+                                        let (mark, tint) = match target {
+                                            SelectTarget::ProjectGroup
+                                            | SelectTarget::GroupParent => (
+                                                Icon::Folder,
+                                                if active {
+                                                    t.accent
+                                                } else if value.is_empty() {
+                                                    t.muted
+                                                } else {
+                                                    amber.opacity(0.85)
+                                                },
+                                            ),
+                                            SelectTarget::SettingsExternal => {
+                                                (Icon::ExternalLink, if active { t.accent } else { sky })
+                                            }
+                                            SelectTarget::SettingsUiFont
+                                            | SelectTarget::SettingsTermFont
+                                            | SelectTarget::SettingsTermFontSize
+                                            | SelectTarget::SettingsLineHeight
+                                            | SelectTarget::SettingsBgOpacity
+                                            | SelectTarget::SettingsBgDarken => {
+                                                (Icon::Sliders, if active { t.accent } else { t.muted })
+                                            }
+                                            SelectTarget::SettingsTermScheme => (
+                                                Icon::Palette,
+                                                if active { t.accent } else { sky },
+                                            ),
+                                            SelectTarget::SettingsSidebarWidth => (
+                                                Icon::PanelLeftOpen,
+                                                if active { t.accent } else { t.muted },
+                                            ),
+                                            _ => (
+                                                Icon::Terminal,
+                                                if active { t.accent } else { t.green.opacity(0.85) },
+                                            ),
+                                        };
+                                        icon(mark, 14., tint).into_any_element()
+                                    };
+                                    let cmd_hint = (is_cli
+                                        && !value.is_empty()
+                                        && value != "__custom")
+                                        .then(|| value.clone());
                                     button(
                                         format!("option-{index}"),
                                         "",
@@ -211,27 +381,16 @@ impl AppView {
                                         t,
                                     )
                                     .w_full()
-                                    .h(px(30.))
+                                    .h(px(row_h))
+                                    .px(px(9.))
+                                    .gap(px(10.))
+                                    .rounded(px(7.))
                                     .justify_start()
                                     .text_color(if active { t.text } else { t.text_secondary })
-                                    .when(active, |s| s.bg(t.selected))
-                                    .child(icon(
-                                        match target {
-                                            SelectTarget::ProjectCli => cli_icon_for(&value),
-                                            SelectTarget::ProjectGroup
-                                            | SelectTarget::GroupParent => Icon::Folder,
-                                            SelectTarget::SettingsExternal => Icon::ExternalLink,
-                                            SelectTarget::SettingsUiFont
-                                            | SelectTarget::SettingsTermFont
-                                            | SelectTarget::SettingsTermFontSize => Icon::Sliders,
-                                            SelectTarget::SettingsSidebarWidth => {
-                                                Icon::PanelLeftOpen
-                                            }
-                                            _ => Icon::Terminal,
-                                        },
-                                        13.,
-                                        if active { t.accent } else { t.muted },
-                                    ))
+                                    .when(active, |s| {
+                                        s.bg(t.selected).font_weight(gpui::FontWeight::MEDIUM)
+                                    })
+                                    .child(leading)
                                     .child(
                                         div()
                                             .flex_1()
@@ -240,7 +399,20 @@ impl AppView {
                                             .whitespace_nowrap()
                                             .child(label.clone()),
                                     )
-                                    .when(active, |s| s.child(icon(Icon::Check, 12., t.accent)))
+                                    .when_some(cmd_hint, |s, cmd| {
+                                        s.child(
+                                            div()
+                                                .px(px(6.))
+                                                .py(px(1.5))
+                                                .rounded(px(4.))
+                                                .bg(t.pane_header)
+                                                .font_family("Cascadia Mono")
+                                                .text_size(px(10.))
+                                                .text_color(t.muted)
+                                                .child(cmd),
+                                        )
+                                    })
+                                    .when(active, |s| s.child(icon(Icon::Check, 13., t.accent)))
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         this.select_value(target, &value, cx)
                                     }))

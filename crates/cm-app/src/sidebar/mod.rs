@@ -4,7 +4,7 @@ use crate::{
     ui::{
         AppView, ContextMenu, OpenPalette,
         components::{ButtonStyle, button, icon_button},
-        icons::{Icon, cli_icon_for, icon},
+        icons::{Icon, cli_brand_badge, icon},
         theme::{Theme, color},
     },
 };
@@ -147,13 +147,17 @@ impl AppView {
                                         })),
                                     )
                                     .child(
-                                        button("new-project", "", ButtonStyle::Ghost, t)
+                                        div()
+                                            .id("new-project")
                                             .w(px(26.))
                                             .h(px(26.))
-                                            .px(px(0.))
-                                            .gap(px(0.))
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
                                             .rounded(px(7.))
                                             .flex_shrink_0()
+                                            .cursor_pointer()
+                                            .tab_stop(true)
                                             .bg(t.accent.opacity(0.14))
                                             .border_1()
                                             .border_color(t.accent.opacity(0.32))
@@ -161,6 +165,7 @@ impl AppView {
                                                 s.bg(t.accent.opacity(0.24))
                                                     .border_color(t.accent.opacity(0.5))
                                             })
+                                            .active(move |s| s.bg(t.selected))
                                             .child(icon(Icon::Plus, 14., t.accent))
                                             .tooltip(move |_, cx| {
                                                 cx.new(|_| Tooltip("新建项目 (Ctrl+N)".into(), t))
@@ -433,10 +438,6 @@ impl AppView {
                                                     }
                                                     other => gpui::rgb(other.color_hex()).into(),
                                                 };
-                                                let preset = find_preset(&short_agent);
-                                                let mark_tint = preset
-                                                    .map(|p| color(p.accent_hex, teal))
-                                                    .unwrap_or(teal);
                                                 let tip_text = format!(
                                                     "{} ({})\n目录：{}\n状态：{} · 左键接入 · 右键管理/终止",
                                                     short_agent,
@@ -501,11 +502,7 @@ impl AppView {
                                                             .rounded_full()
                                                             .bg(dot_color),
                                                     )
-                                                    .child(icon(
-                                                        cli_icon_for(&short_agent),
-                                                        13.,
-                                                        mark_tint,
-                                                    ))
+                                                    .child(cli_brand_badge(&short_agent, 17., t))
                                                     .child(
                                                         div()
                                                             .flex_1()
@@ -872,8 +869,17 @@ impl AppView {
                                 s.tooltip(move |_, cx| cx.new(|_| Tooltip(tip.clone(), t)).into())
                             })
                             .child(indent_guides(depth, t))
-                            // Pure colorful brand SVG directly on the row (no boxy grey rectangle)
-                            .child(icon(cli_icon_for(&project.cli_tool), 15.5, accent))
+                            .child(cli_brand_badge(&project.cli_tool, 18.5, t))
+                            .when(!project.color.is_empty(), |s| {
+                                s.child(
+                                    div()
+                                        .w(px(5.))
+                                        .h(px(5.))
+                                        .flex_shrink_0()
+                                        .rounded_full()
+                                        .bg(accent),
+                                )
+                            })
                             .child(
                                 div()
                                     .flex_1()
@@ -994,29 +1000,32 @@ impl AppView {
                                         s.child(icon(Icon::AlertTriangle, 12.5, t.danger))
                                     })
                                     .child(
-                                        button(
-                                            format!("proj-run-{}", project.id),
-                                            "",
-                                            ButtonStyle::Ghost,
-                                            t,
-                                        )
-                                        .w(px(22.))
-                                        .h(px(22.))
-                                        .px(px(0.))
-                                        .gap(px(0.))
-                                        .flex_shrink_0()
-                                        .rounded(px(6.))
-                                        .opacity(0.)
-                                        .group_hover(row_group, |s| s.opacity(0.95))
-                                        .hover(move |s| s.bg(t.green.opacity(0.16)))
-                                        .child(icon(Icon::Play, 13., t.green))
-                                        .tooltip(move |_, cx| {
-                                            cx.new(|_| Tooltip("在内置终端启动".into(), t)).into()
-                                        })
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            cx.stop_propagation();
-                                            this.launch_embedded(&ext_id, cx);
-                                        })),
+                                        div()
+                                            .id(gpui::SharedString::from(format!(
+                                                "proj-run-{}",
+                                                project.id
+                                            )))
+                                            .w(px(22.))
+                                            .h(px(22.))
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .flex_shrink_0()
+                                            .rounded(px(6.))
+                                            .cursor_pointer()
+                                            .opacity(0.)
+                                            .group_hover(row_group, |s| s.opacity(0.95))
+                                            .hover(move |s| s.bg(t.green.opacity(0.16)))
+                                            .active(move |s| s.bg(t.selected))
+                                            .child(icon(Icon::Play, 13., t.green))
+                                            .tooltip(move |_, cx| {
+                                                cx.new(|_| Tooltip("在内置终端启动".into(), t))
+                                                    .into()
+                                            })
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                cx.stop_propagation();
+                                                this.launch_embedded(&ext_id, cx);
+                                            })),
                                     ),
                             )
                             .into_any_element(),
