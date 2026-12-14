@@ -1,6 +1,7 @@
 //! Native terminal workspace: recursive split layout, drag-to-split tabs,
 //! custom GPU wallpaper layer, AI agent/subagent monitor, and independent tab entities.
 pub(crate) mod agent_monitor;
+pub(crate) mod herdr_bridge;
 mod grid;
 mod terminal_view;
 
@@ -11,8 +12,10 @@ use crate::ui::{
     theme::{Theme, resolve_terminal_colors},
 };
 use agent_monitor::{
-    AgentHookServer, AgentStatus, SubagentEntry, TimelineEvent, TimelineKind, parse_hook_tab_id,
+    AgentHookServer, AgentStatus, SubagentEntry, TimelineEvent, TimelineKind, flash_taskbar_if_background,
+    parse_hook_tab_id,
 };
+use herdr_bridge::{HerdrServerInfo, HerdrTerminalInfo, HerdrUpdateState};
 use cm_core::git_head::read_git_branch;
 use cm_pty::{
     external::{ExternalTab, launch_external_console, launch_windows_terminal},
@@ -36,6 +39,7 @@ pub(crate) struct OpenEmbeddedTerminal {
     pub project_id: String,
     pub title: String,
     pub spec: PtySpawnSpec,
+    pub herdr_address: Option<String>,
 }
 impl EventEmitter<OpenEmbeddedTerminal> for AppView {}
 
@@ -65,7 +69,7 @@ pub(crate) fn bind_keys(cx: &mut App) {
     terminal_view::bind_keys(cx);
     let mut bindings = vec![
         KeyBinding::new("ctrl-shift-t", NewTerminal, None),
-        KeyBinding::new("ctrl-w", CloseTerminal, None),
+        KeyBinding::new("ctrl-shift-w", CloseTerminal, None),
         KeyBinding::new("ctrl-tab", NextTerminal, None),
         KeyBinding::new("ctrl-shift-tab", PreviousTerminal, None),
         KeyBinding::new("alt-right", NextTerminal, None),
@@ -132,6 +136,64 @@ impl gpui::Render for TabDrag {
     }
 }
 
+struct TabTooltip {
+    title: String,
+    cwd: Option<String>,
+    status: Option<AgentStatus>,
+    herdr_address: Option<String>,
+    theme: Theme,
+}
+
+impl gpui::Render for TabTooltip {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        let t = self.theme;
+        let teal: Hsla = rgb(0x14b8a6).into();
+        div()
+            .max_w(px(520.))
+            .p(px(9.))
+            .rounded(px(6.))
+            .bg(t.surface)
+            .border_1()
+            .border_color(t.border_strong)
+            .shadow_md()
+            .text_color(t.text)
+            .text_size(px(11.))
+            .flex()
+            .flex_col()
+            .gap(px(3.))
+            .child(
+                div()
+                    .font_weight(FontWeight::MEDIUM)
+                    .child(self.title.clone()),
+            )
+            .when_some(self.cwd.clone(), |s, cwd| {
+                s.child(
+                    div()
+                        .text_size(px(10.))
+                        .text_color(t.text_secondary)
+                        .child(cwd),
+                )
+            })
+            .when_some(self.herdr_address.clone(), |s, addr| {
+                s.child(
+                    div()
+                        .text_size(px(10.))
+                        .text_color(teal)
+                        .child(format!("Herdr 编排：{addr}（关闭标签仅断开视图，后台保活）")),
+                )
+            })
+            .when_some(self.status, |s, status| {
+                let color: Hsla = rgb(status.color_hex()).into();
+                s.child(
+                    div()
+                        .text_size(px(10.))
+                        .text_color(color)
+                        .child(format!("状态：{}", status.label())),
+                )
+            })
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum TabDropZone {
     Left,
@@ -170,6 +232,12 @@ struct TabMenu {
     position: Point<Pixels>,
 }
 
+#[derive(Clone)]
+pub(crate) struct HerdrMenu {
+    pub term: HerdrTerminalInfo,
+    pub position: Point<Pixels>,
+}
+
 pub(crate) struct WorkspaceHost {
     pub layout: LayoutManager,
     tabs: HashMap<TabId, TerminalTab>,
@@ -180,6 +248,7 @@ pub(crate) struct WorkspaceHost {
     pane_bounds: Arc<Mutex<HashMap<PaneId, Bounds<Pixels>>>>,
     tab_drop: Option<(PaneId, TabDropZone)>,
     tab_menu: Option<TabMenu>,
+    pub herdr_menu: Option<HerdrMenu>,
     subagent_drawer_tab: Option<TabId>,
     timeline_open: bool,
     timeline_filter: Option<TimelineKind>,
@@ -191,6 +260,11 @@ pub(crate) struct WorkspaceHost {
     cwd_git_cache: HashMap<PathBuf, Option<String>>,
     viewport_size: (f32, f32),
     pub external_ids: HashSet<String>,
+    pub herdr_bin: Option<PathBuf>,
+    pub herdr_server: HerdrServerInfo,
+    pub herdr_terminals: Vec<HerdrTerminalInfo>,
+    pub herdr_section_collapsed: bool,
+    pub herdr_update_state: HerdrUpdateState,
     zoom: f32,
     focus_pending: bool,
 }
@@ -207,6 +281,7 @@ impl Default for WorkspaceHost {
             pane_bounds: Arc::default(),
             tab_drop: None,
             tab_menu: None,
+            herdr_menu: None,
             subagent_drawer_tab: None,
             timeline_open: false,
             timeline_filter: None,
@@ -218,6 +293,11 @@ impl Default for WorkspaceHost {
             cwd_git_cache: HashMap::new(),
             viewport_size: (1200., 760.),
             external_ids: HashSet::new(),
+            herdr_bin: None,
+            herdr_server: HerdrServerInfo::default(),
+            herdr_terminals: Vec::new(),
+            herdr_section_collapsed: false,
+            herdr_update_state: HerdrUpdateState::Idle,
             zoom: 0.,
             focus_pending: false,
         }
@@ -379,10 +459,21 @@ impl AppView {
         (cols, rows)
     }
 
-    pub fn open_embedded(&mut self, mut request: OpenEmbeddedTerminal, cx: &mut Context<Self>) {
+    pub fn open_embedded(&mut self, request: OpenEmbeddedTerminal, cx: &mut Context<Self>) {
         let tab = TabId(self.workspace.id());
-        if let Some(server) = &self.workspace.hook_server {
-            server.inject_env(tab, &mut request.spec.env);
+        self.open_embedded_with_id(tab, request, cx);
+    }
+
+    pub fn open_embedded_with_id(
+        &mut self,
+        tab: TabId,
+        mut request: OpenEmbeddedTerminal,
+        cx: &mut Context<Self>,
+    ) {
+        if request.herdr_address.is_none() {
+            if let Some(server) = &self.workspace.hook_server {
+                server.inject_env(tab, &mut request.spec.env);
+            }
         }
         let t = self.t();
         let settings = self.active_settings().clone();
@@ -418,6 +509,13 @@ impl AppView {
                 this.sync_running(cx);
                 cx.notify();
             }
+            TerminalEvent::NeedsAttention => {
+                if this.state.settings.taskbar_flash_on_notify && !this.is_smoke_test {
+                    flash_taskbar_if_background();
+                }
+                this.sync_running(cx);
+                cx.notify();
+            }
             TerminalEvent::Focused => {
                 let _ = this.workspace.layout.activate_tab(tab);
                 this.sync_active_tab_flags(cx);
@@ -437,6 +535,7 @@ impl AppView {
             }
             TerminalEvent::Command(command) => match *command {
                 "close" => this.close_terminal(tab, cx),
+                "herdr-kill" => this.kill_herdr_tab(tab, cx),
                 "restart" => this.restart_terminal(tab, cx),
                 "external" => this.external_terminal(tab, cx),
                 "split-right" => this.split_terminal(SplitAxis::Horizontal, cx),
@@ -553,23 +652,466 @@ impl AppView {
             .count()
     }
 
+    fn default_terminal_cwd(&self) -> PathBuf {
+        std::env::var_os("USERPROFILE")
+            .or_else(|| std::env::var_os("HOME"))
+            .map(PathBuf::from)
+            .filter(|p| p.is_dir())
+            .unwrap_or_else(|| self.state.paths.data_dir.clone())
+    }
+
     fn default_request(&self) -> Result<OpenEmbeddedTerminal, String> {
         let shell = if self.state.settings.default_shell.is_empty() {
             "powershell"
         } else {
             &self.state.settings.default_shell
         };
-        let spec = build_shell_launch(
-            shell,
-            Some(&self.state.paths.data_dir),
-            None,
-            &HashMap::new(),
-        )?;
+        let cwd = self.default_terminal_cwd();
+        let spec = build_shell_launch(shell, Some(&cwd), None, &HashMap::new())?;
         Ok(OpenEmbeddedTerminal {
             project_id: String::new(),
             title: "Shell".into(),
             spec,
+            herdr_address: None,
         })
+    }
+
+    pub fn init_herdr(&mut self, cx: &mut Context<Self>) {
+        let worker = cx.background_executor().spawn(async {
+            let bin = herdr_bridge::find_herdr_core();
+            let (server, terminals) = herdr_bridge::refresh_herdr_snapshot(bin.as_deref());
+            (bin, server, terminals)
+        });
+        cx.spawn(async move |this, cx| {
+            let (bin, server, terminals) = worker.await;
+            let _ = this.update(cx, |this, cx| {
+                this.workspace.herdr_bin = bin;
+                this.workspace.herdr_server = server;
+                this.workspace.herdr_terminals = terminals;
+                this.sync_herdr_tab_statuses(cx);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub fn refresh_herdr(&mut self, cx: &mut Context<Self>) {
+        let bin = self.workspace.herdr_bin.clone();
+        if bin.is_none() {
+            return;
+        }
+        let worker = cx
+            .background_executor()
+            .spawn(async move { herdr_bridge::refresh_herdr_snapshot(bin.as_deref()) });
+        cx.spawn(async move |this, cx| {
+            let (server, terminals) = worker.await;
+            let _ = this.update(cx, |this, cx| {
+                this.workspace.herdr_server = server;
+                this.workspace.herdr_terminals = terminals;
+                this.sync_herdr_tab_statuses(cx);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub fn redetect_herdr(&mut self, cx: &mut Context<Self>) {
+        self.init_herdr(cx);
+        self.message(Ok("正在检测本机 Herdr Core 状态…".into()), cx);
+    }
+
+    pub fn has_herdr_tabs(&self, cx: &Context<Self>) -> bool {
+        self.workspace
+            .tabs
+            .values()
+            .any(|e| e.view.read(cx).request.herdr_address.is_some())
+    }
+
+    pub fn is_herdr_address_attached(&self, address: &str, cx: &Context<Self>) -> bool {
+        self.workspace.tabs.values().any(|e| {
+            e.view
+                .read(cx)
+                .request
+                .herdr_address
+                .as_deref()
+                == Some(address)
+        })
+    }
+
+    fn sync_herdr_tab_statuses(&mut self, cx: &mut Context<Self>) {
+        let by_addr: HashMap<&str, AgentStatus> = self
+            .workspace
+            .herdr_terminals
+            .iter()
+            .map(|t| {
+                (
+                    t.address.as_str(),
+                    herdr_bridge::map_herdr_status(&t.state, t.status.as_deref()),
+                )
+            })
+            .collect();
+        let updates: Vec<(Entity<TerminalView>, AgentStatus)> = self
+            .workspace
+            .tabs
+            .values()
+            .filter_map(|entry| {
+                let addr = entry.view.read(cx).request.herdr_address.clone()?;
+                let status = by_addr.get(addr.as_str()).copied()?;
+                Some((entry.view.clone(), status))
+            })
+            .collect();
+        for (view, status) in updates {
+            view.update(cx, |v, cx| v.sync_herdr_status(status, cx));
+        }
+    }
+
+    pub fn launch_in_herdr(&mut self, id: &str, cx: &mut Context<Self>) {
+        let Some(project) = self.state.project(id).cloned() else {
+            return;
+        };
+        let bin = self
+            .workspace
+            .herdr_bin
+            .clone()
+            .or_else(herdr_bridge::find_herdr_core);
+        let Some(bin) = bin else {
+            self.message(
+                Err("未检测到 herdr-core，请先安装或将其加入系统 PATH".into()),
+                cx,
+            );
+            return;
+        };
+        self.workspace.herdr_bin = Some(bin.clone());
+
+        let tab = match crate::state::external_tab(&project, &self.state.groups, &self.state.settings)
+        {
+            Ok(tab) => tab,
+            Err(e) => {
+                self.message(Err(e), cx);
+                return;
+            }
+        };
+        let mut spec = match build_shell_launch(
+            &tab.shell,
+            tab.cwd.as_deref(),
+            tab.startup_cmd.as_deref(),
+            &tab.env_vars,
+        ) {
+            Ok(spec) => spec,
+            Err(e) => {
+                self.message(Err(e), cx);
+                return;
+            }
+        };
+        // Reserve a deterministic TabId up front so concurrent Herdr launches never collide on Hook tab IDs.
+        let reserved_tab = TabId(self.workspace.id());
+        if let Some(server) = &self.workspace.hook_server {
+            server.inject_env(reserved_tab, &mut spec.env);
+        }
+        let cwd = tab.cwd.clone();
+        let project_id = project.id.clone();
+        let project_name = project.name.clone();
+        self.message(
+            Ok(format!("正在通过 Herdr Core 启动「{project_name}」…")),
+            cx,
+        );
+
+        let label = project_name.clone();
+        let worker_bin = bin.clone();
+        let worker_cwd = cwd.clone();
+        let worker = cx.background_executor().spawn(async move {
+            herdr_bridge::spawn_herdr_terminal(
+                &worker_bin,
+                worker_cwd.as_deref(),
+                &spec,
+                Some(&label),
+            )
+        });
+        cx.spawn(async move |this, cx| {
+            let result = worker.await;
+            let _ = this.update(cx, |this, cx| match result {
+                Ok(address) => {
+                    let attach_spec =
+                        herdr_bridge::build_attach_spec(&bin, &address, cwd.clone());
+                    this.open_embedded_with_id(
+                        reserved_tab,
+                        OpenEmbeddedTerminal {
+                            project_id,
+                            title: project_name,
+                            spec: attach_spec,
+                            herdr_address: Some(address.clone()),
+                        },
+                        cx,
+                    );
+                    this.message(Ok(format!("已启动 Herdr 编排会话 ({address})")), cx);
+                    this.refresh_herdr(cx);
+                }
+                Err(err) => {
+                    this.message(Err(err), cx);
+                }
+            });
+        })
+        .detach();
+    }
+
+    pub fn attach_herdr_terminal(
+        &mut self,
+        info: HerdrTerminalInfo,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some((&existing_tab, _)) = self.workspace.tabs.iter().find(|(_, entry)| {
+            entry.view.read(cx).request.herdr_address.as_deref() == Some(info.address.as_str())
+        }) {
+            self.workspace.maximized = None;
+            self.activate_terminal(existing_tab, window, cx);
+            return;
+        }
+        let Some(bin) = self
+            .workspace
+            .herdr_bin
+            .clone()
+            .or_else(herdr_bridge::find_herdr_core)
+        else {
+            self.message(Err("未检测到 herdr-core".into()), cx);
+            return;
+        };
+        self.workspace.herdr_bin = Some(bin.clone());
+        let cwd = info.cwd.as_ref().map(PathBuf::from);
+        let short_agent = herdr_bridge::short_agent_label(&info.agent);
+        let folder = cwd
+            .as_deref()
+            .and_then(|p| p.file_name())
+            .and_then(|n| n.to_str())
+            .unwrap_or("");
+        let title = if !folder.is_empty() && !short_agent.is_empty() {
+            format!("{short_agent} · {folder}")
+        } else if !short_agent.is_empty() {
+            short_agent
+        } else {
+            info.address.clone()
+        };
+        let attach_spec = herdr_bridge::build_attach_spec(&bin, &info.address, cwd);
+        self.open_embedded(
+            OpenEmbeddedTerminal {
+                project_id: String::new(),
+                title,
+                spec: attach_spec,
+                herdr_address: Some(info.address.clone()),
+            },
+            cx,
+        );
+        self.message(Ok(format!("已接入 Herdr 会话 ({})", info.address)), cx);
+    }
+
+    pub fn kill_herdr_tab(&mut self, tab: TabId, cx: &mut Context<Self>) {
+        let addr = self
+            .workspace
+            .tabs
+            .get(&tab)
+            .and_then(|e| e.view.read(cx).request.herdr_address.clone());
+        self.close_terminal(tab, cx);
+        if let Some(addr) = addr {
+            self.kill_herdr_address(addr, cx);
+        }
+    }
+
+    pub fn kill_herdr_address(&mut self, addr: String, cx: &mut Context<Self>) {
+        // Also detach any open tab currently viewing this Herdr address.
+        let matching_tabs: Vec<TabId> = self
+            .workspace
+            .tabs
+            .iter()
+            .filter_map(|(&tab_id, entry)| {
+                (entry.view.read(cx).request.herdr_address.as_deref() == Some(addr.as_str()))
+                    .then_some(tab_id)
+            })
+            .collect();
+        for tab_id in matching_tabs {
+            self.close_terminal(tab_id, cx);
+        }
+        let Some(bin) = self.workspace.herdr_bin.clone() else {
+            return;
+        };
+        let kill_addr = addr.clone();
+        let worker = cx
+            .background_executor()
+            .spawn(async move { herdr_bridge::kill_herdr_terminal(&bin, &kill_addr) });
+        cx.spawn(async move |this, cx| {
+            let result = worker.await;
+            let _ = this.update(cx, |this, cx| {
+                this.message(
+                    result.map(|()| format!("已终止 Herdr 进程 ({addr})")),
+                    cx,
+                );
+                this.refresh_herdr(cx);
+            });
+        })
+        .detach();
+    }
+
+    pub fn render_herdr_context_menu(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let menu = self.workspace.herdr_menu.as_ref()?.clone();
+        let t = self.t();
+        let teal: Hsla = rgb(0x14b8a6).into();
+        let amber: Hsla = rgb(0xf59e0b).into();
+        let cyan: Hsla = rgb(0x22d3ee).into();
+        let term = menu.term;
+        let addr = term.address.clone();
+        let cwd = term.cwd.clone();
+
+        let mut items = div()
+            .id("herdr-context-menu")
+            .w(px(216.))
+            .p(px(5.))
+            .rounded(px(11.))
+            .bg(t.surface)
+            .border_1()
+            .border_color(t.border_strong)
+            .shadow_lg()
+            .occlude()
+            .on_mouse_down_out(cx.listener(|this, _, _, cx| {
+                this.workspace.herdr_menu = None;
+                cx.notify();
+            }));
+
+        let attach_term = term.clone();
+        items = items.child(
+            button("herdr-menu-attach", "", ButtonStyle::Ghost, t)
+                .w_full()
+                .justify_start()
+                .h(px(29.))
+                .px(px(8.))
+                .gap(px(9.))
+                .rounded(px(7.))
+                .text_color(t.text_secondary)
+                .child(icon(Icon::Play, 13.5, teal))
+                .child("接入到标签页")
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.workspace.herdr_menu = None;
+                    this.attach_herdr_terminal(attach_term.clone(), window, cx);
+                })),
+        );
+
+        let copy_addr = addr.clone();
+        items = items.child(
+            button("herdr-menu-copy-addr", "", ButtonStyle::Ghost, t)
+                .w_full()
+                .justify_start()
+                .h(px(29.))
+                .px(px(8.))
+                .gap(px(9.))
+                .rounded(px(7.))
+                .text_color(t.text_secondary)
+                .child(icon(Icon::Copy, 13.5, cyan))
+                .child(format!("复制会话地址 ({addr})"))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.workspace.herdr_menu = None;
+                    cx.write_to_clipboard(gpui::ClipboardItem::new_string(copy_addr.clone()));
+                    this.message(Ok(format!("已复制 Herdr 地址 {copy_addr}")), cx);
+                })),
+        );
+
+        if let Some(dir) = cwd.filter(|s| !s.trim().is_empty()) {
+            items = items.child(
+                button("herdr-menu-explorer", "", ButtonStyle::Ghost, t)
+                    .w_full()
+                    .justify_start()
+                    .h(px(29.))
+                    .px(px(8.))
+                    .gap(px(9.))
+                    .rounded(px(7.))
+                    .text_color(t.text_secondary)
+                    .child(icon(Icon::FolderSearch, 13.5, amber))
+                    .child("在资源管理器中打开")
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.workspace.herdr_menu = None;
+                        this.open_explorer(PathBuf::from(&dir), cx);
+                    })),
+            );
+        }
+
+        let kill_addr = addr.clone();
+        items = items.child(
+            div()
+                .pt(px(4.))
+                .mt(px(4.))
+                .border_t_1()
+                .border_color(t.border_subtle)
+                .child(
+                    button("herdr-menu-kill", "", ButtonStyle::Danger, t)
+                        .w_full()
+                        .justify_start()
+                        .h(px(29.))
+                        .px(px(8.))
+                        .gap(px(9.))
+                        .rounded(px(7.))
+                        .text_color(t.danger)
+                        .child(icon(Icon::Trash, 13.5, t.danger))
+                        .child("终止 Herdr 进程 (hc kill)")
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.workspace.herdr_menu = None;
+                            this.kill_herdr_address(kill_addr.clone(), cx);
+                        })),
+                ),
+        );
+
+        Some(
+            deferred(
+                anchored()
+                    .position(menu.position)
+                    .snap_to_window()
+                    .child(items),
+            )
+            .with_priority(3)
+            .into_any_element(),
+        )
+    }
+
+    pub fn update_herdr_core_action(&mut self, cx: &mut Context<Self>) {
+        if matches!(
+            self.workspace.herdr_update_state,
+            HerdrUpdateState::Updating
+        ) {
+            return;
+        }
+        let Some(bin) = self
+            .workspace
+            .herdr_bin
+            .clone()
+            .or_else(herdr_bridge::find_herdr_core)
+        else {
+            self.message(Err("未检测到 herdr-core".into()), cx);
+            return;
+        };
+        self.workspace.herdr_bin = Some(bin.clone());
+        self.workspace.herdr_update_state = HerdrUpdateState::Updating;
+        self.message(
+            Ok("正在热更新 Herdr Core（运行中的后台终端不受影响）…".into()),
+            cx,
+        );
+        cx.notify();
+        let worker = cx
+            .background_executor()
+            .spawn(async move { herdr_bridge::update_herdr_core(&bin) });
+        cx.spawn(async move |this, cx| {
+            let result = worker.await;
+            let _ = this.update(cx, |this, cx| {
+                match result {
+                    Ok(msg) => {
+                        this.workspace.herdr_update_state = HerdrUpdateState::Done(msg.clone());
+                        this.message(Ok(msg), cx);
+                    }
+                    Err(err) => {
+                        this.workspace.herdr_update_state = HerdrUpdateState::Error(err.clone());
+                        this.message(Err(err), cx);
+                    }
+                }
+                this.refresh_herdr(cx);
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     pub fn new_terminal(&mut self, cx: &mut Context<Self>) {
@@ -631,10 +1173,19 @@ impl AppView {
             self.launch(&request.project_id, true, cx);
             return;
         }
+        let shell_for_ext = if request.herdr_address.is_some() {
+            if self.state.settings.default_shell.is_empty() {
+                "powershell".into()
+            } else {
+                self.state.settings.default_shell.clone()
+            }
+        } else {
+            request.spec.exe
+        };
         let tab = ExternalTab {
             title: request.title,
             cwd: request.spec.cwd,
-            shell: request.spec.exe,
+            shell: shell_for_ext,
             startup_cmd: None,
             env_vars: request.spec.env,
         };
@@ -737,17 +1288,29 @@ impl AppView {
             .and_then(|id| self.workspace.tabs.get(&id))
             .map(|entry| entry.view.read(cx).request.clone());
         let request = match active_request {
-            Some(active) => build_shell_launch(
-                &active.spec.exe,
-                active.spec.cwd.as_deref(),
-                None,
-                &active.spec.env,
-            )
-            .map(|spec| OpenEmbeddedTerminal {
-                project_id: active.project_id,
-                title: active.title,
-                spec,
-            }),
+            Some(active) => {
+                let split_shell = if active.herdr_address.is_some() {
+                    if self.state.settings.default_shell.is_empty() {
+                        "powershell"
+                    } else {
+                        &self.state.settings.default_shell
+                    }
+                } else {
+                    &active.spec.exe
+                };
+                build_shell_launch(
+                    split_shell,
+                    active.spec.cwd.as_deref(),
+                    None,
+                    &active.spec.env,
+                )
+                .map(|spec| OpenEmbeddedTerminal {
+                    project_id: active.project_id,
+                    title: active.title,
+                    spec,
+                    herdr_address: None,
+                })
+            }
             None => self.default_request(),
         };
         match request {
@@ -1043,18 +1606,40 @@ impl AppView {
                     let agent_status = view.agent.status;
                     let active_subs = view.agent.active_subagents();
                     let title = display_tab_title(&view.request.title, view.title.as_deref());
+                    let tooltip_title = title.clone();
+                    let tooltip_cwd = view
+                        .request
+                        .spec
+                        .cwd
+                        .as_ref()
+                        .map(|cwd| cwd.to_string_lossy().into_owned());
+                    let tooltip_status = (agent_status != AgentStatus::Idle).then_some(agent_status);
+                    let herdr_address = view.request.herdr_address.clone();
+                    let tooltip_herdr = herdr_address.clone();
                     let preset = self
                         .state
                         .project(&view.request.project_id)
                         .and_then(|p| cm_core::presets::find_preset(&p.cli_tool));
                     let accent = preset
                         .map(|p| crate::ui::theme::color(p.accent_hex, t.accent))
-                        .unwrap_or(t.accent);
+                        .unwrap_or_else(|| {
+                            if herdr_address.is_some() {
+                                rgb(0x14b8a6).into()
+                            } else {
+                                t.accent
+                            }
+                        });
                     let mark = self
                         .state
                         .project(&view.request.project_id)
                         .map(|p| cli_icon_for(&p.cli_tool))
-                        .unwrap_or(Icon::CliShell);
+                        .unwrap_or_else(|| {
+                            if herdr_address.is_some() {
+                                cli_icon_for(title.split('·').next().unwrap_or(&title).trim())
+                            } else {
+                                Icon::CliShell
+                            }
+                        });
 
                     let dot_color: Hsla = if !running {
                         if agent_status == AgentStatus::Failed {
@@ -1111,6 +1696,19 @@ impl AppView {
                             .when(is_active, |s| s.font_weight(FontWeight::MEDIUM))
                             .cursor_pointer()
                             .hover(|s| s.bg(t.surface_hover).text_color(t.text))
+                            .tooltip(move |_, cx| {
+                                let tooltip_title = tooltip_title.clone();
+                                let tooltip_cwd = tooltip_cwd.clone();
+                                let tooltip_herdr = tooltip_herdr.clone();
+                                cx.new(move |_| TabTooltip {
+                                    title: tooltip_title,
+                                    cwd: tooltip_cwd,
+                                    status: tooltip_status,
+                                    herdr_address: tooltip_herdr,
+                                    theme: t,
+                                })
+                                .into()
+                            })
                             .on_drag(drag_payload, |drag, _, _, cx| cx.new(|_| drag.clone()))
                             .drag_over::<TabDrag>(move |s, _, _, _| {
                                 s.border_color(t.accent).bg(t.accent.opacity(0.14))
@@ -1176,6 +1774,25 @@ impl AppView {
                                     .text_size(px(11.5))
                                     .child(title),
                             )
+                            .when_some(herdr_address.clone().filter(|_| !compact), |s, addr| {
+                                let teal: Hsla = rgb(0x14b8a6).into();
+                                s.child(
+                                    div()
+                                        .h(px(16.))
+                                        .px(px(5.))
+                                        .flex_shrink_0()
+                                        .rounded_full()
+                                        .bg(teal.opacity(0.15))
+                                        .border_1()
+                                        .border_color(teal.opacity(0.38))
+                                        .flex()
+                                        .items_center()
+                                        .font_family("Cascadia Mono")
+                                        .text_size(px(9.))
+                                        .text_color(teal)
+                                        .child(addr),
+                                )
+                            })
                             .when(active_subs > 0 && !compact, |s| {
                                 let purple: Hsla = rgb(0xa78bfa).into();
                                 s.child(
@@ -1209,7 +1826,16 @@ impl AppView {
                             })
                             .child(
                                 // Upstream restraint: hide close X on inactive tabs until hovered.
-                                icon_button(format!("close-tab-{}", tab.0), Icon::X, "关闭终端", t)
+                                icon_button(
+                                    format!("close-tab-{}", tab.0),
+                                    Icon::X,
+                                    if herdr_address.is_some() {
+                                        "断开视图（Herdr 后台继续运行）"
+                                    } else {
+                                        "关闭终端"
+                                    },
+                                    t,
+                                )
                                     .w(px(17.))
                                     .h(px(17.))
                                     .rounded_full()
@@ -1226,7 +1852,7 @@ impl AppView {
                 let mut tools = div()
                     .flex()
                     .items_center()
-                    .gap(px(2.))
+                    .gap(px(3.))
                     .flex_shrink_0()
                     .child(
                         icon_button(
@@ -1235,19 +1861,14 @@ impl AppView {
                             "新建终端标签 (Ctrl+Shift+T)",
                             t,
                         )
+                        .w(px(26.))
+                        .h(px(26.))
                         .rounded(px(7.))
                         .when(compact, |s| s.w(px(22.)).h(px(22.)))
                         .on_click(cx.listener(move |this, _, _, cx| {
                             let _ = this.workspace.layout.focus_pane(pane);
                             this.new_terminal(cx);
                         })),
-                    )
-                    .child(
-                        div()
-                            .w(px(1.))
-                            .h(px(14.))
-                            .mx(px(3.))
-                            .bg(t.border_subtle),
                     );
                 if multi_pane {
                     tools = tools.child(
@@ -1257,6 +1878,8 @@ impl AppView {
                             "合并此窗格到相邻 Pane",
                             t,
                         )
+                        .w(px(26.))
+                        .h(px(26.))
                         .rounded(px(7.))
                         .when(compact, |s| s.w(px(22.)).h(px(22.)))
                         .on_click(cx.listener(move |this, _, _, cx| {
@@ -1283,6 +1906,8 @@ impl AppView {
                     let is_timeline_active = command == "timeline" && self.workspace.timeline_open;
                     tools = tools.child(
                         icon_button(format!("pane-{}-{command}", pane.0), mark, tip, t)
+                            .w(px(26.))
+                            .h(px(26.))
                             .rounded(px(7.))
                             .when(compact, |s| s.w(px(22.)).h(px(22.)))
                             .when(is_timeline_active, |s| {
@@ -1724,14 +2349,40 @@ impl AppView {
                     })),
             );
         }
-        for (id, label, mark) in [
-            ("tab-find", "查找输出 (Ctrl+Shift+F)", Icon::Search),
-            ("tab-copy-cwd", "复制工作目录", Icon::Copy),
-            ("tab-external", "在外部终端打开", Icon::ExternalLink),
-            ("tab-restart", "重新启动终端", Icon::RotateCw),
-            ("tab-close", "关闭终端", Icon::X),
-        ] {
-            let danger = id == "tab-close";
+        let is_herdr_tab = self
+            .workspace
+            .tabs
+            .get(&menu.tab)
+            .is_some_and(|e| e.view.read(cx).request.herdr_address.is_some());
+        let mut menu_rows: Vec<(&str, &str, Icon, bool)> = vec![
+            ("tab-find", "查找输出 (Ctrl+Shift+F)", Icon::Search, false),
+            ("tab-copy-cwd", "复制工作目录", Icon::Copy, false),
+            ("tab-external", "在外部终端打开", Icon::ExternalLink, false),
+            (
+                "tab-restart",
+                if is_herdr_tab {
+                    "重新连接 Herdr 视图"
+                } else {
+                    "重新启动终端"
+                },
+                Icon::RotateCw,
+                false,
+            ),
+            (
+                "tab-close",
+                if is_herdr_tab {
+                    "断开视图（后台保活）"
+                } else {
+                    "关闭终端"
+                },
+                Icon::X,
+                !is_herdr_tab,
+            ),
+        ];
+        if is_herdr_tab {
+            menu_rows.push(("tab-herdr-kill", "终止 Herdr 进程 (hc kill)", Icon::Trash, true));
+        }
+        for (id, label, mark, danger) in menu_rows {
             items = items.child(
                 button(id, "", ButtonStyle::Ghost, t)
                     .w_full()
@@ -1761,6 +2412,7 @@ impl AppView {
                             }
                             "tab-external" => this.external_terminal(menu.tab, cx),
                             "tab-restart" => this.restart_terminal(menu.tab, cx),
+                            "tab-herdr-kill" => this.kill_herdr_tab(menu.tab, cx),
                             _ => this.close_terminal(menu.tab, cx),
                         }
                     })),
@@ -2098,6 +2750,11 @@ impl AppView {
                         .children(filtered.into_iter().rev().map(|ev| {
                             let dot_color: Hsla = rgb(ev.kind.color_hex()).into();
                             let line_target = ev.line;
+                            let needle = if !ev.detail.trim().is_empty() {
+                                Some(ev.detail.clone())
+                            } else {
+                                Some(ev.title.clone())
+                            };
                             let id = ev.seq as usize;
                             div()
                                 .id(("timeline-ev", id))
@@ -2116,9 +2773,17 @@ impl AppView {
                                             if let (Some(line), Some(entry)) =
                                                 (line_target, this.workspace.tabs.get(&active_tab))
                                             {
-                                                entry.view.update(cx, |v, cx| {
-                                                    v.scroll_to_line(line, cx);
+                                                let outcome = entry.view.update(cx, |v, cx| {
+                                                    v.jump_to_timeline(line, needle.as_deref(), cx)
                                                 });
+                                                if let Some(res) = outcome {
+                                                    if res.alternate_screen {
+                                                        this.message(
+                                                            Ok("当前终端处于全屏 TUI 模式，不支持历史回滚定位".into()),
+                                                            cx,
+                                                        );
+                                                    }
+                                                }
                                             }
                                         }))
                                 })

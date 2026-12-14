@@ -29,6 +29,7 @@ use std::{
 #[derive(Clone, Debug)]
 pub(super) enum TerminalEvent {
     Changed,
+    NeedsAttention,
     Focused,
     Copied,
     LinkOpened(String),
@@ -102,7 +103,7 @@ pub(super) fn bind_keys(cx: &mut App) {
         }
     }
     for letter in b'a'..=b'z' {
-        if b"pbw".contains(&letter) {
+        if b"pb".contains(&letter) {
             continue;
         }
         let key = (letter as char).to_string();
@@ -183,6 +184,7 @@ pub(super) struct TerminalView {
     pub is_active_tab: bool,
     pub search_matches: Vec<(i32, usize, usize)>,
     pub search_index: usize,
+    highlight_line: Option<(i32, Instant)>,
     hovered_link: Option<(i32, usize, usize)>,
     composition: Composition,
     bounds: Option<Bounds<Pixels>>,
@@ -345,6 +347,7 @@ impl TerminalView {
             is_active_tab: true,
             search_matches: Vec::new(),
             search_index: 0,
+            highlight_line: None,
             hovered_link: None,
             composition: Composition::default(),
             bounds: None,
@@ -372,9 +375,80 @@ impl TerminalView {
     }
 
     pub fn apply_hook(&mut self, payload: &HookPayload, cx: &mut Context<Self>) {
-        self.agent.apply_hook(payload, self.is_active_tab);
+        let previous_status = self.agent.status;
+        let effectively_focused =
+            self.is_active_tab && super::agent_monitor::is_app_window_foreground();
+        let abs_line = self.session.as_ref().map(|s| s.current_abs_line());
+        self.agent.apply_hook(payload, effectively_focused, abs_line);
+        if previous_status != self.agent.status
+            && matches!(
+                self.agent.status,
+                AgentStatus::Done | AgentStatus::Attention | AgentStatus::Failed
+            )
+        {
+            cx.emit(TerminalEvent::NeedsAttention);
+        }
         cx.emit(TerminalEvent::Changed);
         cx.notify();
+    }
+
+    pub fn sync_herdr_status(&mut self, herdr_status: AgentStatus, cx: &mut Context<Self>) {
+        if self.agent.hook_controlled {
+            return;
+        }
+        let previous = self.agent.status;
+        let effectively_focused =
+            self.is_active_tab && super::agent_monitor::is_app_window_foreground();
+        let next = match herdr_status {
+            AgentStatus::Running => {
+                self.agent.seen_running = true;
+                self.agent.status_detail = Some("Herdr 运行中".into());
+                AgentStatus::Running
+            }
+            AgentStatus::Attention => {
+                self.agent.status_detail = Some("Herdr 等待确认".into());
+                AgentStatus::Attention
+            }
+            AgentStatus::Failed => {
+                self.agent.seen_running = false;
+                self.agent.status_detail = Some("Herdr 执行异常".into());
+                AgentStatus::Failed
+            }
+            AgentStatus::Done => {
+                self.agent.seen_running = false;
+                if effectively_focused {
+                    self.agent.status_detail = None;
+                    AgentStatus::Idle
+                } else {
+                    self.agent.status_detail = Some("本轮已完成".into());
+                    AgentStatus::Done
+                }
+            }
+            AgentStatus::Idle => {
+                if previous == AgentStatus::Running && self.agent.seen_running && !effectively_focused
+                {
+                    self.agent.seen_running = false;
+                    self.agent.status_detail = Some("本轮已完成".into());
+                    AgentStatus::Done
+                } else if previous == AgentStatus::Done && !effectively_focused {
+                    AgentStatus::Done
+                } else {
+                    self.agent.status_detail = None;
+                    AgentStatus::Idle
+                }
+            }
+        };
+        if next != previous {
+            self.agent.status = next;
+            if matches!(
+                next,
+                AgentStatus::Done | AgentStatus::Attention | AgentStatus::Failed
+            ) {
+                cx.emit(TerminalEvent::NeedsAttention);
+            }
+            cx.emit(TerminalEvent::Changed);
+            cx.notify();
+        }
     }
 
     pub fn sync_theme_colors(&self) {
@@ -420,11 +494,36 @@ impl TerminalView {
         }
     }
 
-    pub fn scroll_to_line(&mut self, line: i32, cx: &mut Context<Self>) {
-        if let Some(session) = &self.session {
-            let _ = session.scroll_to_line(line);
-            cx.notify();
+    pub fn jump_to_timeline(
+        &mut self,
+        abs_line: i64,
+        needle: Option<&str>,
+        cx: &mut Context<Self>,
+    ) -> Option<cm_terminal::TimelineJumpResult> {
+        let session = self.session.as_ref()?;
+        let res = session.scroll_to_abs_line(abs_line, needle).ok()?;
+        self.display_offset = res.display_offset;
+        if !res.alternate_screen {
+            let until = Instant::now() + Duration::from_millis(1400);
+            self.highlight_line = Some((res.target_line, until));
+            cx.spawn(async move |this, cx| {
+                cx.background_executor()
+                    .timer(Duration::from_millis(1450))
+                    .await;
+                let _ = this.update(cx, |view, cx| {
+                    if view
+                        .highlight_line
+                        .is_some_and(|(_, deadline)| deadline <= Instant::now())
+                    {
+                        view.highlight_line = None;
+                        cx.notify();
+                    }
+                });
+            })
+            .detach();
         }
+        cx.notify();
+        Some(res)
     }
 
     pub fn scroll_to_bottom(&mut self, cx: &mut Context<Self>) {
@@ -484,12 +583,14 @@ impl TerminalView {
         let prev_subs = self.agent.active_subagents();
         let activity = session.activity();
         let lines = session.visible_lines();
+        let effectively_focused =
+            self.is_active_tab && super::agent_monitor::is_app_window_foreground();
         self.agent.update_from_terminal(
             state,
             title.as_deref(),
             activity,
             &lines,
-            self.is_active_tab,
+            effectively_focused,
             Instant::now(),
         );
         let changed = self.state != state
@@ -500,6 +601,14 @@ impl TerminalView {
         self.title = title;
         if changed {
             cx.emit(TerminalEvent::Changed);
+        }
+        if self.agent.status != prev_status
+            && matches!(
+                self.agent.status,
+                AgentStatus::Done | AgentStatus::Attention | AgentStatus::Failed
+            )
+        {
+            cx.emit(TerminalEvent::NeedsAttention);
         }
     }
     pub fn shutdown(&mut self) {
@@ -707,6 +816,23 @@ impl TerminalView {
                                 bg_color,
                             ));
                         }
+                    }
+                    let row_line = row as i32 - snapshot.display_offset as i32;
+                    if self
+                        .highlight_line
+                        .is_some_and(|(hl, until)| hl == row_line && Instant::now() < until)
+                    {
+                        window.paint_quad(fill(
+                            Bounds::new(
+                                point(grid_bounds.left(), y),
+                                size(grid_bounds.size.width, ch),
+                            ),
+                            self.theme.accent.opacity(0.20),
+                        ));
+                        window.paint_quad(fill(
+                            Bounds::new(point(grid_bounds.left(), y), size(px(3.), ch)),
+                            self.theme.accent,
+                        ));
                     }
                     if !self.search_matches.is_empty() {
                         let line = row as i32 - snapshot.display_offset as i32;
@@ -1125,7 +1251,8 @@ impl Render for TerminalView {
                     cx.notify();
                 }));
 
-            let items: [(&str, &str, &str, Icon, Hsla, bool); 12] = [
+            let is_herdr = self.request.herdr_address.is_some();
+            let mut items: Vec<(&str, &str, &str, Icon, Hsla, bool)> = vec![
                 (
                     "copy",
                     "复制",
@@ -1164,12 +1291,44 @@ impl Render for TerminalView {
                     false,
                 ),
                 ("external", "在外部终端打开", "", Icon::ExternalLink, sky, false),
-                ("restart", "重新启动终端", "", Icon::RotateCw, t.muted, true),
-                ("close", "关闭当前标签", "Ctrl+W", Icon::X, t.danger, false),
+                (
+                    "restart",
+                    if is_herdr {
+                        "重新连接 Herdr 视图"
+                    } else {
+                        "重新启动终端"
+                    },
+                    "",
+                    Icon::RotateCw,
+                    t.muted,
+                    true,
+                ),
+                (
+                    "close",
+                    if is_herdr {
+                        "断开视图（后台保活）"
+                    } else {
+                        "关闭当前标签"
+                    },
+                    "Ctrl+Shift+W",
+                    Icon::X,
+                    if is_herdr { t.muted } else { t.danger },
+                    false,
+                ),
             ];
+            if is_herdr {
+                items.push((
+                    "herdr-kill",
+                    "终止 Herdr 进程 (hc kill)",
+                    "",
+                    Icon::Trash,
+                    t.danger,
+                    false,
+                ));
+            }
 
             for (command, label, shortcut, mark, tint, divider_before) in items {
-                let danger = command == "close";
+                let danger = command == "herdr-kill" || (command == "close" && !is_herdr);
                 let row = button(
                     format!("terminal-menu-{command}"),
                     "",

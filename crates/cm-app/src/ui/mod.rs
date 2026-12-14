@@ -92,7 +92,8 @@ pub(crate) struct AppView {
     pub workspace: WorkspaceHost,
     pub form_subscriptions: Vec<Subscription>,
     _subscriptions: Vec<Subscription>,
-    smoke_test_ms: Option<u32>,
+    pub(crate) smoke_test_ms: Option<u32>,
+    pub(crate) is_smoke_test: bool,
     smoke_completed: Rc<Cell<bool>>,
 }
 
@@ -213,9 +214,11 @@ impl AppView {
             form_subscriptions: Vec::new(),
             _subscriptions: subscriptions,
             smoke_test_ms,
+            is_smoke_test: smoke_test_ms.is_some(),
             smoke_completed,
         };
         view.start_agent_hook_server(cx);
+        view.init_herdr(cx);
         let worker = cx.background_executor().spawn(async { detect_shells() });
         cx.spawn(async move |this, cx| {
             let shells = worker.await;
@@ -242,6 +245,30 @@ impl AppView {
                 let _ = this.update(cx, |this, cx| {
                     this.check_for_updates(false, cx);
                 });
+            })
+            .detach();
+            // Lightweight on-demand Herdr Core status watcher (zero wake-up if stopped; skips if absent).
+            cx.spawn(async move |this, cx| {
+                let mut tick: u64 = 0;
+                loop {
+                    cx.background_executor().timer(Duration::from_secs(3)).await;
+                    tick = tick.wrapping_add(1);
+                    let keep_going = this
+                        .update(cx, |this, cx| {
+                            if this.workspace.herdr_bin.is_none() {
+                                return;
+                            }
+                            let active = this.workspace.herdr_server.running
+                                || this.has_herdr_tabs(cx);
+                            if active || tick % 6 == 0 {
+                                this.refresh_herdr(cx);
+                            }
+                        })
+                        .is_ok();
+                    if !keep_going {
+                        break;
+                    }
+                }
             })
             .detach();
         }
@@ -493,6 +520,7 @@ impl AppView {
         self.modal = None;
         self.dropdown = None;
         self.menu = None;
+        self.workspace.herdr_menu = None;
         self.form_subscriptions.clear();
         self.sync_theme(cx);
         window.focus(&self.focus);
@@ -514,7 +542,10 @@ impl AppView {
     fn escape(&mut self, _: &Escape, window: &mut Window, cx: &mut Context<Self>) {
         if self.workspace.find_open {
             self.close_terminal_find(window, cx);
-        } else if self.dropdown.take().is_some() || self.menu.take().is_some() {
+        } else if self.dropdown.take().is_some()
+            || self.menu.take().is_some()
+            || self.workspace.herdr_menu.take().is_some()
+        {
             cx.notify();
         } else {
             self.close_modal(window, cx);
@@ -573,6 +604,10 @@ impl AppView {
             }
         };
         if !external && self.state.settings.default_open_mode == OpenMode::Embedded {
+            if project.use_herdr {
+                self.launch_in_herdr(&project.id, cx);
+                return;
+            }
             match build_shell_launch(
                 &tab.shell,
                 tab.cwd.as_deref(),
@@ -584,6 +619,7 @@ impl AppView {
                         project_id: project.id,
                         title: project.name,
                         spec,
+                        herdr_address: None,
                     };
                     self.open_embedded(request, cx);
                 }
@@ -716,6 +752,7 @@ impl Render for AppView {
         let workspace = self.render_workspace(window, cx);
         let modal = self.render_modal(window, cx);
         let menu = self.render_context_menu(cx);
+        let herdr_menu = self.render_herdr_context_menu(cx);
         let dropdown = self.render_dropdown(cx);
         div()
             .id("app")
@@ -789,6 +826,7 @@ impl Render for AppView {
                     .child(workspace)
                     .when_some(modal, |s, modal| s.child(modal))
                     .when_some(menu, |s, menu| s.child(menu))
+                    .when_some(herdr_menu, |s, menu| s.child(menu))
                     .when_some(dropdown, |s, dropdown| s.child(dropdown))
                     .when(self.busy, |s| {
                         s.child(

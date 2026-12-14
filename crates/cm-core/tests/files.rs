@@ -137,6 +137,7 @@ fn missing_settings_load_defaults_without_creating_user_files() {
     assert_eq!(settings.ui_font_family, "Microsoft YaHei UI");
     assert_eq!(settings.sidebar_width, 260.0);
     assert!(settings.show_git_branch);
+    assert!(settings.taskbar_flash_on_notify);
     assert!(!path.exists());
 }
 
@@ -162,6 +163,7 @@ fn settings_round_trip_all_fields_and_replace_existing_files() {
         bg_darken: 0.55,
         bg_fit: "contain".into(),
         enable_agent_hooks: true,
+        taskbar_flash_on_notify: false,
         copy_on_select: false,
         right_click_action: "smart".into(),
         close_action: "minimize".into(),
@@ -187,6 +189,7 @@ fn partial_older_settings_receive_new_field_defaults() {
     assert_eq!(settings.terminal_font_size, 15.0);
     assert_eq!(settings.sidebar_width, 260.0);
     assert_eq!(settings.default_open_mode, OpenMode::Embedded);
+    assert!(settings.taskbar_flash_on_notify);
 }
 
 #[test]

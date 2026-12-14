@@ -39,6 +39,7 @@ fn group_and_project_crud_round_trip_all_fields() {
     entry.icon = "terminal".into();
     entry.color = "#abcdef".into();
     entry.pinned = true;
+    entry.use_herdr = true;
     entry.sort_order = -4;
     database.create_project(&entry).unwrap();
     assert_eq!(database.get_project("entry").unwrap(), Some(entry.clone()));
@@ -48,6 +49,7 @@ fn group_and_project_crud_round_trip_all_fields() {
     database.update_group(&parent).unwrap();
     entry.name = "Changed project".into();
     entry.cli_args = "--help".into();
+    entry.use_herdr = false;
     database.update_project(&entry).unwrap();
     assert_eq!(database.list_groups().unwrap(), [parent]);
     assert_eq!(database.list_projects().unwrap(), [entry]);

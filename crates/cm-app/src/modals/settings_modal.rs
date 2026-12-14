@@ -134,6 +134,7 @@ impl AppView {
             tab,
             settings: self.state.settings.clone(),
         })));
+        self.refresh_herdr(cx);
         window.focus(&self.focus);
         cx.notify();
     }
@@ -1564,7 +1565,7 @@ impl AppView {
             ("拖拽标签到窗格边缘", "将已有运行中标签拆分为分屏"),
             ("查找当前终端输出", "Ctrl+Shift+F"),
             ("快捷面板（搜索项目与动作）", "Ctrl+P"),
-            ("新建终端标签 / 关闭标签", "Ctrl+Shift+T / Ctrl+W"),
+            ("新建终端标签 / 关闭标签", "Ctrl+Shift+T / Ctrl+Shift+W"),
             ("左右分屏 / 上下分屏", "Ctrl+Shift+D / Ctrl+Shift+E"),
             ("直达第 1–9 个标签 / 切侧栏", "Ctrl+1..9 / Ctrl+B"),
             ("切换标签页 / 缩放字号", "Ctrl+Tab / Ctrl+= / Ctrl+-"),
@@ -1595,6 +1596,23 @@ impl AppView {
                             }))
                             .child(switch_knob(f.settings.enable_agent_hooks, t)),
                         true,
+                        t,
+                    ))
+                    .child(settings_row(
+                        "后台完成时任务栏图标高亮提醒",
+                        "后台智能体进入完成、待确认或异常状态时高亮任务栏图标",
+                        div()
+                            .id("toggle-taskbar-flash-on-notify")
+                            .cursor_pointer()
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                if let Some(Modal::Settings(form)) = &mut this.modal {
+                                    form.settings.taskbar_flash_on_notify =
+                                        !form.settings.taskbar_flash_on_notify;
+                                }
+                                cx.notify();
+                            }))
+                            .child(switch_knob(f.settings.taskbar_flash_on_notify, t)),
+                        false,
                         t,
                     ))
                     .child(settings_row(
@@ -1829,32 +1847,126 @@ impl AppView {
                             false,
                         ),
                     };
-                    settings_row(
-                        "自动更新检测",
-                        &status_text,
-                        button(
-                            "settings-check-update",
-                            btn_label,
-                            if open_modal {
-                                ButtonStyle::Primary
+                    let herdr = &self.workspace.herdr_server;
+                    let herdr_updating = matches!(
+                        self.workspace.herdr_update_state,
+                        crate::workspace::herdr_bridge::HerdrUpdateState::Updating
+                    );
+                    let herdr_subtitle = match &self.workspace.herdr_update_state {
+                        crate::workspace::herdr_bridge::HerdrUpdateState::Updating => {
+                            "正在热更新 Herdr Core（运行中的后台终端不受影响）…".to_string()
+                        }
+                        crate::workspace::herdr_bridge::HerdrUpdateState::Done(msg) => msg.clone(),
+                        crate::workspace::herdr_bridge::HerdrUpdateState::Error(err) => err.clone(),
+                        crate::workspace::herdr_bridge::HerdrUpdateState::Idle => {
+                            if !herdr.installed {
+                                "未检测到 herdr-core（安装后即可开启按需多智能体编排）".into()
                             } else {
-                                ButtonStyle::Secondary
-                            },
-                            t,
-                        )
-                        .h(px(30.))
-                        .px(px(12.))
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            if open_modal {
-                                this.modal = Some(Modal::Update);
-                                cx.notify();
-                            } else {
-                                this.check_for_updates(true, cx);
+                                let ver = herdr
+                                    .version
+                                    .as_deref()
+                                    .map(|v| format!("v{}", v.trim_start_matches('v')))
+                                    .unwrap_or_else(|| "已安装".into());
+                                if herdr.running {
+                                    format!(
+                                        "{ver} · 运行中（{} 个活跃终端）· 热更新不中断会话",
+                                        herdr.live_count
+                                    )
+                                } else {
+                                    format!("{ver} · 未启动（启动编排项目时按需自动拉起）")
+                                }
                             }
-                        })),
-                        true,
-                        t,
-                    )
+                        }
+                    };
+                    let herdr_installed = herdr.installed;
+                    div()
+                        .flex()
+                        .flex_col()
+                        .child(settings_row(
+                            "自动更新检测",
+                            &status_text,
+                            button(
+                                "settings-check-update",
+                                btn_label,
+                                if open_modal {
+                                    ButtonStyle::Primary
+                                } else {
+                                    ButtonStyle::Secondary
+                                },
+                                t,
+                            )
+                            .h(px(30.))
+                            .px(px(12.))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                if open_modal {
+                                    this.modal = Some(Modal::Update);
+                                    cx.notify();
+                                } else {
+                                    this.check_for_updates(true, cx);
+                                }
+                            })),
+                            true,
+                            t,
+                        ))
+                        .child(settings_row(
+                            "Herdr Core 引擎",
+                            &herdr_subtitle,
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(6.))
+                                .when(herdr_installed, |s| {
+                                    s.child(
+                                        icon_button(
+                                            "settings-refresh-herdr",
+                                            Icon::RotateCw,
+                                            "刷新 Herdr Core 状态",
+                                            t,
+                                        )
+                                        .w(px(30.))
+                                        .h(px(30.))
+                                        .rounded(px(7.))
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.refresh_herdr(cx);
+                                            this.message(Ok("已刷新 Herdr Core 状态".into()), cx);
+                                        })),
+                                    )
+                                    .child(
+                                        button(
+                                            "settings-update-herdr",
+                                            if herdr_updating {
+                                                "更新中…"
+                                            } else {
+                                                "更新 Herdr Core"
+                                            },
+                                            ButtonStyle::Secondary,
+                                            t,
+                                        )
+                                        .h(px(30.))
+                                        .px(px(12.))
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.update_herdr_core_action(cx);
+                                        })),
+                                    )
+                                })
+                                .when(!herdr_installed, |s| {
+                                    s.child(
+                                        button(
+                                            "settings-redetect-herdr",
+                                            "重新检测",
+                                            ButtonStyle::Secondary,
+                                            t,
+                                        )
+                                        .h(px(30.))
+                                        .px(px(12.))
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.redetect_herdr(cx);
+                                        })),
+                                    )
+                                }),
+                            false,
+                            t,
+                        ))
                 },
                 t,
             ))

@@ -269,7 +269,7 @@ impl AppView {
                                         .text_size(px(11.5))
                                         .text_color(t.muted)
                                         .child(if self.state.projects.is_empty() {
-                                            "点击上方“+ 新建”添加第一个项目。"
+                                            "点击上方“+”添加第一个项目。"
                                         } else {
                                             "没有匹配的项目"
                                         }),
@@ -299,6 +299,260 @@ impl AppView {
                                     .child("拖放到根级"),
                             ),
                     )
+                    // Collapsible live Herdr Core sessions section (only shown when live sessions exist)
+                    .when(!self.workspace.herdr_terminals.is_empty(), |s| {
+                        let teal: gpui::Hsla = gpui::rgb(0x14b8a6).into();
+                        let collapsed = self.workspace.herdr_section_collapsed;
+                        let count = self.workspace.herdr_terminals.len();
+                        let items: Vec<_> = self
+                            .workspace
+                            .herdr_terminals
+                            .iter()
+                            .map(|term| {
+                                let attached = self.is_herdr_address_attached(&term.address, cx);
+                                (term.clone(), attached)
+                            })
+                            .collect();
+                        s.child(
+                            div()
+                                .flex_shrink_0()
+                                .border_t_1()
+                                .border_color(t.border_subtle)
+                                .px(px(8.))
+                                .py(px(6.))
+                                .flex()
+                                .flex_col()
+                                .gap(px(4.))
+                                .child(
+                                    div()
+                                        .id("herdr-section-header")
+                                        .h(px(24.))
+                                        .px(px(4.))
+                                        .rounded(px(6.))
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(5.))
+                                        .cursor_pointer()
+                                        .hover(|s| s.bg(t.surface_hover.opacity(0.65)))
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.workspace.herdr_section_collapsed =
+                                                !this.workspace.herdr_section_collapsed;
+                                            cx.notify();
+                                        }))
+                                        .child(icon(
+                                            if collapsed {
+                                                Icon::ChevronRight
+                                            } else {
+                                                Icon::ChevronDown
+                                            },
+                                            11.,
+                                            t.muted,
+                                        ))
+                                        .child(
+                                            div()
+                                                .w(px(6.))
+                                                .h(px(6.))
+                                                .rounded_full()
+                                                .bg(teal),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .overflow_hidden()
+                                                .whitespace_nowrap()
+                                                .text_size(px(11.))
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(t.text_secondary)
+                                                .child("Herdr 活跃会话"),
+                                        )
+                                        .child(
+                                            div()
+                                                .h(px(16.))
+                                                .px(px(5.))
+                                                .rounded_full()
+                                                .bg(teal.opacity(0.14))
+                                                .flex()
+                                                .items_center()
+                                                .text_size(px(9.5))
+                                                .text_color(teal)
+                                                .child(count.to_string()),
+                                        )
+                                        .child(
+                                            icon_button(
+                                                "herdr-sidebar-refresh",
+                                                Icon::RotateCw,
+                                                "刷新 Herdr 会话列表",
+                                                t,
+                                            )
+                                            .w(px(20.))
+                                            .h(px(20.))
+                                            .rounded(px(5.))
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                cx.stop_propagation();
+                                                this.refresh_herdr(cx);
+                                            })),
+                                        ),
+                                )
+                                .when(!collapsed, |s| {
+                                    s.child(
+                                        div()
+                                            .id("herdr-sessions-list")
+                                            .when(count > 5, |s| s.h(px(145.)))
+                                            .overflow_y_scroll()
+                                            .flex()
+                                            .flex_col()
+                                            .gap(px(2.))
+                                            .children(items.into_iter().map(|(term, attached)| {
+                                                let short_agent =
+                                                    crate::workspace::herdr_bridge::short_agent_label(
+                                                        &term.agent,
+                                                    );
+                                                let folder = term
+                                                    .cwd
+                                                    .as_deref()
+                                                    .and_then(|p| std::path::Path::new(p).file_name())
+                                                    .and_then(|n| n.to_str())
+                                                    .unwrap_or("")
+                                                    .to_string();
+                                                let label = if !folder.is_empty() {
+                                                    format!("{short_agent} · {folder}")
+                                                } else if let Some(w) = &term.where_label {
+                                                    format!("{short_agent} · {w}")
+                                                } else {
+                                                    short_agent.clone()
+                                                };
+                                                let st =
+                                                    crate::workspace::herdr_bridge::map_herdr_status(
+                                                        &term.state,
+                                                        term.status.as_deref(),
+                                                    );
+                                                let dot_color: gpui::Hsla = match st {
+                                                    crate::workspace::agent_monitor::AgentStatus::Idle => {
+                                                        t.green
+                                                    }
+                                                    other => gpui::rgb(other.color_hex()).into(),
+                                                };
+                                                let preset = find_preset(&short_agent);
+                                                let mark_tint = preset
+                                                    .map(|p| color(p.accent_hex, teal))
+                                                    .unwrap_or(teal);
+                                                let tip_text = format!(
+                                                    "{} ({})\n目录：{}\n状态：{} · 左键接入 · 右键管理/终止",
+                                                    short_agent,
+                                                    term.address,
+                                                    term.cwd.as_deref().unwrap_or("未知"),
+                                                    st.label()
+                                                );
+                                                let addr = term.address.clone();
+                                                let row_term = term.clone();
+                                                let menu_term = term.clone();
+                                                div()
+                                                    .id(gpui::SharedString::from(format!(
+                                                        "herdr-term-{addr}"
+                                                    )))
+                                                    .h(px(27.))
+                                                    .px(px(7.))
+                                                    .rounded(px(7.))
+                                                    .flex()
+                                                    .items_center()
+                                                    .gap(px(6.))
+                                                    .cursor_pointer()
+                                                    .when(attached, |s| s.bg(teal.opacity(0.11)))
+                                                    .hover(|s| s.bg(t.surface_hover.opacity(0.8)))
+                                                    .when(self.modal.is_none() && self.menu.is_none() && self.workspace.herdr_menu.is_none(), |s| {
+                                                        s.tooltip(move |_, cx| {
+                                                            cx.new(|_| Tooltip(tip_text.clone(), t))
+                                                                .into()
+                                                        })
+                                                    })
+                                                    .on_click(cx.listener(
+                                                        move |this, _, window, cx| {
+                                                            this.workspace.herdr_menu = None;
+                                                            this.attach_herdr_terminal(
+                                                                row_term.clone(),
+                                                                window,
+                                                                cx,
+                                                            );
+                                                        },
+                                                    ))
+                                                    .on_mouse_down(
+                                                        MouseButton::Right,
+                                                        cx.listener(
+                                                            move |this, event: &gpui::MouseDownEvent, window, cx| {
+                                                                window.focus(&this.focus);
+                                                                this.menu = None;
+                                                                this.workspace.herdr_menu = Some(
+                                                                    crate::workspace::HerdrMenu {
+                                                                        term: menu_term.clone(),
+                                                                        position: event.position,
+                                                                    },
+                                                                );
+                                                                cx.stop_propagation();
+                                                                cx.notify();
+                                                            },
+                                                        ),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .w(px(6.))
+                                                            .h(px(6.))
+                                                            .flex_shrink_0()
+                                                            .rounded_full()
+                                                            .bg(dot_color),
+                                                    )
+                                                    .child(icon(
+                                                        cli_icon_for(&short_agent),
+                                                        13.,
+                                                        mark_tint,
+                                                    ))
+                                                    .child(
+                                                        div()
+                                                            .flex_1()
+                                                            .min_w_0()
+                                                            .overflow_hidden()
+                                                            .whitespace_nowrap()
+                                                            .text_size(px(11.5))
+                                                            .text_color(if attached {
+                                                                t.text
+                                                            } else {
+                                                                t.text_secondary
+                                                            })
+                                                            .child(label),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .h(px(16.))
+                                                            .px(px(5.))
+                                                            .flex_shrink_0()
+                                                            .rounded_full()
+                                                            .bg(if attached {
+                                                                teal.opacity(0.2)
+                                                            } else {
+                                                                t.input_bg
+                                                            })
+                                                            .border_1()
+                                                            .border_color(if attached {
+                                                                teal.opacity(0.45)
+                                                            } else {
+                                                                t.border_subtle
+                                                            })
+                                                            .flex()
+                                                            .items_center()
+                                                            .font_family("Cascadia Mono")
+                                                            .text_size(px(9.))
+                                                            .text_color(if attached {
+                                                                teal
+                                                            } else {
+                                                                t.muted
+                                                            })
+                                                            .child(addr),
+                                                    )
+                                            })),
+                                    )
+                                }),
+                        )
+                    })
                     // Ultra-clean icon-only bottom utility dock (Command Palette, Theme toggle, Settings)
                     .child(
                         div()
@@ -660,6 +914,24 @@ impl AppView {
                                                 ),
                                         )
                                     })
+                                    .when(project.use_herdr, |s| {
+                                        let teal: gpui::Hsla = gpui::rgb(0x14b8a6).into();
+                                        s.child(
+                                            div()
+                                                .h(px(15.))
+                                                .px(px(4.))
+                                                .rounded_full()
+                                                .bg(teal.opacity(0.14))
+                                                .border_1()
+                                                .border_color(teal.opacity(0.35))
+                                                .flex()
+                                                .items_center()
+                                                .font_family("Cascadia Mono")
+                                                .text_size(px(8.5))
+                                                .text_color(teal)
+                                                .child("hc"),
+                                        )
+                                    })
                                     .when(project.pinned, |s| {
                                         s.child(icon(Icon::Pin, 10.5, t.accent))
                                     })
@@ -766,8 +1038,12 @@ impl AppView {
 
         let entries: Vec<(&str, &str, Icon, gpui::Hsla)> = match &item {
             ItemId::Project(id) => {
-                let mut list = vec![
-                    ("embedded", "在内置终端启动", Icon::Play, t.green),
+                let teal: gpui::Hsla = gpui::rgb(0x14b8a6).into();
+                let mut list = vec![("embedded", "在内置终端启动", Icon::Play, t.green)];
+                if self.workspace.herdr_bin.is_some() {
+                    list.push(("herdr", "以 Herdr 编排模式启动", Icon::Zap, teal));
+                }
+                list.extend([
                     ("external", "在外部终端打开", Icon::ExternalLink, sky),
                     ("explorer", "在资源管理器中打开", Icon::FolderSearch, amber),
                     (
@@ -785,7 +1061,7 @@ impl AppView {
                     ("move", "移动到分组…", Icon::Move, violet),
                     ("up", "上移", Icon::ArrowUp, t.muted),
                     ("down", "下移", Icon::ArrowDown, t.muted),
-                ];
+                ]);
                 if self.state.open_ids.contains(id) {
                     list.push(("closed", "从运行中列表移除", Icon::X, t.muted));
                 }
@@ -890,6 +1166,7 @@ impl AppView {
             "open" => self.launch(&id, false, cx),
             "external" => self.launch(&id, true, cx),
             "embedded" => self.launch_embedded(&id, cx),
+            "herdr" => self.launch_in_herdr(&id, cx),
             "explorer" => {
                 if let Some(p) = self.state.project(&id) {
                     let result = cm_pty::external::open_in_explorer(std::path::Path::new(

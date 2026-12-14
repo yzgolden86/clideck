@@ -18,7 +18,7 @@ use crate::{
 
 const GROUP_COLUMNS: &str =
     "id,name,parent_id,sort_order,icon,color,bound_path,collapsed,created_at";
-const PROJECT_COLUMNS: &str = "id,name,path,path_mode,group_id,sort_order,cli_tool,cli_args,startup_cmd,shell,env_vars,icon,color,pinned,created_at,updated_at";
+const PROJECT_COLUMNS: &str = "id,name,path,path_mode,group_id,sort_order,cli_tool,cli_args,startup_cmd,shell,env_vars,icon,color,pinned,created_at,updated_at,use_herdr";
 const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS groups (
     id TEXT PRIMARY KEY,
@@ -47,7 +47,8 @@ CREATE TABLE IF NOT EXISTS projects (
     color TEXT NOT NULL DEFAULT '',
     pinned INTEGER NOT NULL DEFAULT 0,
     created_at TEXT NOT NULL,
-    updated_at TEXT NOT NULL
+    updated_at TEXT NOT NULL,
+    use_herdr INTEGER NOT NULL DEFAULT 0
 );";
 
 pub struct Database {
@@ -91,6 +92,7 @@ impl Database {
         connection.pragma_update(None, "foreign_keys", "ON")?;
         connection.pragma_update(None, "journal_mode", "WAL")?;
         connection.execute_batch(SCHEMA)?;
+        ensure_project_columns(&connection)?;
         Ok(Self { connection })
     }
 
@@ -185,8 +187,8 @@ impl Database {
             require_group(&transaction, group_id)?;
         }
         transaction.execute(
-            "UPDATE projects SET name=?2,path=?3,path_mode=?4,group_id=?5,sort_order=?6,cli_tool=?7,cli_args=?8,startup_cmd=?9,shell=?10,env_vars=?11,icon=?12,color=?13,pinned=?14,created_at=?15,updated_at=?16 WHERE id=?1",
-            params![project.id,project.name,project.path,path_mode_name(project.path_mode),project.group_id,project.sort_order,project.cli_tool,project.cli_args,project.startup_cmd,project.shell,project.env_vars,project.icon,project.color,project.pinned,project.created_at,project.updated_at],
+            "UPDATE projects SET name=?2,path=?3,path_mode=?4,group_id=?5,sort_order=?6,cli_tool=?7,cli_args=?8,startup_cmd=?9,shell=?10,env_vars=?11,icon=?12,color=?13,pinned=?14,created_at=?15,updated_at=?16,use_herdr=?17 WHERE id=?1",
+            params![project.id,project.name,project.path,path_mode_name(project.path_mode),project.group_id,project.sort_order,project.cli_tool,project.cli_args,project.startup_cmd,project.shell,project.env_vars,project.icon,project.color,project.pinned,project.created_at,project.updated_at,project.use_herdr],
         )?;
         transaction.commit()?;
         Ok(())
@@ -556,9 +558,23 @@ fn insert_group(connection: &Connection, group: &Group) -> Result<()> {
 
 pub(crate) fn insert_project(connection: &Connection, project: &Project) -> Result<()> {
     connection.execute(
-        &format!("INSERT INTO projects ({PROJECT_COLUMNS}) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16)"),
-        params![project.id,project.name,project.path,path_mode_name(project.path_mode),project.group_id,project.sort_order,project.cli_tool,project.cli_args,project.startup_cmd,project.shell,project.env_vars,project.icon,project.color,project.pinned,project.created_at,project.updated_at],
+        &format!("INSERT INTO projects ({PROJECT_COLUMNS}) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17)"),
+        params![project.id,project.name,project.path,path_mode_name(project.path_mode),project.group_id,project.sort_order,project.cli_tool,project.cli_args,project.startup_cmd,project.shell,project.env_vars,project.icon,project.color,project.pinned,project.created_at,project.updated_at,project.use_herdr],
     )?;
+    Ok(())
+}
+
+fn ensure_project_columns(connection: &Connection) -> Result<()> {
+    let mut statement = connection.prepare("PRAGMA table_info(projects)")?;
+    let columns = statement
+        .query_map([], |row| row.get::<_, String>(1))?
+        .collect::<rusqlite::Result<HashSet<_>>>()?;
+    if !columns.contains("use_herdr") {
+        connection.execute(
+            "ALTER TABLE projects ADD COLUMN use_herdr INTEGER NOT NULL DEFAULT 0",
+            [],
+        )?;
+    }
     Ok(())
 }
 
@@ -615,6 +631,7 @@ pub(crate) fn project_from_row(row: &Row<'_>) -> rusqlite::Result<Project> {
         pinned: row.get(13)?,
         created_at: row.get(14)?,
         updated_at: row.get(15)?,
+        use_herdr: row.get(16)?,
     })
 }
 
@@ -714,5 +731,41 @@ mod tests {
                 .is_err()
         );
         assert_eq!(database.export_json().unwrap(), before);
+    }
+
+    #[test]
+    fn legacy_database_without_use_herdr_migrates_safely() {
+        let directory = tempfile::tempdir().unwrap();
+        let db_path = directory.path().join("legacy.db");
+        {
+            let conn = rusqlite::Connection::open(&db_path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE groups (
+                    id TEXT PRIMARY KEY, name TEXT NOT NULL, parent_id TEXT,
+                    sort_order INTEGER NOT NULL DEFAULT 0, icon TEXT NOT NULL DEFAULT '',
+                    color TEXT NOT NULL DEFAULT '', bound_path TEXT NOT NULL DEFAULT '',
+                    collapsed INTEGER NOT NULL DEFAULT 0, created_at TEXT NOT NULL
+                );
+                CREATE TABLE projects (
+                    id TEXT PRIMARY KEY, name TEXT NOT NULL, path TEXT NOT NULL DEFAULT '',
+                    path_mode TEXT NOT NULL DEFAULT 'custom', group_id TEXT,
+                    sort_order INTEGER NOT NULL DEFAULT 0, cli_tool TEXT NOT NULL DEFAULT '',
+                    cli_args TEXT NOT NULL DEFAULT '', startup_cmd TEXT NOT NULL DEFAULT '',
+                    shell TEXT NOT NULL DEFAULT '', env_vars TEXT NOT NULL DEFAULT '{}',
+                    icon TEXT NOT NULL DEFAULT '', color TEXT NOT NULL DEFAULT '',
+                    pinned INTEGER NOT NULL DEFAULT 0, created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                );
+                INSERT INTO projects (id, name, path, created_at, updated_at)
+                VALUES ('p1', 'Legacy', 'C:/legacy', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z');",
+            )
+            .unwrap();
+        }
+        let mut database = Database::open(&db_path).unwrap();
+        let mut loaded = database.get_project("p1").unwrap().unwrap();
+        assert!(!loaded.use_herdr);
+        loaded.use_herdr = true;
+        database.update_project(&loaded).unwrap();
+        assert!(database.get_project("p1").unwrap().unwrap().use_herdr);
     }
 }

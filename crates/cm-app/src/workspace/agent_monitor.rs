@@ -52,6 +52,113 @@ impl AgentStatus {
     }
 }
 
+#[cfg(windows)]
+#[repr(C)]
+struct FlashWindowInfo {
+    cb_size: u32,
+    hwnd: isize,
+    dw_flags: u32,
+    u_count: u32,
+    dw_timeout: u32,
+}
+
+#[cfg(windows)]
+struct MainWindowSearch {
+    process_id: u32,
+    hwnd: isize,
+}
+
+#[cfg(windows)]
+const GW_OWNER: u32 = 4;
+#[cfg(windows)]
+const FLASHW_TRAY: u32 = 0x00000002;
+#[cfg(windows)]
+const FLASHW_TIMERNOFG: u32 = 0x0000000c;
+
+#[cfg(windows)]
+#[link(name = "kernel32")]
+unsafe extern "system" {
+    fn GetCurrentProcessId() -> u32;
+}
+
+#[cfg(windows)]
+#[link(name = "user32")]
+unsafe extern "system" {
+    fn EnumWindows(
+        callback: Option<unsafe extern "system" fn(isize, isize) -> i32>,
+        lparam: isize,
+    ) -> i32;
+    fn GetWindowThreadProcessId(hwnd: isize, process_id: *mut u32) -> u32;
+    fn IsWindowVisible(hwnd: isize) -> i32;
+    fn GetWindow(hwnd: isize, command: u32) -> isize;
+    fn GetForegroundWindow() -> isize;
+    fn FlashWindowEx(info: *mut FlashWindowInfo) -> i32;
+}
+
+#[cfg(windows)]
+unsafe extern "system" fn find_main_window(hwnd: isize, lparam: isize) -> i32 {
+    let search = unsafe { &mut *(lparam as *mut MainWindowSearch) };
+    let mut process_id = 0;
+    if unsafe { IsWindowVisible(hwnd) != 0 }
+        && unsafe { GetWindowThreadProcessId(hwnd, &mut process_id) != 0 }
+        && process_id == search.process_id
+        && unsafe { GetWindow(hwnd, GW_OWNER) == 0 }
+    {
+        search.hwnd = hwnd;
+        0
+    } else {
+        1
+    }
+}
+
+#[cfg(windows)]
+fn current_process_main_window() -> isize {
+    let mut search = MainWindowSearch {
+        process_id: unsafe { GetCurrentProcessId() },
+        hwnd: 0,
+    };
+    unsafe {
+        EnumWindows(
+            Some(find_main_window),
+            &mut search as *mut MainWindowSearch as isize,
+        );
+    }
+    search.hwnd
+}
+
+#[cfg(windows)]
+pub(crate) fn is_app_window_foreground() -> bool {
+    let hwnd = current_process_main_window();
+    hwnd != 0 && unsafe { GetForegroundWindow() == hwnd }
+}
+
+#[cfg(not(windows))]
+pub(crate) fn is_app_window_foreground() -> bool {
+    true
+}
+
+#[cfg(windows)]
+pub(crate) fn flash_taskbar_if_background() {
+    let hwnd = current_process_main_window();
+    let foreground = unsafe { GetForegroundWindow() };
+    if hwnd == 0 || foreground == hwnd {
+        return;
+    }
+    let mut info = FlashWindowInfo {
+        cb_size: std::mem::size_of::<FlashWindowInfo>() as u32,
+        hwnd,
+        dw_flags: FLASHW_TRAY | FLASHW_TIMERNOFG,
+        u_count: 3,
+        dw_timeout: 0,
+    };
+    unsafe {
+        FlashWindowEx(&mut info);
+    }
+}
+
+#[cfg(not(windows))]
+pub(crate) fn flash_taskbar_if_background() {}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct SubagentEntry {
     pub id: String,
@@ -102,7 +209,7 @@ pub(crate) struct TimelineEvent {
     pub kind: TimelineKind,
     pub title: String,
     pub detail: String,
-    pub line: Option<i32>,
+    pub line: Option<i64>,
 }
 
 const MAX_TIMELINE_EVENTS: usize = 200;
@@ -178,7 +285,7 @@ impl TabAgentTelemetry {
         kind: TimelineKind,
         title: impl Into<String>,
         detail: impl Into<String>,
-        line: Option<i32>,
+        line: Option<i64>,
     ) {
         let title = title.into();
         let detail = detail.into();
@@ -207,10 +314,10 @@ impl TabAgentTelemetry {
         });
     }
 
-    pub fn record_user_prompt(&mut self, raw_line: &str, line: Option<i32>) {
+    pub fn record_user_prompt(&mut self, raw_line: &str, line: Option<i64>) {
         let cleaned = raw_line
             .trim()
-            .trim_start_matches(|c: char| matches!(c, '❯' | '›' | '>' | '$' | '#' | ' '))
+            .trim_start_matches(|c: char| matches!(c, '❯' | '›' | '>' | '»' | '│' | '$' | '#' | ' '))
             .trim();
         // Strip PowerShell prompt prefix like `PS E:\Dev\foo> `
         let cleaned = if let Some(rest) = cleaned.strip_prefix("PS ") {
@@ -243,7 +350,7 @@ impl TabAgentTelemetry {
         }
     }
 
-    pub fn apply_hook(&mut self, event: &HookPayload, tab_focused: bool) {
+    pub fn apply_hook(&mut self, event: &HookPayload, tab_focused: bool, abs_line: Option<i64>) {
         if !self.hook_controlled {
             self.subagents.retain(|s| s.from_hook);
             self.hook_controlled = true;
@@ -263,7 +370,7 @@ impl TabAgentTelemetry {
                         .as_deref()
                         .filter(|s| !s.trim().is_empty())
                         .unwrap_or("提交新一轮对话");
-                    self.push_timeline(TimelineKind::Prompt, "用户提问", msg, None);
+                    self.push_timeline(TimelineKind::Prompt, "用户提问", msg, abs_line);
                 }
             }
             "ToolStart" | "AgentToolStart" => {
@@ -279,7 +386,7 @@ impl TabAgentTelemetry {
                     TimelineKind::Tool,
                     format!("调用 {tool}"),
                     event.message.as_deref().unwrap_or(""),
-                    None,
+                    abs_line,
                 );
             }
             "ToolStop" | "AgentToolStop" => {
@@ -330,7 +437,7 @@ impl TabAgentTelemetry {
                     TimelineKind::Subagent,
                     format!("子代理 · {}", event.agent_type.as_deref().unwrap_or("Subagent")),
                     event.message.as_deref().unwrap_or("开始运行"),
-                    None,
+                    abs_line,
                 );
                 self.status_detail = Some(format!("{} 个子代理运行中", self.active_subagents()));
             }
@@ -359,7 +466,7 @@ impl TabAgentTelemetry {
                     .filter(|s| !s.is_empty())
                     .or_else(|| event.tool_name.clone().map(|t| format!("等待授权: {t}")))
                     .unwrap_or_else(|| "等待确认".into());
-                self.push_timeline(TimelineKind::Attention, "等待人工确认", &detail, None);
+                self.push_timeline(TimelineKind::Attention, "等待人工确认", &detail, abs_line);
                 self.status_detail = Some(detail);
             }
             "PermissionResult" => {
@@ -383,7 +490,7 @@ impl TabAgentTelemetry {
                     TimelineKind::Done,
                     "回合完成",
                     event.message.as_deref().unwrap_or("智能体已结束当前任务"),
-                    None,
+                    abs_line,
                 );
                 self.status_detail = if tab_focused {
                     None
@@ -405,7 +512,7 @@ impl TabAgentTelemetry {
                         TimelineKind::Error,
                         "执行异常",
                         event.message.as_deref().unwrap_or("任务中断或报错"),
-                        None,
+                        abs_line,
                     );
                 }
                 self.status_detail = event.message.clone().or_else(|| {
@@ -850,10 +957,12 @@ mod tests {
                 tool_name: None,
             },
             false,
+            Some(12),
         );
         assert_eq!(t.status, AgentStatus::Running);
         assert_eq!(t.active_subagents(), 1);
         assert_eq!(t.subagents[0].label, "Explore");
+        assert_eq!(t.timeline.last().and_then(|e| e.line), Some(12));
 
         t.apply_hook(
             &HookPayload {
@@ -867,6 +976,7 @@ mod tests {
                 tool_name: Some("Bash".into()),
             },
             false,
+            Some(18),
         );
         assert_eq!(t.status, AgentStatus::Attention);
 
@@ -882,6 +992,7 @@ mod tests {
                 tool_name: None,
             },
             false,
+            Some(25),
         );
         assert_eq!(t.status, AgentStatus::Done);
         assert_eq!(t.active_subagents(), 0);
@@ -936,7 +1047,7 @@ mod tests {
 
         // Cap at MAX_TIMELINE_EVENTS
         for i in 0..(MAX_TIMELINE_EVENTS + 15) {
-            t.push_timeline(TimelineKind::Tool, format!("tool-{i}"), "", Some(-(i as i32)));
+            t.push_timeline(TimelineKind::Tool, format!("tool-{i}"), "", Some(i as i64));
         }
         assert_eq!(t.timeline.len(), MAX_TIMELINE_EVENTS);
         assert_eq!(t.timeline.last().unwrap().title, format!("tool-{}", MAX_TIMELINE_EVENTS + 14));

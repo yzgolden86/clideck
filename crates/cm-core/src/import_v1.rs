@@ -125,6 +125,7 @@ pub fn import_v1(database: &mut Database, source_path: impl AsRef<Path>) -> Resu
         integer_column(&project_columns, "pinned"),
         text_column(&project_columns, "created_at", "''"),
         text_column(&project_columns, "updated_at", "''"),
+        integer_column(&project_columns, "use_herdr"),
         text_column(&project_columns, "environment_type", "'local'"),
         text_column(&project_columns, "group_name", "''"),
     ];
@@ -136,7 +137,7 @@ pub fn import_v1(database: &mut Database, source_path: impl AsRef<Path>) -> Resu
         ))?;
         let mut rows = statement.query([])?;
         while let Some(row) = rows.next()? {
-            let environment: String = row.get(16)?;
+            let environment: String = row.get(17)?;
             if environment.trim().eq_ignore_ascii_case("ssh") {
                 report.skipped_ssh_projects += 1;
                 continue;
@@ -152,7 +153,7 @@ pub fn import_v1(database: &mut Database, source_path: impl AsRef<Path>) -> Resu
                 .as_ref()
                 .is_none_or(|id| !known_group_ids.contains(id))
             {
-                let group_name: String = row.get(17)?;
+                let group_name: String = row.get(18)?;
                 project.group_id = if group_name.trim().is_empty() {
                     None
                 } else if let Some(id) = root_groups_by_name.get(&group_name) {

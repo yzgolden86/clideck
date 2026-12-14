@@ -254,6 +254,40 @@ impl AppView {
                 )),
                 t,
             ))
+            .when(
+                self.workspace.herdr_bin.is_some() || f.project.use_herdr,
+                |s| {
+                    let enabled = f.project.use_herdr;
+                    s.child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(5.))
+                            .child(
+                                toggle_switch(
+                                    "project-use-herdr",
+                                    "使用 Herdr 编排模式（持久化 + 多智能体互通）",
+                                    enabled,
+                                    t,
+                                )
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    if let Some(Modal::Project(f)) = &mut this.modal {
+                                        f.project.use_herdr = !f.project.use_herdr;
+                                    }
+                                    cx.notify();
+                                })),
+                            )
+                            .when(enabled, |s| {
+                                s.child(
+                                    div()
+                                        .text_size(px(11.))
+                                        .text_color(t.muted)
+                                        .child("启动时按需拉起 herdr-core，关闭标签仅断开视图，后台智能体持续运行"),
+                                )
+                            }),
+                    )
+                },
+            )
             .child(field("环境变量（JSON / KEY=VALUE）", f.env.clone(), t))
             .child(self.color_picker(&f.project.color, true, cx))
             .into_any_element()

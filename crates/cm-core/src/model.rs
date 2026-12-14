@@ -74,6 +74,8 @@ pub struct Project {
     #[serde(default)]
     pub pinned: bool,
     #[serde(default)]
+    pub use_herdr: bool,
+    #[serde(default)]
     pub created_at: String,
     #[serde(default)]
     pub updated_at: String,

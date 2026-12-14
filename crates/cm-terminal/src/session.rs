@@ -177,6 +177,13 @@ pub struct TerminalSession {
     writer: Arc<Mutex<std::fs::File>>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TimelineJumpResult {
+    pub target_line: i32,
+    pub display_offset: usize,
+    pub alternate_screen: bool,
+}
+
 impl TerminalSession {
     pub fn spawn(spec: PtySpawnSpec, cols: u16, rows: u16) -> Result<Self, String> {
         Self::spawn_with_scrollback(spec, cols, rows, 10_000, None)
@@ -513,14 +520,15 @@ impl TerminalSession {
         Ok(())
     }
 
-    /// Returns the absolute scrollback-aware row coordinate of the cursor (`history_size + cursor.line`)
-    /// along with the trimmed text currently on the cursor's line (useful for timeline anchors).
-    pub fn cursor_anchor(&self) -> (i32, String) {
+    /// Returns the monotonic absolute scrollback-aware row coordinate of the cursor
+    /// (`history_size + cursor.line`) along with the trimmed text currently on the cursor's line.
+    pub fn cursor_anchor(&self) -> (i64, String) {
         let Ok(terminal) = self.terminal.lock() else {
             return (0, String::new());
         };
         let grid = terminal.grid();
         let line = grid.cursor.point.line;
+        let abs_line = grid.history_size() as i64 + line.0 as i64;
         let cols = grid.columns();
         let mut text = String::with_capacity(cols);
         for col in 0..cols {
@@ -533,7 +541,68 @@ impl TerminalSession {
             }
             text.push(cell.c);
         }
-        (line.0, text.trim().to_string())
+        (abs_line, text.trim().to_string())
+    }
+
+    /// Returns the current monotonic absolute row coordinate (`history_size + cursor.line`).
+    pub fn current_abs_line(&self) -> i64 {
+        let Ok(terminal) = self.terminal.lock() else {
+            return 0;
+        };
+        let grid = terminal.grid();
+        grid.history_size() as i64 + grid.cursor.point.line.0 as i64
+    }
+
+    /// Scroll to a recorded timeline anchor (`abs_line = history_size + cursor.line` at event time),
+    /// optionally refining the exact row via nearest text match in scrollback.
+    pub fn scroll_to_abs_line(
+        &self,
+        abs_line: i64,
+        needle: Option<&str>,
+    ) -> Result<TimelineJumpResult, String> {
+        let snippet: Option<String> = needle.and_then(|raw| {
+            let first_line = raw.lines().map(str::trim).find(|l| !l.is_empty())?;
+            let chars: Vec<char> = first_line.chars().take(36).collect();
+            (chars.len() >= 4).then(|| chars.into_iter().collect())
+        });
+        let matches = snippet
+            .as_deref()
+            .map(|q| self.search_matches(q))
+            .unwrap_or_default();
+
+        let mut terminal = self
+            .terminal
+            .lock()
+            .map_err(|_| "terminal lock poisoned".to_string())?;
+        if terminal.mode().contains(TermMode::ALT_SCREEN) {
+            return Ok(TimelineJumpResult {
+                target_line: 0,
+                display_offset: 0,
+                alternate_screen: true,
+            });
+        }
+        let rows = terminal.grid().screen_lines() as i32;
+        let history = terminal.grid().history_size() as i64;
+        let estimated = (abs_line - history).clamp(-history, (rows - 1).max(0) as i64) as i32;
+        let target_line = matches
+            .iter()
+            .map(|&(line, _, _)| line)
+            .min_by_key(|&line| ((line as i64 + history) - abs_line).abs())
+            .unwrap_or(estimated);
+
+        let history_i32 = history.min(i32::MAX as i64) as i32;
+        let desired_top = (target_line - rows / 4).clamp(-history_i32, 0);
+        let desired_offset = (-desired_top).clamp(0, history_i32) as usize;
+        let current_offset = terminal.grid().display_offset() as i32;
+        let delta = desired_offset as i32 - current_offset;
+        if delta != 0 {
+            terminal.scroll_display(Scroll::Delta(delta));
+        }
+        Ok(TimelineJumpResult {
+            target_line,
+            display_offset: terminal.grid().display_offset(),
+            alternate_screen: false,
+        })
     }
 
     /// Returns the plain text of a specific visible/scrollback line for URL/path click detection.
@@ -1012,5 +1081,58 @@ mod tests {
         assert!(modes.bracketed_paste);
         assert!(modes.mouse_reporting);
         assert!(modes.sgr_mouse);
+    }
+
+    #[test]
+    fn timeline_abs_anchor_scrolls_back_after_output_enters_scrollback() {
+        let events = Arc::new(Mutex::new(SessionEvents::default()));
+        let proxy = EventProxy {
+            events: Arc::clone(&events),
+            wake: None,
+        };
+        let size = alacritty_terminal::term::test::TermSize::new(40, 8);
+        let mut terminal = Term::new(
+            Config {
+                scrolling_history: 200,
+                ..Config::default()
+            },
+            &size,
+            proxy,
+        );
+        let mut parser: alacritty_terminal::vte::ansi::Processor<
+            alacritty_terminal::vte::ansi::StdSyncHandler,
+        > = alacritty_terminal::vte::ansi::Processor::new();
+
+        // Simulate prompt at row 2 while history == 0
+        parser.advance(&mut terminal, b"line 0\r\nline 1\r\n> cargo test unique_anchor");
+        let recorded_abs =
+            terminal.grid().history_size() as i64 + terminal.grid().cursor.point.line.0 as i64;
+        assert_eq!(recorded_abs, 2);
+
+        // Push 40 lines of output so the prompt scrolls well into scrollback history
+        for i in 0..40 {
+            let s = format!("\r\noutput row {i}");
+            parser.advance(&mut terminal, s.as_bytes());
+        }
+        let history = terminal.grid().history_size() as i64;
+        assert!(history >= 30);
+        let expected_grid_line = (recorded_abs - history) as i32;
+        assert!(expected_grid_line < 0);
+
+        let rows = terminal.grid().screen_lines() as i32;
+        let desired_top = (expected_grid_line - rows / 4).clamp(-(history as i32), 0);
+        let desired_offset = (-desired_top).clamp(0, history as i32) as usize;
+        terminal.scroll_display(Scroll::Delta(desired_offset as i32));
+        assert!(terminal.grid().display_offset() >= 25);
+        let snap = render_snapshot(&terminal, None);
+        let visible_text: String = snap
+            .cells
+            .iter()
+            .flat_map(|r| r.iter().map(|c| c.character))
+            .collect();
+        assert!(
+            visible_text.contains("unique_anchor"),
+            "expected prompt in viewport after jump, got: {visible_text:?}"
+        );
     }
 }
