@@ -4,7 +4,7 @@ use crate::{
     ui::{
         AppView,
         components::{ButtonStyle, button, field, text_input::TextInput, toggle_switch},
-        icons::{Icon, cli_brand_badge, cli_brand_style, icon},
+        icons::{Icon, cli_brand_badge, cli_brand_logo, cli_brand_style, icon},
         theme::color,
     },
 };
@@ -289,7 +289,7 @@ impl AppView {
                     "project-cli",
                     SelectTarget::ProjectCli,
                     cli_label,
-                    Some(cli_brand_badge(&current_cli, 19., t).into_any_element()),
+                    Some(cli_brand_logo(&current_cli, 17., t)),
                     cli_options,
                     current_cli,
                     cx,
@@ -343,7 +343,7 @@ impl AppView {
                             .flex()
                             .items_center()
                             .gap(px(11.))
-                            .child(cli_brand_badge(preview_brand_key, 30., t))
+                            .child(cli_brand_badge(preview_brand_key, 34., t))
                             .child(
                                 div()
                                     .flex_1()

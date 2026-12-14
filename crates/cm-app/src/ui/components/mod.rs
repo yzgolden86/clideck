@@ -74,7 +74,9 @@ pub(crate) fn icon_button(
         .px(px(0.))
         .gap(px(0.))
         .child(icon(mark, 14., t.muted))
-        .tooltip(move |_, cx| cx.new(|_| Tip(tip, t)).into())
+        .when(!tip.is_empty(), |s| {
+            s.tooltip(move |_, cx| cx.new(|_| Tip(tip, t)).into())
+        })
 }
 
 pub(crate) fn kbd(label: impl Into<SharedString>, t: Theme) -> Div {

@@ -9,7 +9,7 @@ mod terminal_view;
 use crate::ui::{
     AppView,
     components::{ButtonStyle, button, icon_button, text_input::TextInput},
-    icons::{Icon, cli_brand_badge, clideck_logo, icon},
+    icons::{Icon, cli_brand_logo, clideck_logo, icon},
     theme::{Theme, resolve_terminal_colors},
 };
 use agent_monitor::{
@@ -26,7 +26,7 @@ use cm_terminal::{DropEdge, LayoutManager, PaneId, PaneNode, SplitAxis, SplitId,
 use gpui::{
     AnyElement, App, Bounds, Context, CursorStyle, Entity, EventEmitter, FontWeight, Hsla,
     KeyBinding, MouseButton, ObjectFit, Pixels, Point, Subscription, Window, actions, anchored,
-    canvas, deferred, div, img, prelude::*, px, relative, rgb,
+    canvas, deferred, div, img, point, prelude::*, px, relative, rgb,
 };
 use std::{
     collections::{HashMap, HashSet},
@@ -132,7 +132,7 @@ impl gpui::Render for TabDrag {
             .text_size(px(11.5))
             .font_weight(FontWeight::MEDIUM)
             .text_color(self.theme.text)
-            .child(cli_brand_badge(&self.cli_tool, 16., self.theme))
+            .child(cli_brand_logo(&self.cli_tool, 15., self.theme))
             .child(self.title.clone())
     }
 }
@@ -233,6 +233,12 @@ struct TabMenu {
     position: Point<Pixels>,
 }
 
+#[derive(Clone, Copy)]
+struct PaneMenu {
+    pane: PaneId,
+    position: Point<Pixels>,
+}
+
 #[derive(Clone)]
 pub(crate) struct HerdrMenu {
     pub term: HerdrTerminalInfo,
@@ -249,6 +255,7 @@ pub(crate) struct WorkspaceHost {
     pane_bounds: Arc<Mutex<HashMap<PaneId, Bounds<Pixels>>>>,
     tab_drop: Option<(PaneId, TabDropZone)>,
     tab_menu: Option<TabMenu>,
+    pane_menu: Option<PaneMenu>,
     pub herdr_menu: Option<HerdrMenu>,
     subagent_drawer_tab: Option<TabId>,
     timeline_open: bool,
@@ -282,6 +289,7 @@ impl Default for WorkspaceHost {
             pane_bounds: Arc::default(),
             tab_drop: None,
             tab_menu: None,
+            pane_menu: None,
             herdr_menu: None,
             subagent_drawer_tab: None,
             timeline_open: false,
@@ -946,6 +954,47 @@ impl AppView {
         self.message(Ok(format!("已接入 Herdr 会话 ({})", info.address)), cx);
     }
 
+    pub fn attach_herdr_terminal_in_split(
+        &mut self,
+        info: HerdrTerminalInfo,
+        axis: SplitAxis,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some((&existing_tab, _)) = self.workspace.tabs.iter().find(|(_, entry)| {
+            entry.view.read(cx).request.herdr_address.as_deref() == Some(info.address.as_str())
+        }) {
+            let focused_pane = self.workspace.layout.focused_pane();
+            let in_focused_with_siblings = self
+                .workspace
+                .layout
+                .root()
+                .tabs(focused_pane)
+                .is_some_and(|tabs| tabs.len() > 1 && tabs.contains(&existing_tab));
+            if in_focused_with_siblings {
+                let edge = if axis == SplitAxis::Horizontal {
+                    DropEdge::Right
+                } else {
+                    DropEdge::Bottom
+                };
+                self.split_existing_tab(existing_tab, focused_pane, edge, cx);
+                return;
+            }
+            self.workspace.maximized = None;
+            self.activate_terminal(existing_tab, window, cx);
+            return;
+        }
+        if !self.workspace.tabs.is_empty() {
+            let split = SplitId(self.workspace.id());
+            let pane = PaneId(self.workspace.id());
+            if self.workspace.layout.split_pane(axis, split, pane).is_ok() {
+                let _ = self.workspace.layout.focus_pane(pane);
+                self.workspace.maximized = None;
+            }
+        }
+        self.attach_herdr_terminal(info, window, cx);
+    }
+
     pub fn kill_herdr_tab(&mut self, tab: TabId, cx: &mut Context<Self>) {
         let addr = self
             .workspace
@@ -1034,6 +1083,31 @@ impl AppView {
                     this.attach_herdr_terminal(attach_term.clone(), window, cx);
                 })),
         );
+
+        if !self.workspace.tabs.is_empty() {
+            let split_term = term.clone();
+            items = items.child(
+                button("herdr-menu-attach-split", "", ButtonStyle::Ghost, t)
+                    .w_full()
+                    .justify_start()
+                    .h(px(29.))
+                    .px(px(8.))
+                    .gap(px(9.))
+                    .rounded(px(7.))
+                    .text_color(t.text_secondary)
+                    .child(icon(Icon::SplitHorizontal, 13.5, teal))
+                    .child("在右侧分屏中接入")
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.workspace.herdr_menu = None;
+                        this.attach_herdr_terminal_in_split(
+                            split_term.clone(),
+                            SplitAxis::Horizontal,
+                            window,
+                            cx,
+                        );
+                    })),
+            );
+        }
 
         let copy_addr = addr.clone();
         items = items.child(
@@ -1185,6 +1259,13 @@ impl AppView {
         }
         if self
             .workspace
+            .pane_menu
+            .is_some_and(|m| !self.workspace.layout.root().contains_pane(m.pane))
+        {
+            self.workspace.pane_menu = None;
+        }
+        if self
+            .workspace
             .maximized
             .is_some_and(|p| !self.workspace.layout.root().contains_pane(p))
         {
@@ -1312,23 +1393,171 @@ impl AppView {
     fn merge_pane_into_neighbor(&mut self, pane: PaneId, cx: &mut Context<Self>) {
         if let Ok(Some(_)) = self.workspace.layout.unsplit_pane_merge(pane) {
             self.workspace.maximized = None;
+            self.workspace.pane_menu = None;
             self.sync_active_tab_flags(cx);
             self.restore_terminal_focus(cx);
             cx.notify();
         }
     }
 
-    fn split_terminal(&mut self, axis: SplitAxis, cx: &mut Context<Self>) {
-        if self.workspace.tabs.is_empty() {
-            self.new_terminal(cx);
-        }
-        let split = SplitId(self.workspace.id());
-        let pane = PaneId(self.workspace.id());
+    fn split_herdr_terminal(&mut self, axis: SplitAxis, cx: &mut Context<Self>) {
+        let bin = self
+            .workspace
+            .herdr_bin
+            .clone()
+            .or_else(herdr_bridge::find_herdr_core);
+        let Some(bin) = bin else {
+            self.message(
+                Err("未检测到 herdr-core，请先安装或将其加入系统 PATH".into()),
+                cx,
+            );
+            return;
+        };
+        self.workspace.herdr_bin = Some(bin.clone());
+
+        let source_pane = self.workspace.layout.focused_pane();
         let active_request = self
             .workspace
             .active()
             .and_then(|id| self.workspace.tabs.get(&id))
             .map(|entry| entry.view.read(cx).request.clone());
+        let split_shell = if self.state.settings.default_shell.is_empty() {
+            "powershell".to_string()
+        } else {
+            self.state.settings.default_shell.clone()
+        };
+        let (project_id, cwd, env_vars, label, title) = match active_request {
+            Some(active) => {
+                let cwd = active.spec.cwd.clone();
+                let folder = cwd
+                    .as_deref()
+                    .and_then(|p| p.file_name())
+                    .and_then(|n| n.to_str())
+                    .filter(|s| !s.is_empty())
+                    .map(String::from);
+                let project_label = (!active.project_id.is_empty())
+                    .then(|| {
+                        self.state
+                            .project(&active.project_id)
+                            .map(|p| p.name.clone())
+                    })
+                    .flatten()
+                    .or_else(|| folder.clone());
+                let title = folder.unwrap_or_else(|| "Shell".into());
+                (
+                    active.project_id,
+                    cwd,
+                    active.spec.env,
+                    project_label,
+                    title,
+                )
+            }
+            None => {
+                let cwd = self.default_request().ok().and_then(|r| r.spec.cwd);
+                let title = cwd
+                    .as_deref()
+                    .and_then(|p| p.file_name())
+                    .and_then(|n| n.to_str())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("Shell")
+                    .to_string();
+                (String::new(), cwd, HashMap::new(), None, title)
+            }
+        };
+
+        let mut spec = match build_shell_launch(&split_shell, cwd.as_deref(), None, &env_vars) {
+            Ok(mut spec) => {
+                let pid = (!project_id.is_empty()).then_some(project_id.as_str());
+                let history_mode = self.shell_history_mode(pid);
+                apply_shell_history_isolation(&mut spec, &split_shell, &history_mode);
+                spec
+            }
+            Err(error) => {
+                self.message(Err(error), cx);
+                return;
+            }
+        };
+        let reserved_tab = TabId(self.workspace.id());
+        if let Some(server) = &self.workspace.hook_server {
+            server.inject_env(reserved_tab, &mut spec.env);
+        }
+        self.message(Ok("正在创建 Herdr 互通分屏…".into()), cx);
+
+        let worker_bin = bin.clone();
+        let worker_cwd = cwd.clone();
+        let worker = cx.background_executor().spawn(async move {
+            herdr_bridge::spawn_herdr_terminal(
+                &worker_bin,
+                worker_cwd.as_deref(),
+                &spec,
+                label.as_deref(),
+            )
+        });
+        cx.spawn(async move |this, cx| {
+            let result = worker.await;
+            let _ = this.update(cx, |this, cx| match result {
+                Ok(address) => {
+                    if !this.workspace.tabs.is_empty() {
+                        if this.workspace.layout.root().contains_pane(source_pane) {
+                            let _ = this.workspace.layout.focus_pane(source_pane);
+                        }
+                        let split = SplitId(this.workspace.id());
+                        let pane = PaneId(this.workspace.id());
+                        if this.workspace.layout.split_pane(axis, split, pane).is_ok() {
+                            let _ = this.workspace.layout.focus_pane(pane);
+                            this.workspace.maximized = None;
+                        }
+                    }
+                    let attach_spec =
+                        herdr_bridge::build_attach_spec(&bin, &address, cwd.clone());
+                    this.open_embedded_with_id(
+                        reserved_tab,
+                        OpenEmbeddedTerminal {
+                            project_id,
+                            title,
+                            cli_tool: String::new(),
+                            spec: attach_spec,
+                            herdr_address: Some(address.clone()),
+                        },
+                        cx,
+                    );
+                    this.message(
+                        Ok(format!(
+                            "已创建 Herdr 互通分屏 ({address})，可与同组会话直接通信"
+                        )),
+                        cx,
+                    );
+                    this.refresh_herdr(cx);
+                }
+                Err(error) => this.message(Err(error), cx),
+            });
+        })
+        .detach();
+    }
+
+    fn split_terminal(&mut self, axis: SplitAxis, cx: &mut Context<Self>) {
+        if self.workspace.tabs.is_empty() {
+            self.new_terminal(cx);
+        }
+        let active_request = self
+            .workspace
+            .active()
+            .and_then(|id| self.workspace.tabs.get(&id))
+            .map(|entry| entry.view.read(cx).request.clone());
+        if active_request
+            .as_ref()
+            .is_some_and(|active| active.herdr_address.is_some())
+            && self
+                .workspace
+                .herdr_bin
+                .as_ref()
+                .is_some()
+        {
+            self.split_herdr_terminal(axis, cx);
+            return;
+        }
+        let split = SplitId(self.workspace.id());
+        let pane = PaneId(self.workspace.id());
         let request = match active_request {
             Some(active) => {
                 let split_shell = if active.herdr_address.is_some() {
@@ -1805,7 +2034,7 @@ impl AppView {
                                         ),
                                 )
                             })
-                            .child(cli_brand_badge(&tab_cli_tool, 16.5, t))
+                            .child(cli_brand_logo(&tab_cli_tool, 15., t))
                             .child(
                                 div()
                                     .flex_1()
@@ -1815,7 +2044,7 @@ impl AppView {
                                     .text_size(px(11.5))
                                     .child(title),
                             )
-                            .when_some(herdr_address.clone().filter(|_| !compact), |s, addr| {
+                            .when_some(herdr_address.clone().filter(|_| width >= 220.), |s, addr| {
                                 let teal: Hsla = rgb(0x14b8a6).into();
                                 s.child(
                                     div()
@@ -1890,11 +2119,23 @@ impl AppView {
                     );
                 }
 
+                let pane_active_is_herdr = active_tab
+                    .and_then(|tab| self.workspace.tabs.get(&tab))
+                    .is_some_and(|entry| entry.view.read(cx).request.herdr_address.is_some());
+                let menu_open_here = self
+                    .workspace
+                    .pane_menu
+                    .is_some_and(|m| m.pane == pane);
+                let btn_size = if compact { px(22.) } else { px(25.) };
+
                 let mut tools = div()
                     .flex()
                     .items_center()
-                    .gap(px(3.))
+                    .gap(px(2.))
                     .flex_shrink_0()
+                    .when(multi_pane && !focused && !menu_open_here, |s| {
+                        s.opacity(0.46).hover(|h| h.opacity(1.0))
+                    })
                     .child(
                         icon_button(
                             format!("pane-{}-new", pane.0),
@@ -1902,11 +2143,11 @@ impl AppView {
                             "新建终端标签 (Ctrl+Shift+T)",
                             t,
                         )
-                        .w(px(26.))
-                        .h(px(26.))
+                        .w(btn_size)
+                        .h(btn_size)
                         .rounded(px(7.))
-                        .when(compact, |s| s.w(px(22.)).h(px(22.)))
                         .on_click(cx.listener(move |this, _, _, cx| {
+                            this.workspace.pane_menu = None;
                             let _ = this.workspace.layout.focus_pane(pane);
                             this.new_terminal(cx);
                         })),
@@ -1914,77 +2155,89 @@ impl AppView {
                 if multi_pane {
                     tools = tools.child(
                         icon_button(
-                            format!("pane-{}-merge", pane.0),
-                            Icon::Merge,
-                            "合并此窗格到相邻 Pane",
+                            format!("pane-{}-maximize", pane.0),
+                            if self.workspace.maximized == Some(pane) {
+                                Icon::Minimize
+                            } else {
+                                Icon::Maximize
+                            },
+                            if self.workspace.maximized == Some(pane) {
+                                "还原分屏布局"
+                            } else {
+                                "最大化此窗格"
+                            },
                             t,
                         )
-                        .w(px(26.))
-                        .h(px(26.))
+                        .w(btn_size)
+                        .h(btn_size)
                         .rounded(px(7.))
-                        .when(compact, |s| s.w(px(22.)).h(px(22.)))
                         .on_click(cx.listener(move |this, _, _, cx| {
-                            this.merge_pane_into_neighbor(pane, cx);
+                            this.workspace.pane_menu = None;
+                            let _ = this.workspace.layout.focus_pane(pane);
+                            this.workspace.maximized =
+                                if this.workspace.maximized == Some(pane) {
+                                    None
+                                } else {
+                                    Some(pane)
+                                };
+                            this.restore_terminal_focus(cx);
+                            cx.notify();
+                        })),
+                    );
+                } else {
+                    tools = tools.child(
+                        icon_button(
+                            format!("pane-{}-right", pane.0),
+                            Icon::SplitHorizontal,
+                            if pane_active_is_herdr {
+                                "向右新建 Herdr 互通分屏 (Ctrl+\\)"
+                            } else {
+                                "向右分屏 (Ctrl+\\，或拖拽标签到边缘)"
+                            },
+                            t,
+                        )
+                        .w(btn_size)
+                        .h(btn_size)
+                        .rounded(px(7.))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.workspace.pane_menu = None;
+                            let _ = this.workspace.layout.focus_pane(pane);
+                            this.split_terminal(SplitAxis::Horizontal, cx);
                         })),
                     );
                 }
-                for (command, mark, tip) in [
-                    ("find", Icon::Search, "查找终端输出 (Ctrl+Shift+F)"),
-                    ("timeline", Icon::Timeline, "实时时间轴"),
-                    ("right", Icon::SplitHorizontal, "左右分屏（或拖拽标签到边缘）"),
-                    ("down", Icon::SplitVertical, "上下分屏（或拖拽标签到边缘）"),
-                    ("external", Icon::ExternalLink, "在外部终端打开"),
-                    (
-                        "maximize",
-                        if self.workspace.maximized == Some(pane) {
-                            Icon::Minimize
+                tools = tools.child(
+                    icon_button(
+                        format!("pane-{}-more", pane.0),
+                        Icon::MoreHorizontal,
+                        if menu_open_here { "" } else { "更多窗格操作" },
+                        t,
+                    )
+                    .w(btn_size)
+                    .h(btn_size)
+                    .rounded(px(7.))
+                    .when(menu_open_here, |s| {
+                        s.bg(t.accent.opacity(0.16))
+                            .border_1()
+                            .border_color(t.accent.opacity(0.35))
+                    })
+                    .on_click(cx.listener(move |this, event: &gpui::ClickEvent, _, cx| {
+                        let _ = this.workspace.layout.focus_pane(pane);
+                        if this.workspace.pane_menu.is_some_and(|m| m.pane == pane) {
+                            this.workspace.pane_menu = None;
                         } else {
-                            Icon::Maximize
-                        },
-                        "最大化或还原 Pane",
-                    ),
-                ] {
-                    let is_timeline_active = command == "timeline" && self.workspace.timeline_open;
-                    tools = tools.child(
-                        icon_button(format!("pane-{}-{command}", pane.0), mark, tip, t)
-                            .w(px(26.))
-                            .h(px(26.))
-                            .rounded(px(7.))
-                            .when(compact, |s| s.w(px(22.)).h(px(22.)))
-                            .when(is_timeline_active, |s| {
-                                s.bg(t.accent.opacity(0.16))
-                                    .border_1()
-                                    .border_color(t.accent.opacity(0.35))
-                            })
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                let _ = this.workspace.layout.focus_pane(pane);
-                                match command {
-                                    "find" => this.open_terminal_find(window, cx),
-                                    "timeline" => {
-                                        this.workspace.timeline_open = !this.workspace.timeline_open;
-                                        cx.notify();
-                                    }
-                                    "right" => this.split_terminal(SplitAxis::Horizontal, cx),
-                                    "down" => this.split_terminal(SplitAxis::Vertical, cx),
-                                    "external" => {
-                                        if let Some(tab) = this.workspace.active() {
-                                            this.external_terminal(tab, cx);
-                                        }
-                                    }
-                                    _ => {
-                                        this.workspace.maximized =
-                                            if this.workspace.maximized == Some(pane) {
-                                                None
-                                            } else {
-                                                Some(pane)
-                                            };
-                                        this.restore_terminal_focus(cx);
-                                        cx.notify();
-                                    }
-                                }
-                            })),
-                    );
-                }
+                            let pos = event.position();
+                            this.workspace.pane_menu = Some(PaneMenu {
+                                pane,
+                                position: point(
+                                    (pos.x - px(216.)).max(px(10.)),
+                                    pos.y + px(18.),
+                                ),
+                            });
+                        }
+                        cx.notify();
+                    })),
+                );
 
                 let content = active_tab
                     .and_then(|tab| self.workspace.tabs.get(&tab))
@@ -2459,6 +2712,257 @@ impl AppView {
                     })),
             );
         }
+        Some(
+            deferred(
+                anchored()
+                    .position(menu.position)
+                    .snap_to_window()
+                    .child(items),
+            )
+            .with_priority(3)
+            .into_any_element(),
+        )
+    }
+
+    fn render_pane_menu(&self, t: Theme, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let menu = self.workspace.pane_menu?;
+        let pane = menu.pane;
+        let multi_pane = self.workspace.layout.root().leaf_count() > 1;
+        let active_tab = self.workspace.layout.root().active_tab(pane);
+        let (is_herdr, active_cwd) = active_tab
+            .and_then(|tab| self.workspace.tabs.get(&tab))
+            .map(|entry| {
+                let v = entry.view.read(cx);
+                (v.request.herdr_address.is_some(), v.request.spec.cwd.clone())
+            })
+            .unwrap_or((false, None));
+        let has_herdr_bin = self.workspace.herdr_bin.is_some();
+        let teal: Hsla = rgb(0x14b8a6).into();
+
+        let mut items = div()
+            .id("pane-actions-menu")
+            .w(px(228.))
+            .p(px(5.))
+            .bg(t.surface)
+            .border_1()
+            .border_color(t.border_strong)
+            .rounded(px(11.))
+            .shadow_lg()
+            .occlude()
+            .on_mouse_down_out(cx.listener(|this, _, _, cx| {
+                this.workspace.pane_menu = None;
+                cx.notify();
+            }));
+
+        let menu_row = |id: &'static str,
+                        mark: Icon,
+                        mark_color: Hsla,
+                        label: &'static str,
+                        shortcut: Option<&'static str>,
+                        active_mark: bool| {
+            button(id, "", ButtonStyle::Ghost, t)
+                .w_full()
+                .h(px(29.))
+                .px(px(8.))
+                .rounded(px(7.))
+                .justify_between()
+                .text_color(if active_mark { t.text } else { t.text_secondary })
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(8.))
+                        .child(icon(mark, 13., mark_color))
+                        .child(label),
+                )
+                .when(active_mark, |s| s.child(icon(Icon::Check, 12., t.accent)))
+                .when(!active_mark, |s| {
+                    s.when_some(shortcut, |s, key| {
+                        s.child(
+                            div()
+                                .text_size(px(10.))
+                                .text_color(t.muted)
+                                .child(key),
+                        )
+                    })
+                })
+        };
+
+        items = items.child(
+            menu_row(
+                "pane-menu-split-right",
+                Icon::SplitHorizontal,
+                if is_herdr { teal } else { t.muted },
+                if is_herdr {
+                    "向右新建 Herdr 互通分屏"
+                } else {
+                    "向右分屏"
+                },
+                Some("Ctrl+\\"),
+                false,
+            )
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.workspace.pane_menu = None;
+                let _ = this.workspace.layout.focus_pane(pane);
+                this.split_terminal(SplitAxis::Horizontal, cx);
+            })),
+        );
+
+        items = items.child(
+            menu_row(
+                "pane-menu-split-down",
+                Icon::SplitVertical,
+                if is_herdr { teal } else { t.muted },
+                if is_herdr {
+                    "向下新建 Herdr 互通分屏"
+                } else {
+                    "向下分屏"
+                },
+                Some("Ctrl+Shift+E"),
+                false,
+            )
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.workspace.pane_menu = None;
+                let _ = this.workspace.layout.focus_pane(pane);
+                this.split_terminal(SplitAxis::Vertical, cx);
+            })),
+        );
+
+        if !is_herdr && has_herdr_bin {
+            items = items.child(
+                menu_row(
+                    "pane-menu-split-herdr",
+                    Icon::Link,
+                    teal,
+                    "向右新建 Herdr 编排分屏",
+                    None,
+                    false,
+                )
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.workspace.pane_menu = None;
+                    let _ = this.workspace.layout.focus_pane(pane);
+                    this.split_herdr_terminal(SplitAxis::Horizontal, cx);
+                })),
+            );
+        }
+
+        if multi_pane {
+            items = items.child(
+                menu_row(
+                    "pane-menu-merge",
+                    Icon::Merge,
+                    t.muted,
+                    "合并到相邻窗格",
+                    None,
+                    false,
+                )
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.workspace.pane_menu = None;
+                    this.merge_pane_into_neighbor(pane, cx);
+                })),
+            );
+            let is_max = self.workspace.maximized == Some(pane);
+            items = items.child(
+                menu_row(
+                    "pane-menu-maximize",
+                    if is_max { Icon::Minimize } else { Icon::Maximize },
+                    t.muted,
+                    if is_max {
+                        "还原分屏布局"
+                    } else {
+                        "最大化此窗格"
+                    },
+                    None,
+                    false,
+                )
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.workspace.pane_menu = None;
+                    let _ = this.workspace.layout.focus_pane(pane);
+                    this.workspace.maximized = if is_max { None } else { Some(pane) };
+                    this.restore_terminal_focus(cx);
+                    cx.notify();
+                })),
+            );
+        }
+
+        let mut tools_section = div()
+            .pt(px(4.))
+            .mt(px(4.))
+            .border_t_1()
+            .border_color(t.border_subtle);
+
+        tools_section = tools_section
+            .child(
+                menu_row(
+                    "pane-menu-find",
+                    Icon::Search,
+                    t.muted,
+                    "查找终端输出",
+                    Some("Ctrl+Shift+F"),
+                    false,
+                )
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.workspace.pane_menu = None;
+                    let _ = this.workspace.layout.focus_pane(pane);
+                    this.open_terminal_find(window, cx);
+                })),
+            )
+            .child(
+                menu_row(
+                    "pane-menu-timeline",
+                    Icon::Timeline,
+                    if self.workspace.timeline_open {
+                        t.accent
+                    } else {
+                        t.muted
+                    },
+                    "实时时间轴",
+                    None,
+                    self.workspace.timeline_open,
+                )
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.workspace.pane_menu = None;
+                    let _ = this.workspace.layout.focus_pane(pane);
+                    this.workspace.timeline_open = !this.workspace.timeline_open;
+                    cx.notify();
+                })),
+            )
+            .child(
+                menu_row(
+                    "pane-menu-external",
+                    Icon::ExternalLink,
+                    t.muted,
+                    "在外部终端打开",
+                    None,
+                    false,
+                )
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.workspace.pane_menu = None;
+                    let _ = this.workspace.layout.focus_pane(pane);
+                    if let Some(tab) = this.workspace.active() {
+                        this.external_terminal(tab, cx);
+                    }
+                })),
+            );
+
+        if let Some(dir) = active_cwd {
+            tools_section = tools_section.child(
+                menu_row(
+                    "pane-menu-explorer",
+                    Icon::FolderSearch,
+                    t.muted,
+                    "打开当前目录",
+                    None,
+                    false,
+                )
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.workspace.pane_menu = None;
+                    this.open_explorer(dir.clone(), cx);
+                })),
+            );
+        }
+
+        items = items.child(tools_section);
         Some(
             deferred(
                 anchored()
@@ -3056,6 +3560,52 @@ impl AppView {
         let active_branch = active_cwd
             .as_deref()
             .and_then(|cwd| self.cached_git_branch(cwd));
+        let active_herdr_addr = active_tab_id
+            .and_then(|id| self.workspace.tabs.get(&id))
+            .and_then(|entry| entry.view.read(cx).request.herdr_address.clone());
+        let mut visible_pane_tabs = Vec::new();
+        collect_visible_pane_tabs(self.workspace.layout.root(), &mut visible_pane_tabs);
+        let mut visible_herdr_addrs = Vec::new();
+        let mut visible_local_panes = 0usize;
+        for (_, tab_opt) in &visible_pane_tabs {
+            if let Some(tab_id) = tab_opt {
+                if let Some(entry) = self.workspace.tabs.get(tab_id) {
+                    if let Some(addr) = &entry.view.read(cx).request.herdr_address {
+                        if !visible_herdr_addrs.contains(addr) {
+                            visible_herdr_addrs.push(addr.clone());
+                        }
+                    } else {
+                        visible_local_panes += 1;
+                    }
+                }
+            }
+        }
+        let herdr_status_pill: Option<(String, bool, String)> =
+            if visible_herdr_addrs.len() >= 2 {
+                let summary = if visible_herdr_addrs.len() == 2 {
+                    format!(
+                        "Herdr 互通 · {} ↔ {}",
+                        visible_herdr_addrs[0], visible_herdr_addrs[1]
+                    )
+                } else {
+                    format!(
+                        "Herdr 互通 · {} ↔ {} (+{})",
+                        visible_herdr_addrs[0],
+                        visible_herdr_addrs[1],
+                        visible_herdr_addrs.len() - 2
+                    )
+                };
+                let copy = visible_herdr_addrs.join(" ");
+                Some((summary, true, copy))
+            } else if let Some(addr) = active_herdr_addr {
+                if visible_pane_tabs.len() > 1 && visible_local_panes > 0 {
+                    Some((format!("Herdr {addr} · 另侧为本地终端"), false, addr))
+                } else {
+                    Some((format!("Herdr {addr}"), true, addr))
+                }
+            } else {
+                None
+            };
 
         let mut running_agents = 0usize;
         let mut attention_tab: Option<TabId> = None;
@@ -3084,7 +3634,9 @@ impl AppView {
 
         let purple: Hsla = rgb(0xa78bfa).into();
         let amber: Hsla = rgb(0xff9e64).into();
+        let teal: Hsla = rgb(0x14b8a6).into();
         let tab_menu = self.render_tab_context_menu(t, cx);
+        let pane_menu = self.render_pane_menu(t, cx);
         let subagent_drawer = self.render_subagent_drawer(t, cx);
         let timeline_drawer = self.render_timeline_drawer(t, cx);
 
@@ -3204,6 +3756,38 @@ impl AppView {
                                         .text_color(t.green)
                                         .child(icon(Icon::GitBranch, 9.5, t.green))
                                         .child(branch),
+                                )
+                            })
+                            .when_some(herdr_status_pill, |s, (label, linked, copy_text)| {
+                                let pill_color = if linked { teal } else { amber };
+                                s.child(
+                                    div()
+                                        .id("status-herdr-link")
+                                        .h(px(18.))
+                                        .px(px(6.))
+                                        .rounded_full()
+                                        .bg(pill_color.opacity(0.16))
+                                        .border_1()
+                                        .border_color(pill_color.opacity(0.38))
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(4.))
+                                        .cursor_pointer()
+                                        .text_size(px(10.))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(pill_color)
+                                        .hover(move |h| h.bg(pill_color.opacity(0.24)))
+                                        .child(icon(Icon::Link, 9.5, pill_color))
+                                        .child(label)
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            cx.write_to_clipboard(gpui::ClipboardItem::new_string(
+                                                copy_text.clone(),
+                                            ));
+                                            this.message(
+                                                Ok(format!("已复制 Herdr 会话地址：{copy_text}")),
+                                                cx,
+                                            );
+                                        })),
                                 )
                             })
                             .when(active_cwd.is_none(), |s| {
@@ -3540,6 +4124,7 @@ impl AppView {
             })
             .when_some(subagent_drawer, |s, drawer| s.child(drawer))
             .when_some(tab_menu, |s, menu| s.child(menu))
+            .when_some(pane_menu, |s, menu| s.child(menu))
             .into_any_element()
     }
 }
@@ -3560,22 +4145,38 @@ fn display_tab_title(request_title: &str, osc_title: Option<&str>) -> String {
         return request_title.to_string();
     };
     let lower = raw.to_ascii_lowercase();
-    let is_default_shell_title = matches!(
-        lower.as_str(),
-        "windows powershell" | "powershell" | "powershell 7" | "command prompt" | "cmd"
-    ) || lower.ends_with("\\powershell.exe")
-        || lower.ends_with("\\pwsh.exe")
-        || lower.ends_with("\\cmd.exe")
-        || lower.ends_with("\\wsl.exe")
-        || lower.ends_with("\\bash.exe")
+    let is_exec_path = (lower.contains('\\') || lower.contains('/'))
+        && (lower.ends_with(".exe")
+            || lower.ends_with(".cmd")
+            || lower.ends_with(".bat")
+            || lower.ends_with("herdr-core"));
+    let is_default_shell_title = is_exec_path
         || matches!(
             lower.as_str(),
-            "powershell.exe" | "pwsh.exe" | "cmd.exe" | "wsl.exe" | "bash.exe"
+            "windows powershell" | "powershell" | "powershell 7" | "command prompt" | "cmd"
+        )
+        || matches!(
+            lower.as_str(),
+            "powershell.exe" | "pwsh.exe" | "cmd.exe" | "wsl.exe" | "bash.exe" | "herdr-core.exe"
         );
     if is_default_shell_title && !request_title.trim().is_empty() {
         request_title.to_string()
     } else {
         raw.to_string()
+    }
+}
+
+fn collect_visible_pane_tabs(node: &PaneNode, out: &mut Vec<(PaneId, Option<TabId>)>) {
+    match node {
+        PaneNode::Leaf {
+            pane_id,
+            active_tab,
+            ..
+        } => out.push((*pane_id, *active_tab)),
+        PaneNode::Split { first, second, .. } => {
+            collect_visible_pane_tabs(first, out);
+            collect_visible_pane_tabs(second, out);
+        }
     }
 }
 
@@ -3605,6 +4206,13 @@ mod tests {
         assert_eq!(
             display_tab_title("Codex CLI", Some("Windows PowerShell")),
             "Codex CLI"
+        );
+        assert_eq!(
+            display_tab_title(
+                "antigravity · cli-managerv2",
+                Some(r"C:\Users\80470\AppData\Local\Programs\herdr-core\herdr-core.exe"),
+            ),
+            "antigravity · cli-managerv2"
         );
         assert_eq!(
             display_tab_title("Codex CLI", Some("claude · cli-managerv2")),

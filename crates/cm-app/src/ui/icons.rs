@@ -3,13 +3,76 @@
 use super::theme::Theme;
 use cm_core::presets::find_preset;
 use gpui::{
-    AssetSource, BoxShadow, Div, Hsla, Img, SharedString, Svg, div, hsla, img, linear_color_stop,
-    linear_gradient, point, prelude::*, px, rgb, svg,
+    AnyElement, AssetSource, BoxShadow, Div, Hsla, Img, SharedString, Svg, div, hsla, img,
+    linear_color_stop, linear_gradient, point, prelude::*, px, rgb, svg,
 };
 use std::borrow::Cow;
 
 pub(crate) const BRAND_LOGO_PATH: &str = "brand/clideck.png";
 const BRAND_LOGO_PNG: &[u8] = include_bytes!("../../../../assets/clideck-128.png");
+
+const BRAND_PNG_ASSETS: &[(&str, &[u8])] = &[
+    (
+        "brands/claude.png",
+        include_bytes!("../../../../assets/brands/claude.png"),
+    ),
+    (
+        "brands/openai-dark.png",
+        include_bytes!("../../../../assets/brands/openai-dark.png"),
+    ),
+    (
+        "brands/openai-light.png",
+        include_bytes!("../../../../assets/brands/openai-light.png"),
+    ),
+    (
+        "brands/gemini.png",
+        include_bytes!("../../../../assets/brands/gemini.png"),
+    ),
+    (
+        "brands/antigravity.png",
+        include_bytes!("../../../../assets/brands/antigravity.png"),
+    ),
+    (
+        "brands/opencode-dark.png",
+        include_bytes!("../../../../assets/brands/opencode-dark.png"),
+    ),
+    (
+        "brands/opencode-light.png",
+        include_bytes!("../../../../assets/brands/opencode-light.png"),
+    ),
+    (
+        "brands/kimi-dark.png",
+        include_bytes!("../../../../assets/brands/kimi-dark.png"),
+    ),
+    (
+        "brands/kimi-light.png",
+        include_bytes!("../../../../assets/brands/kimi-light.png"),
+    ),
+    (
+        "brands/qwen.png",
+        include_bytes!("../../../../assets/brands/qwen.png"),
+    ),
+    (
+        "brands/copilot-dark.png",
+        include_bytes!("../../../../assets/brands/copilot-dark.png"),
+    ),
+    (
+        "brands/copilot-light.png",
+        include_bytes!("../../../../assets/brands/copilot-light.png"),
+    ),
+    (
+        "brands/grok-dark.png",
+        include_bytes!("../../../../assets/brands/grok-dark.png"),
+    ),
+    (
+        "brands/grok-light.png",
+        include_bytes!("../../../../assets/brands/grok-light.png"),
+    ),
+    (
+        "brands/deepseek.png",
+        include_bytes!("../../../../assets/brands/deepseek.png"),
+    ),
+];
 
 macro_rules! define_icons {
     ($($name:ident, $size:literal, $body:literal;)*) => {
@@ -77,6 +140,7 @@ define_icons! {
     Zap, "24", r##"<path d="M13 2 4 14h7l-1 8 9-12h-7Z" fill="#000000" fill-opacity="0.20"/>"##;
     Merge, "24", r#"<path d="M8 6h8M4 12h16M8 18h8M6 9l-3 3 3 3m12-6 3 3-3 3"/>"#;
     Timeline, "24", r##"<circle cx="6.5" cy="6.5" r="1.75" fill="#000000" fill-opacity="0.24"/><circle cx="6.5" cy="12" r="1.75" fill="#000000" fill-opacity="0.24"/><circle cx="6.5" cy="17.5" r="1.75" fill="#000000" fill-opacity="0.24"/><path d="M6.5 8.25v2m0 3.5v2m5-7.25h8m-8 5.5H18m-6.5 5.5h8"/>"##;
+    MoreHorizontal, "24", r##"<circle cx="6" cy="12" r="1.6" fill="#000000" stroke="none"/><circle cx="12" cy="12" r="1.6" fill="#000000" stroke="none"/><circle cx="18" cy="12" r="1.6" fill="#000000" stroke="none"/>"##;
     WinMinimize, "16", r#"<path d="M3 8.5h10" stroke-width="1.2"/>"#;
     WinMaximize, "16", r#"<path d="M3.5 3.5h9v9h-9Z" stroke-width="1.2"/>"#;
     WinRestore, "16", r#"<path d="M5.5 5.5v-3h8v8h-3m-8-5h8v8h-8Z" stroke-width="1.2"/>"#;
@@ -102,6 +166,9 @@ impl AssetSource for EmbeddedAssets {
         if path == BRAND_LOGO_PATH {
             return Ok(Some(Cow::Borrowed(BRAND_LOGO_PNG)));
         }
+        if let Some((_, bytes)) = BRAND_PNG_ASSETS.iter().find(|(p, _)| *p == path) {
+            return Ok(Some(Cow::Borrowed(bytes)));
+        }
         Ok(Icon::ALL
             .iter()
             .find(|i| i.path() == path)
@@ -115,6 +182,11 @@ impl AssetSource for EmbeddedAssets {
             .collect();
         if BRAND_LOGO_PATH.starts_with(path) {
             items.push(BRAND_LOGO_PATH.into());
+        }
+        for (asset_path, _) in BRAND_PNG_ASSETS {
+            if asset_path.starts_with(path) {
+                items.push((*asset_path).into());
+            }
         }
         Ok(items)
     }
@@ -158,22 +230,16 @@ pub(crate) struct CliBrandStyle {
     pub icon: Icon,
     pub top: Hsla,
     pub bottom: Hsla,
-    pub glyph: Hsla,
-    pub rim: Hsla,
     pub accent: Hsla,
 }
 
-/// Curated, iconic brand color tokens for each AI CLI agent.
-/// OpenAI / Codex intentionally uses its signature pure-white emblem on sculpted obsidian.
+/// Curated brand accent tokens for preview cards, stripes, and fallback SVG glyphs.
 pub(crate) fn cli_brand_style(cli_tool: &str, is_dark: bool) -> CliBrandStyle {
-    let white: Hsla = rgb(0xffffff).into();
     if cli_tool.trim() == "__custom" {
         return CliBrandStyle {
             icon: Icon::Command,
             top: rgb(0x64748b).into(),
             bottom: rgb(0x334155).into(),
-            glyph: white,
-            rim: white.opacity(0.24),
             accent: if is_dark {
                 rgb(0x94a3b8).into()
             } else {
@@ -187,8 +253,6 @@ pub(crate) fn cli_brand_style(cli_tool: &str, is_dark: bool) -> CliBrandStyle {
             icon: icon_mark,
             top: rgb(0xec8962).into(),
             bottom: rgb(0xc45a35).into(),
-            glyph: rgb(0xfffcf9).into(),
-            rim: rgb(0xffc9b3).into(),
             accent: if is_dark {
                 rgb(0xf08c67).into()
             } else {
@@ -199,8 +263,6 @@ pub(crate) fn cli_brand_style(cli_tool: &str, is_dark: bool) -> CliBrandStyle {
             icon: icon_mark,
             top: rgb(0x343b48).into(),
             bottom: rgb(0x141820).into(),
-            glyph: white,
-            rim: white.opacity(if is_dark { 0.44 } else { 0.22 }),
             accent: if is_dark {
                 rgb(0xf8fafc).into()
             } else {
@@ -209,10 +271,8 @@ pub(crate) fn cli_brand_style(cli_tool: &str, is_dark: bool) -> CliBrandStyle {
         },
         Icon::CliGemini => CliBrandStyle {
             icon: icon_mark,
-            top: rgb(0x4f93ff).into(),
-            bottom: rgb(0x6355f6).into(),
-            glyph: white,
-            rim: rgb(0xbcd6ff).into(),
+            top: rgb(0x4285f4).into(),
+            bottom: rgb(0x34a853).into(),
             accent: if is_dark {
                 rgb(0x73adff).into()
             } else {
@@ -221,34 +281,28 @@ pub(crate) fn cli_brand_style(cli_tool: &str, is_dark: bool) -> CliBrandStyle {
         },
         Icon::CliAgy => CliBrandStyle {
             icon: icon_mark,
-            top: rgb(0x38bdf8).into(),
-            bottom: rgb(0x4f46e5).into(),
-            glyph: white,
-            rim: rgb(0xbae6fd).into(),
+            top: rgb(0x4285f4).into(),
+            bottom: rgb(0x34a853).into(),
             accent: if is_dark {
-                rgb(0x38bdf8).into()
+                rgb(0x60a5fa).into()
             } else {
-                rgb(0x0284c7).into()
+                rgb(0x2563eb).into()
             },
         },
         Icon::CliOpencode => CliBrandStyle {
             icon: icon_mark,
             top: rgb(0x475569).into(),
             bottom: rgb(0x1e293b).into(),
-            glyph: rgb(0xf8fafc).into(),
-            rim: white.opacity(0.24),
             accent: if is_dark {
-                rgb(0xcbd5e1).into()
+                rgb(0xe2e8f0).into()
             } else {
-                rgb(0x334155).into()
+                rgb(0x1e293b).into()
             },
         },
         Icon::CliKimi => CliBrandStyle {
             icon: icon_mark,
             top: rgb(0x38bdf8).into(),
-            bottom: rgb(0x1d4ed8).into(),
-            glyph: white,
-            rim: rgb(0xbae6fd).into(),
+            bottom: rgb(0x2563eb).into(),
             accent: if is_dark {
                 rgb(0x60a5fa).into()
             } else {
@@ -257,22 +311,18 @@ pub(crate) fn cli_brand_style(cli_tool: &str, is_dark: bool) -> CliBrandStyle {
         },
         Icon::CliQwen => CliBrandStyle {
             icon: icon_mark,
-            top: rgb(0x9470ff).into(),
-            bottom: rgb(0x5b3ce6).into(),
-            glyph: white,
-            rim: rgb(0xd8ccff).into(),
+            top: rgb(0x3b82f6).into(),
+            bottom: rgb(0x4f46e5).into(),
             accent: if is_dark {
-                rgb(0xa78bfa).into()
+                rgb(0x60a5fa).into()
             } else {
-                rgb(0x6d28d9).into()
+                rgb(0x2563eb).into()
             },
         },
         Icon::CliPi => CliBrandStyle {
             icon: icon_mark,
             top: rgb(0xfbbf24).into(),
             bottom: rgb(0xd97706).into(),
-            glyph: white,
-            rim: rgb(0xfef08a).into(),
             accent: if is_dark {
                 rgb(0xfbbf24).into()
             } else {
@@ -281,22 +331,18 @@ pub(crate) fn cli_brand_style(cli_tool: &str, is_dark: bool) -> CliBrandStyle {
         },
         Icon::CliCopilot => CliBrandStyle {
             icon: icon_mark,
-            top: rgb(0x7c6cf6).into(),
-            bottom: rgb(0x0284c7).into(),
-            glyph: white,
-            rim: rgb(0xc7d2fe).into(),
+            top: rgb(0x94a3b8).into(),
+            bottom: rgb(0x475569).into(),
             accent: if is_dark {
-                rgb(0x818cf8).into()
+                rgb(0xe2e8f0).into()
             } else {
-                rgb(0x4f46e5).into()
+                rgb(0x1e293b).into()
             },
         },
         Icon::CliGrok => CliBrandStyle {
             icon: icon_mark,
             top: rgb(0x32353d).into(),
             bottom: rgb(0x0b0c10).into(),
-            glyph: white,
-            rim: white.opacity(if is_dark { 0.28 } else { 0.16 }),
             accent: if is_dark {
                 rgb(0xf1f5f9).into()
             } else {
@@ -307,8 +353,6 @@ pub(crate) fn cli_brand_style(cli_tool: &str, is_dark: bool) -> CliBrandStyle {
             icon: icon_mark,
             top: rgb(0x5e7eff).into(),
             bottom: rgb(0x324fd9).into(),
-            glyph: white,
-            rim: rgb(0xc7d6ff).into(),
             accent: if is_dark {
                 rgb(0x6e8bff).into()
             } else {
@@ -319,8 +363,6 @@ pub(crate) fn cli_brand_style(cli_tool: &str, is_dark: bool) -> CliBrandStyle {
             icon: icon_mark,
             top: rgb(0x22c58b).into(),
             bottom: rgb(0x0b8d63).into(),
-            glyph: white,
-            rim: rgb(0xa7f3d0).into(),
             accent: if is_dark {
                 rgb(0x34d399).into()
             } else {
@@ -330,11 +372,84 @@ pub(crate) fn cli_brand_style(cli_tool: &str, is_dark: bool) -> CliBrandStyle {
     }
 }
 
-/// Sculpted 3D enamel squircle brand badge with subtle gradient, top specular sheen, and drop shadow.
-pub(crate) fn cli_brand_badge(cli_tool: &str, size: f32, t: Theme) -> Div {
+fn brand_png_path(cli_tool: &str, is_dark: bool) -> Option<&'static str> {
+    if cli_tool.trim() == "__custom" {
+        return None;
+    }
+    match cli_icon_for(cli_tool) {
+        Icon::CliClaude => Some("brands/claude.png"),
+        Icon::CliCodex => Some(if is_dark {
+            "brands/openai-dark.png"
+        } else {
+            "brands/openai-light.png"
+        }),
+        Icon::CliGemini => Some("brands/gemini.png"),
+        Icon::CliAgy => Some("brands/antigravity.png"),
+        Icon::CliOpencode => Some(if is_dark {
+            "brands/opencode-dark.png"
+        } else {
+            "brands/opencode-light.png"
+        }),
+        Icon::CliKimi => Some(if is_dark {
+            "brands/kimi-dark.png"
+        } else {
+            "brands/kimi-light.png"
+        }),
+        Icon::CliQwen => Some("brands/qwen.png"),
+        Icon::CliCopilot => Some(if is_dark {
+            "brands/copilot-dark.png"
+        } else {
+            "brands/copilot-light.png"
+        }),
+        Icon::CliGrok => Some(if is_dark {
+            "brands/grok-dark.png"
+        } else {
+            "brands/grok-light.png"
+        }),
+        Icon::CliDeepseek => Some("brands/deepseek.png"),
+        _ => None,
+    }
+}
+
+/// Pure, authentic full-color official vendor logo (no artificial colored box).
+pub(crate) fn cli_brand_logo(cli_tool: &str, size: f32, t: Theme) -> AnyElement {
+    if let Some(path) = brand_png_path(cli_tool, t.is_dark) {
+        return img(path)
+            .w(px(size))
+            .h(px(size))
+            .flex_shrink_0()
+            .into_any_element();
+    }
     let style = cli_brand_style(cli_tool, t.is_dark);
-    let radius = (size * 0.29).clamp(4.2, 9.0);
-    let glyph_size = (size * 0.70).max(11.0);
+    let mark = if cli_tool.trim() == "__custom" {
+        Icon::Command
+    } else if style.icon == Icon::CliPi {
+        Icon::CliPi
+    } else {
+        Icon::Terminal
+    };
+    icon(mark, size, style.accent).into_any_element()
+}
+
+/// Neutral sculpted 3D glass tile housing the authentic full-color official vendor logo.
+pub(crate) fn cli_brand_badge(cli_tool: &str, size: f32, t: Theme) -> Div {
+    let radius = (size * 0.28).clamp(4.5, 9.5);
+    let logo_size = (size * 0.72).max(12.0);
+    let (tile_top, tile_bottom, rim, sheen): (Hsla, Hsla, Hsla, Hsla) = if t.is_dark {
+        (
+            rgb(0x1f2530).into(),
+            rgb(0x13171f).into(),
+            hsla(0., 0., 1., 0.14),
+            hsla(0., 0., 1., 0.08),
+        )
+    } else {
+        (
+            rgb(0xffffff).into(),
+            rgb(0xf1f5f9).into(),
+            hsla(0.6, 0.2, 0.15, 0.12),
+            hsla(0., 0., 1., 0.55),
+        )
+    };
     div()
         .relative()
         .w(px(size))
@@ -343,36 +458,35 @@ pub(crate) fn cli_brand_badge(cli_tool: &str, size: f32, t: Theme) -> Div {
         .rounded(px(radius))
         .overflow_hidden()
         .border_1()
-        .border_color(style.rim.opacity(0.46))
+        .border_color(rim)
         .bg(linear_gradient(
             180.,
-            linear_color_stop(style.top, 0.),
-            linear_color_stop(style.bottom, 1.),
+            linear_color_stop(tile_top, 0.),
+            linear_color_stop(tile_bottom, 1.),
         ))
         .shadow(vec![BoxShadow {
-            color: hsla(0., 0., 0., if t.is_dark { 0.36 } else { 0.16 }),
+            color: hsla(0., 0., 0., if t.is_dark { 0.34 } else { 0.10 }),
             offset: point(px(0.), px(1.5)),
-            blur_radius: px(3.5),
+            blur_radius: px(4.0),
             spread_radius: px(0.),
         }])
         .flex()
         .items_center()
         .justify_center()
-        // Subtle top-half glass sheen for tactile dimensional lift.
         .child(
             div()
                 .absolute()
                 .top_0()
                 .left_0()
                 .right_0()
-                .h(px((size * 0.46).max(6.)))
+                .h(px((size * 0.45).max(6.)))
                 .bg(linear_gradient(
                     180.,
-                    linear_color_stop(hsla(0., 0., 1., 0.22), 0.),
+                    linear_color_stop(sheen, 0.),
                     linear_color_stop(hsla(0., 0., 1., 0.0), 1.),
                 )),
         )
-        .child(icon(style.icon, glyph_size, style.glyph))
+        .child(cli_brand_logo(cli_tool, logo_size, t))
 }
 
 #[cfg(test)]
@@ -392,6 +506,10 @@ mod tests {
         }
         let png = assets.load(BRAND_LOGO_PATH).unwrap().unwrap();
         assert!(png.starts_with(b"\x89PNG\r\n\x1a\n"));
+        for (asset_path, _) in BRAND_PNG_ASSETS {
+            let bytes = assets.load(asset_path).unwrap().unwrap();
+            assert!(bytes.starts_with(b"\x89PNG\r\n\x1a\n"), "{asset_path}");
+        }
         assert!(assets.load("icons/missing.svg").unwrap().is_none());
     }
     #[test]
@@ -403,6 +521,9 @@ mod tests {
         }
         assert_eq!(cli_icon_for(r"C:\tools\codex.cmd"), Icon::CliCodex);
         assert_eq!(cli_icon_for("deepseek-harness"), Icon::CliDeepseek);
+        assert_eq!(cli_icon_for("antigravity"), Icon::CliAgy);
+        assert_eq!(cli_icon_for("claude-code"), Icon::CliClaude);
+        assert_eq!(cli_icon_for("gemini-cli"), Icon::CliGemini);
         assert_eq!(cli_icon_for("unknown-tool"), Icon::CliShell);
     }
 }

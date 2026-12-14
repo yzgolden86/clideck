@@ -116,9 +116,15 @@ pub fn find_preset(cli_tool: &str) -> Option<&'static CliPreset> {
             break;
         }
     }
-    if normalized == "deepseek-harness" {
-        normalized = "dsh-tui";
-    }
+    normalized = match normalized {
+        "deepseek-harness" | "deepseek" => "dsh-tui",
+        "antigravity" | "antigravity-cli" => "agy",
+        "claude-code" => "claude",
+        "codex-cli" => "codex",
+        "gemini-cli" => "gemini",
+        "github-copilot" | "copilot-cli" => "copilot",
+        other => other,
+    };
     if normalized.is_empty() {
         return None;
     }

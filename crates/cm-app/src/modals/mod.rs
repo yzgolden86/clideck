@@ -330,7 +330,7 @@ impl AppView {
                                     let value = value.clone();
                                     let active = index == dropdown.index;
                                     let leading = if is_cli {
-                                        cli_brand_badge(&value, 22., t).into_any_element()
+                                        cli_brand_badge(&value, 25., t).into_any_element()
                                     } else {
                                         let (mark, tint) = match target {
                                             SelectTarget::ProjectGroup

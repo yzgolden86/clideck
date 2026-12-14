@@ -95,6 +95,10 @@ pub(crate) struct AppView {
     pub sidebar_hidden: bool,
     pub resizing: bool,
     pub resize_start: f32,
+    pub herdr_panel_height: f32,
+    pub herdr_resizing: bool,
+    pub herdr_resize_start_y: f32,
+    pub herdr_resize_start_h: f32,
     pub workspace: WorkspaceHost,
     pub form_subscriptions: Vec<Subscription>,
     _subscriptions: Vec<Subscription>,
@@ -218,6 +222,10 @@ impl AppView {
             sidebar_hidden: false,
             resizing: false,
             resize_start: 0.,
+            herdr_panel_height: crate::sidebar::HERDR_PANEL_DEFAULT_H,
+            herdr_resizing: false,
+            herdr_resize_start_y: 0.,
+            herdr_resize_start_h: crate::sidebar::HERDR_PANEL_DEFAULT_H,
             workspace: WorkspaceHost::default(),
             form_subscriptions: Vec::new(),
             _subscriptions: subscriptions,
@@ -843,7 +851,7 @@ impl Render for AppView {
         }
         let t = self.t();
         let titlebar = self.render_titlebar(window, cx);
-        let sidebar = self.render_sidebar(cx);
+        let sidebar = self.render_sidebar(window, cx);
         let workspace = self.render_workspace(window, cx);
         let modal = self.render_modal(window, cx);
         let menu = self.render_context_menu(cx);
@@ -883,11 +891,20 @@ impl Render for AppView {
             .on_action(cx.listener(Self::workspace_zoom_in))
             .on_action(cx.listener(Self::workspace_zoom_out))
             .on_action(cx.listener(Self::workspace_zoom_reset))
-            .on_mouse_move(cx.listener(|this, event: &gpui::MouseMoveEvent, _, cx| {
+            .on_mouse_move(cx.listener(|this, event: &gpui::MouseMoveEvent, window, cx| {
                 this.drag_workspace_split(event.position, cx);
                 if this.resizing {
                     let width = f32::from(event.position.x) - this.resize_start;
                     this.state.settings.sidebar_width = width.clamp(220., 420.);
+                    cx.notify();
+                }
+                if this.herdr_resizing {
+                    let (min_h, max_h) = crate::sidebar::herdr_panel_bounds(f32::from(
+                        window.viewport_size().height,
+                    ));
+                    let delta = this.herdr_resize_start_y - f32::from(event.position.y);
+                    this.herdr_panel_height =
+                        (this.herdr_resize_start_h + delta).clamp(min_h, max_h);
                     cx.notify();
                 }
             }))
@@ -895,6 +912,10 @@ impl Render for AppView {
                 gpui::MouseButton::Left,
                 cx.listener(|this, _, _, cx| {
                     this.finish_workspace_drag();
+                    if this.herdr_resizing {
+                        this.herdr_resizing = false;
+                        cx.notify();
+                    }
                     if this.resizing {
                         this.resizing = false;
                         let result = this
