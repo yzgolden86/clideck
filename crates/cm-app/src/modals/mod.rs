@@ -222,7 +222,8 @@ impl AppView {
                                         div()
                                             .flex_1()
                                             .min_w_0()
-                                            .text_ellipsis()
+                                            .overflow_hidden()
+                                            .whitespace_nowrap()
                                             .child(label.clone()),
                                     )
                                     .when(active, |s| s.child(icon(Icon::Check, 12., t.accent)))

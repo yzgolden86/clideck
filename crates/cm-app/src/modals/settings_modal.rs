@@ -281,17 +281,21 @@ impl AppView {
                             .gap(px(1.))
                             .child(
                                 div()
+                                    .min_w_0()
                                     .text_size(px(11.5))
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(if active { t.accent } else { t.text })
-                                    .text_ellipsis()
+                                    .overflow_hidden()
+                                    .whitespace_nowrap()
                                     .child(spec.label),
                             )
                             .child(
                                 div()
+                                    .min_w_0()
                                     .text_size(px(9.5))
                                     .text_color(t.muted)
-                                    .text_ellipsis()
+                                    .overflow_hidden()
+                                    .whitespace_nowrap()
                                     .child(spec.description),
                             ),
                     )
@@ -1684,7 +1688,7 @@ impl AppView {
                                             .bg(t.accent_soft)
                                             .text_size(px(10.))
                                             .text_color(t.accent)
-                                            .child("v0.1.0"),
+                                            .child(format!("v{}", crate::updater::CURRENT_VERSION)),
                                     ),
                             )
                             .child(

@@ -235,8 +235,30 @@ fn paths_for_locations(
     local: Option<&Path>,
 ) -> Vec<PathBuf> {
     let mut paths = Vec::new();
+    // Respect CLI-Manager's customDataDir configured in data-root.json first.
+    for directory in [local, roaming].into_iter().flatten() {
+        let root_cfg = directory.join("com.cli-manager.app/data-root.json");
+        if let Ok(raw) = fs::read_to_string(&root_cfg) {
+            if let Ok(json) = serde_json::from_str::<serde_json::Value>(&raw) {
+                if let Some(custom) = json
+                    .get("customDataDir")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    let candidate = PathBuf::from(custom).join("cli-manager.db");
+                    if !paths.contains(&candidate) {
+                        paths.push(candidate);
+                    }
+                }
+            }
+        }
+    }
     if let Some(directory) = home {
-        paths.push(directory.join(".cli-manager/cli-manager.db"));
+        let path = directory.join(".cli-manager/cli-manager.db");
+        if !paths.contains(&path) {
+            paths.push(path);
+        }
     }
     for directory in [roaming, local].into_iter().flatten() {
         let path = directory.join("com.cli-manager.app/cli-manager.db");
@@ -339,6 +361,17 @@ mod tests {
             paths_for_locations(None, Some(&roaming), Some(&roaming)).len(),
             1
         );
+
+        let custom_dir = directory.path().join("custom-cli-manager");
+        let cfg_dir = local.join("com.cli-manager.app");
+        std::fs::create_dir_all(&cfg_dir).unwrap();
+        std::fs::write(
+            cfg_dir.join("data-root.json"),
+            serde_json::json!({ "customDataDir": custom_dir }).to_string(),
+        )
+        .unwrap();
+        let discovered = paths_for_locations(Some(&home), Some(&roaming), Some(&local));
+        assert_eq!(discovered[0], custom_dir.join("cli-manager.db"));
     }
 
     #[test]

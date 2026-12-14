@@ -1380,7 +1380,14 @@ impl Render for TerminalView {
                         .border_color(t.border_subtle)
                         .text_size(px(10.))
                         .text_color(t.muted)
-                        .child(div().flex_1().min_w_0().text_ellipsis().child(status))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .overflow_hidden()
+                                .whitespace_nowrap()
+                                .child(status),
+                        )
                         .child(
                             icon_button("restart-exited", Icon::RotateCw, "重新启动", t).on_click(
                                 cx.listener(|_, _, _, cx| {

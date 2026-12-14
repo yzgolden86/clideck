@@ -185,7 +185,8 @@ pub(crate) fn select(
                 .flex_1()
                 .min_w_0()
                 .text_left()
-                .text_ellipsis()
+                .overflow_hidden()
+                .whitespace_nowrap()
                 .child(label.into()),
         )
         .child(icon(Icon::ChevronDown, 12., t.muted))

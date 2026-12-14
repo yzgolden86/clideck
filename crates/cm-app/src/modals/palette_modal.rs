@@ -130,7 +130,8 @@ impl AppView {
                     .child(
                         div()
                             .min_w_0()
-                            .text_ellipsis()
+                            .overflow_hidden()
+                            .whitespace_nowrap()
                             .text_size(px(12.5))
                             .when(selected, |s| s.font_weight(FontWeight::MEDIUM))
                             .child(entry.title),
@@ -146,7 +147,8 @@ impl AppView {
                                 .bg(t.surface_hover)
                                 .text_size(px(9.5))
                                 .text_color(t.muted)
-                                .text_ellipsis()
+                                .overflow_hidden()
+                                .whitespace_nowrap()
                                 .child(entry.group),
                         )
                     })

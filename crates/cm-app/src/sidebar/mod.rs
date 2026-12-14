@@ -486,7 +486,8 @@ impl AppView {
                                 div()
                                     .flex_1()
                                     .min_w_0()
-                                    .text_ellipsis()
+                                    .overflow_hidden()
+                                    .whitespace_nowrap()
                                     .text_size(px(12.))
                                     .font_weight(FontWeight::MEDIUM)
                                     .text_color(t.text)
@@ -615,10 +616,11 @@ impl AppView {
                                 div()
                                     .flex_1()
                                     .min_w_0()
+                                    .overflow_hidden()
+                                    .whitespace_nowrap()
                                     .text_size(px(12.5))
                                     .when(selected, |s| s.font_weight(FontWeight::MEDIUM))
                                     .text_color(if selected { t.text } else { t.text_secondary })
-                                    .text_ellipsis()
                                     .child(project.name),
                             )
                             .child(
@@ -644,7 +646,8 @@ impl AppView {
                                                 .child(
                                                     div()
                                                         .min_w_0()
-                                                        .text_ellipsis()
+                                                        .overflow_hidden()
+                                                        .whitespace_nowrap()
                                                         .child(branch),
                                                 ),
                                         )

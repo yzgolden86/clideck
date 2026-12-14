@@ -1137,8 +1137,9 @@ impl AppView {
                                 div()
                                     .flex_1()
                                     .min_w_0()
+                                    .overflow_hidden()
+                                    .whitespace_nowrap()
                                     .text_size(px(11.5))
-                                    .text_ellipsis()
                                     .child(title),
                             )
                             .when(active_subs > 0 && !compact, |s| {
@@ -1861,17 +1862,21 @@ impl AppView {
                                         .flex_col()
                                         .child(
                                             div()
+                                                .min_w_0()
+                                                .overflow_hidden()
+                                                .whitespace_nowrap()
                                                 .text_size(px(11.5))
                                                 .font_weight(FontWeight::MEDIUM)
                                                 .text_color(t.text)
-                                                .text_ellipsis()
                                                 .child(sub.label),
                                         )
                                         .child(
                                             div()
+                                                .min_w_0()
+                                                .overflow_hidden()
+                                                .whitespace_nowrap()
                                                 .text_size(px(10.))
                                                 .text_color(t.muted)
-                                                .text_ellipsis()
                                                 .child(sub.detail),
                                         ),
                                 )
@@ -2119,17 +2124,21 @@ impl AppView {
                                         )
                                         .child(
                                             div()
+                                                .min_w_0()
+                                                .overflow_hidden()
+                                                .whitespace_nowrap()
                                                 .text_size(px(11.5))
                                                 .text_color(t.text)
-                                                .text_ellipsis()
                                                 .child(ev.title),
                                         )
                                         .when(!ev.detail.is_empty(), |s| {
                                             s.child(
                                                 div()
+                                                    .min_w_0()
+                                                    .overflow_hidden()
+                                                    .whitespace_nowrap()
                                                     .text_size(px(10.))
                                                     .text_color(t.muted)
-                                                    .text_ellipsis()
                                                     .child(ev.detail),
                                             )
                                         }),
@@ -2412,7 +2421,8 @@ impl AppView {
                                         .child(
                                             div()
                                                 .min_w_0()
-                                                .text_ellipsis()
+                                                .overflow_hidden()
+                                                .whitespace_nowrap()
                                                 .child(display),
                                         )
                                         .on_click(cx.listener(move |this, _, _, cx| {
@@ -2692,10 +2702,11 @@ impl AppView {
                         .child(
                             div()
                                 .min_w_0()
+                                .overflow_hidden()
+                                .whitespace_nowrap()
                                 .text_size(px(11.5))
                                 .font_weight(FontWeight::MEDIUM)
                                 .text_color(t.text)
-                                .text_ellipsis()
                                 .child(message),
                         )
                         .child(icon(Icon::X, 11., t.muted)),
