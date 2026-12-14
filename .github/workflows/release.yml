@@ -1,0 +1,187 @@
+name: Release Windows Installer
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build-and-release:
+    name: Build & Package Windows x64
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: pwsh
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Resolve and validate version
+        id: meta
+        run: |
+          $cargo = Get-Content -Raw Cargo.toml
+          if ($cargo -notmatch '(?m)^version\s*=\s*"([^"]+)"') {
+            throw "Could not find workspace version in Cargo.toml"
+          }
+          $cargoVersion = $Matches[1]
+
+          if ("${{ github.ref }}" -like "refs/tags/v*") {
+            $tag = "${{ github.ref_name }}"
+            $tagVersion = $tag.TrimStart('v', 'V')
+            if ($tagVersion -ne $cargoVersion) {
+              throw "Tag version ($tagVersion) does not match Cargo.toml workspace version ($cargoVersion). Please bump Cargo.toml before tagging so the in-app updater stays in sync."
+            }
+            $isRelease = "true"
+          } else {
+            $tag = "v$cargoVersion"
+            $isRelease = "false"
+          }
+
+          "version=$cargoVersion" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "tag=$tag" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "is_release=$isRelease" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          Write-Host "Resolved version=$cargoVersion tag=$tag is_release=$isRelease"
+
+      - name: Setup Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: Run workspace tests
+        run: cargo test --workspace
+
+      - name: Build release binary
+        run: cargo build --release -p cm-app
+
+      - name: Sign release binary (optional)
+        env:
+          WINDOWS_SIGN_PFX_BASE64: ${{ secrets.WINDOWS_SIGN_PFX_BASE64 }}
+          WINDOWS_SIGN_PASSWORD: ${{ secrets.WINDOWS_SIGN_PASSWORD }}
+        run: |
+          # Optional code signing hook:
+          # Configure repository secrets WINDOWS_SIGN_PFX_BASE64 + WINDOWS_SIGN_PASSWORD,
+          # or replace this step with Azure Trusted Signing (azure/trusted-signing-action) / SignPath.
+          if (-not $env:WINDOWS_SIGN_PFX_BASE64) {
+            Write-Host "No code signing certificate configured; skipping binary signing."
+            exit 0
+          }
+          $signtool = Get-ChildItem "C:\Program Files (x86)\Windows Kits\10\bin\*\x64\signtool.exe" |
+            Sort-Object FullName -Descending | Select-Object -First 1
+          if (-not $signtool) { throw "signtool.exe not found on runner" }
+          $pfx = Join-Path $env:RUNNER_TEMP "codesign.pfx"
+          [IO.File]::WriteAllBytes($pfx, [Convert]::FromBase64String($env:WINDOWS_SIGN_PFX_BASE64))
+          try {
+            & $signtool.FullName sign /fd SHA256 /f $pfx /p $env:WINDOWS_SIGN_PASSWORD `
+              /tr http://timestamp.digicert.com /td SHA256 target\release\clideck.exe
+            if ($LASTEXITCODE -ne 0) { throw "signtool failed for clideck.exe" }
+          } finally {
+            Remove-Item $pfx -Force -ErrorAction SilentlyContinue
+          }
+
+      - name: Build Windows installer (Inno Setup)
+        run: |
+          $version = "${{ steps.meta.outputs.version }}"
+          $candidates = @(
+            (Get-Command iscc -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Source),
+            "C:\Program Files (x86)\Inno Setup 7\ISCC.exe",
+            "C:\Program Files\Inno Setup 7\ISCC.exe",
+            "C:\Program Files (x86)\Inno Setup 6\ISCC.exe",
+            "C:\Program Files\Inno Setup 6\ISCC.exe"
+          ) | Where-Object { $_ -and (Test-Path $_) }
+
+          $iscc = $candidates | Select-Object -First 1
+          if (-not $iscc) {
+            choco install innosetup -y --no-progress
+            $iscc = @(
+              "C:\Program Files (x86)\Inno Setup 7\ISCC.exe",
+              "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
+            ) | Where-Object { Test-Path $_ } | Select-Object -First 1
+          }
+          if (-not $iscc) { throw "ISCC.exe (Inno Setup) not found" }
+
+          Write-Host "Using Inno Setup compiler: $iscc"
+          & $iscc "/DMyAppVersion=$version" installer\clideck.iss
+          if ($LASTEXITCODE -ne 0) { throw "Inno Setup build failed" }
+
+          $installer = "target\installer\CliDeck-Setup-$version-x64.exe"
+          if (-not (Test-Path $installer)) { throw "Expected installer not found: $installer" }
+          Get-Item $installer | Select-Object Name, @{N='SizeMB';E={[math]::Round($_.Length/1MB,2)}}
+
+      - name: Sign Windows installer (optional)
+        env:
+          WINDOWS_SIGN_PFX_BASE64: ${{ secrets.WINDOWS_SIGN_PFX_BASE64 }}
+          WINDOWS_SIGN_PASSWORD: ${{ secrets.WINDOWS_SIGN_PASSWORD }}
+        run: |
+          if (-not $env:WINDOWS_SIGN_PFX_BASE64) {
+            Write-Host "No code signing certificate configured; skipping installer signing."
+            exit 0
+          }
+          $version = "${{ steps.meta.outputs.version }}"
+          $installer = "target\installer\CliDeck-Setup-$version-x64.exe"
+          $signtool = Get-ChildItem "C:\Program Files (x86)\Windows Kits\10\bin\*\x64\signtool.exe" |
+            Sort-Object FullName -Descending | Select-Object -First 1
+          if (-not $signtool) { throw "signtool.exe not found on runner" }
+          $pfx = Join-Path $env:RUNNER_TEMP "codesign.pfx"
+          [IO.File]::WriteAllBytes($pfx, [Convert]::FromBase64String($env:WINDOWS_SIGN_PFX_BASE64))
+          try {
+            & $signtool.FullName sign /fd SHA256 /f $pfx /p $env:WINDOWS_SIGN_PASSWORD `
+              /tr http://timestamp.digicert.com /td SHA256 $installer
+            if ($LASTEXITCODE -ne 0) { throw "signtool failed for installer" }
+          } finally {
+            Remove-Item $pfx -Force -ErrorAction SilentlyContinue
+          }
+
+      - name: Generate SHA256 checksums
+        run: |
+          $version = "${{ steps.meta.outputs.version }}"
+          $installer = Get-Item "target\installer\CliDeck-Setup-$version-x64.exe"
+          $hash = (Get-FileHash -Path $installer.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$hash  $($installer.Name)" | Set-Content -Path "target\installer\SHA256SUMS.txt" -Encoding utf8
+          Get-Content "target\installer\SHA256SUMS.txt"
+
+      - name: Upload installer build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: CliDeck-${{ steps.meta.outputs.version }}-windows-x64
+          path: |
+            target/installer/CliDeck-Setup-${{ steps.meta.outputs.version }}-x64.exe
+            target/installer/SHA256SUMS.txt
+          retention-days: 14
+
+      - name: Publish GitHub Release
+        if: steps.meta.outputs.is_release == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $version = "${{ steps.meta.outputs.version }}"
+          $tag = "${{ steps.meta.outputs.tag }}"
+          $installer = "target\installer\CliDeck-Setup-$version-x64.exe"
+          $sums = "target\installer\SHA256SUMS.txt"
+
+          $header = @(
+            "### 安装与升级说明"
+            "- 下载下方 **`CliDeck-Setup-$version-x64.exe`** 双击即可安装或覆盖升级（无需管理员权限）。"
+            "- 已安装旧版本的用户可直接在 CliDeck 客户端内点击新版本提示或进入 **设置 → 备份与关于 → 检查更新** 一键下载更新。"
+            "- 若首次安装遇到 Windows SmartScreen 提示（因开源构建未附带商业签名证书），点击 **更多信息 → 仍要运行** 即可，安装完成后日常启动不会再次弹窗。"
+          ) -join "`n"
+
+          gh release view $tag *> $null
+          if ($LASTEXITCODE -eq 0) {
+            gh release upload $tag $installer $sums --clobber
+          } else {
+            gh release create $tag $installer $sums `
+              --title "CliDeck $tag" `
+              --notes $header `
+              --generate-notes
+          }
+          if ($LASTEXITCODE -ne 0) { throw "Failed to publish GitHub Release $tag" }
