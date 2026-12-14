@@ -41,6 +41,7 @@ pub struct AppSettings {
     pub bg_fit: String,
     pub enable_agent_hooks: bool,
     pub copy_on_select: bool,
+    pub right_click_action: String,
     pub ui_font_family: String,
     pub sidebar_width: f32,
     pub show_git_branch: bool,
@@ -67,6 +68,7 @@ impl Default for AppSettings {
             bg_fit: "cover".into(),
             enable_agent_hooks: true,
             copy_on_select: true,
+            right_click_action: "menu".into(),
             ui_font_family: "Microsoft YaHei UI".into(),
             sidebar_width: 260.0,
             show_git_branch: true,
@@ -171,6 +173,14 @@ impl AppSettings {
         if !matches!(self.bg_fit.as_str(), "cover" | "contain") {
             return Err(CoreError::InvalidInput(
                 "bg_fit must be cover or contain".into(),
+            ));
+        }
+        if !matches!(
+            self.right_click_action.as_str(),
+            "menu" | "smart" | "paste"
+        ) {
+            return Err(CoreError::InvalidInput(
+                "right_click_action must be menu, smart, or paste".into(),
             ));
         }
         if !self.terminal_line_height.is_finite()

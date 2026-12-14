@@ -337,13 +337,13 @@ impl AppView {
 
         let (page_title, page_desc, page_body) = match f.tab {
             SettingsTab::Appearance => (
-                "外观与主题",
-                "16 套精选深浅界面主题与系统字体，点击即可全局实时预览",
+                "外观与壁纸",
+                "16 套精选深浅主题、界面字体与自定义 GPU 背景壁纸，实时预览",
                 self.render_tab_appearance(f, t, cx),
             ),
             SettingsTab::Terminal => (
                 "终端设置",
-                "配置默认启动方式、Shell、12 套 ANSI 配色方案、排印光标与自定义壁纸",
+                "配置默认启动方式、Shell、鼠标右键与剪贴板交互、12 套 ANSI 配色与排印光标",
                 self.render_tab_terminal(f, t, cx),
             ),
             SettingsTab::Workspace => (
@@ -359,7 +359,7 @@ impl AppView {
         };
 
         let nav_items: &[(&str, SettingsTab, &str, Icon, u32)] = &[
-            ("视觉与终端", SettingsTab::Appearance, "外观与主题", Icon::Palette, 0xa855f7),
+            ("视觉与终端", SettingsTab::Appearance, "外观与壁纸", Icon::Palette, 0xa855f7),
             ("视觉与终端", SettingsTab::Terminal, "终端设置", Icon::Terminal, 0x3dd68c),
             ("工作流", SettingsTab::Workspace, "工作区与智能体", Icon::Bot, 0x60a5fa),
             ("数据与信息", SettingsTab::BackupAbout, "备份与关于", Icon::Database, 0xf59e0b),
@@ -782,6 +782,7 @@ impl AppView {
                 ),
                 t,
             ))
+            .child(self.render_wallpaper_section(f, t, cx))
             .into_any_element()
     }
 
@@ -948,6 +949,59 @@ impl AppView {
                             )),
                         ),
                         false,
+                        t,
+                    )),
+                t,
+            ))
+            .child(settings_section(
+                "鼠标与剪贴板交互",
+                div()
+                    .flex()
+                    .flex_col()
+                    .child(settings_row(
+                        "终端右键行为",
+                        "弹出菜单支持复制/粘贴/全选/查找/分屏等；智能或粘贴模式下按 Shift+右键 仍可呼出菜单",
+                        div()
+                            .flex()
+                            .p(px(2.))
+                            .gap(px(2.))
+                            .rounded(px(8.))
+                            .bg(t.input_bg)
+                            .border_1()
+                            .border_color(t.border_subtle)
+                            .children(
+                                [
+                                    ("menu", "弹出菜单"),
+                                    ("smart", "智能复制/粘贴"),
+                                    ("paste", "直接粘贴"),
+                                ]
+                                .into_iter()
+                                .map(|(val, label)| {
+                                    let active = f.settings.right_click_action == val;
+                                    button(
+                                        format!("right-click-{val}"),
+                                        label,
+                                        ButtonStyle::Ghost,
+                                        t,
+                                    )
+                                    .h(px(26.))
+                                    .px(px(10.))
+                                    .rounded(px(6.))
+                                    .text_size(px(11.5))
+                                    .when(active, |s| {
+                                        s.bg(t.surface)
+                                            .border_color(t.border)
+                                            .text_color(t.text)
+                                    })
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        if let Some(Modal::Settings(form)) = &mut this.modal {
+                                            form.settings.right_click_action = val.into();
+                                        }
+                                        cx.notify();
+                                    }))
+                                }),
+                            ),
+                        true,
                         t,
                     ))
                     .child(settings_row(
@@ -1220,7 +1274,6 @@ impl AppView {
                     ),
                 t,
             ))
-            .child(self.render_wallpaper_section(f, t, cx))
             .into_any_element()
     }
 
@@ -1258,7 +1311,7 @@ impl AppView {
         };
 
         settings_section(
-            "终端背景壁纸",
+            "自定义背景壁纸",
             div()
                 .flex()
                 .flex_col()

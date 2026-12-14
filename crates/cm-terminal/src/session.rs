@@ -463,6 +463,21 @@ impl TerminalSession {
             Point::new(Line(end.0), Column(end.1)))
     }
 
+    pub fn select_all(&self) -> Result<(), String> {
+        let mut terminal = self.terminal.lock().map_err(|e| e.to_string())?;
+        let history = terminal.grid().history_size() as i32;
+        let rows = terminal.grid().screen_lines().saturating_sub(1) as i32;
+        let last_col = terminal.grid().columns().saturating_sub(1);
+        let mut selection = Selection::new(
+            SelectionType::Simple,
+            Point::new(Line(-history), Column(0)),
+            Side::Left,
+        );
+        selection.update(Point::new(Line(rows), Column(last_col)), Side::Right);
+        terminal.selection = Some(selection);
+        Ok(())
+    }
+
     pub fn clear_screen(&self) -> Result<(), String> { self.write_bytes(b"\x0c") }
 
     pub fn scroll_display(&self, delta_lines: i32) -> Result<(), String> {

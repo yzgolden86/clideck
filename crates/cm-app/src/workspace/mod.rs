@@ -184,6 +184,7 @@ pub(crate) struct WorkspaceHost {
     timeline_open: bool,
     timeline_filter: Option<TimelineKind>,
     pub find_open: bool,
+    find_pending: bool,
     pub find_input: Option<Entity<TextInput>>,
     _find_sub: Option<Subscription>,
     hook_server: Option<AgentHookServer>,
@@ -210,6 +211,7 @@ impl Default for WorkspaceHost {
             timeline_open: false,
             timeline_filter: None,
             find_open: false,
+            find_pending: false,
             find_input: None,
             _find_sub: None,
             hook_server: None,
@@ -319,6 +321,7 @@ impl AppView {
                 view.cursor_style = settings.terminal_cursor_style.clone();
                 view.transparent_bg = transparent_bg;
                 view.copy_on_select = settings.copy_on_select;
+                view.right_click_action = settings.right_click_action.clone();
                 view.sync_theme_colors();
                 cx.notify();
             });
@@ -390,6 +393,7 @@ impl AppView {
         let cursor_style = settings.terminal_cursor_style.clone();
         let transparent_bg = self.resolve_wallpaper_path(&settings).is_some();
         let copy_on_select = settings.copy_on_select;
+        let right_click_action = settings.right_click_action.clone();
         let target_pane = self.workspace.layout.focused_pane();
         let (init_cols, init_rows) = self.estimate_initial_grid(target_pane);
         let view = cx.new(|cx| {
@@ -403,6 +407,7 @@ impl AppView {
                 cursor_style,
                 transparent_bg,
                 copy_on_select,
+                right_click_action,
                 init_cols,
                 init_rows,
                 cx,
@@ -425,7 +430,7 @@ impl AppView {
                 cx.notify();
             }
             TerminalEvent::Copied => {
-                this.message(Ok("已自动复制选中文本".into()), cx);
+                this.message(Ok("已复制到剪贴板".into()), cx);
             }
             TerminalEvent::LinkOpened(msg) => {
                 this.message(Ok(msg.clone()), cx);
@@ -434,6 +439,26 @@ impl AppView {
                 "close" => this.close_terminal(tab, cx),
                 "restart" => this.restart_terminal(tab, cx),
                 "external" => this.external_terminal(tab, cx),
+                "split-right" => this.split_terminal(SplitAxis::Horizontal, cx),
+                "split-down" => this.split_terminal(SplitAxis::Vertical, cx),
+                "timeline" => {
+                    this.workspace.timeline_open = !this.workspace.timeline_open;
+                    cx.notify();
+                }
+                "find" => {
+                    this.workspace.find_pending = true;
+                    cx.notify();
+                }
+                "explorer" => {
+                    if let Some(cwd) = this
+                        .workspace
+                        .tabs
+                        .get(&tab)
+                        .and_then(|e| e.view.read(cx).request.spec.cwd.clone())
+                    {
+                        this.open_explorer(cwd, cx);
+                    }
+                }
                 _ => {}
             },
         });
@@ -1192,7 +1217,7 @@ impl AppView {
                 let mut tools = div()
                     .flex()
                     .items_center()
-                    .gap(px(3.))
+                    .gap(px(2.))
                     .flex_shrink_0()
                     .child(
                         icon_button(
@@ -1201,17 +1226,19 @@ impl AppView {
                             "新建终端标签 (Ctrl+Shift+T)",
                             t,
                         )
-                        .w(px(26.))
-                        .h(px(26.))
-                        .rounded_full()
-                        .bg(t.surface_hover.opacity(0.65))
-                        .border_1()
-                        .border_color(t.border_subtle)
+                        .rounded(px(7.))
                         .when(compact, |s| s.w(px(22.)).h(px(22.)))
                         .on_click(cx.listener(move |this, _, _, cx| {
                             let _ = this.workspace.layout.focus_pane(pane);
                             this.new_terminal(cx);
                         })),
+                    )
+                    .child(
+                        div()
+                            .w(px(1.))
+                            .h(px(14.))
+                            .mx(px(3.))
+                            .bg(t.border_subtle),
                     );
                 if multi_pane {
                     tools = tools.child(
@@ -1221,7 +1248,8 @@ impl AppView {
                             "合并此窗格到相邻 Pane",
                             t,
                         )
-                        .when(compact, |s| s.w(px(22.)))
+                        .rounded(px(7.))
+                        .when(compact, |s| s.w(px(22.)).h(px(22.)))
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.merge_pane_into_neighbor(pane, cx);
                         })),
@@ -1246,7 +1274,8 @@ impl AppView {
                     let is_timeline_active = command == "timeline" && self.workspace.timeline_open;
                     tools = tools.child(
                         icon_button(format!("pane-{}-{command}", pane.0), mark, tip, t)
-                            .when(compact, |s| s.w(px(22.)))
+                            .rounded(px(7.))
+                            .when(compact, |s| s.w(px(22.)).h(px(22.)))
                             .when(is_timeline_active, |s| {
                                 s.bg(t.accent.opacity(0.16))
                                     .border_1()
@@ -1299,6 +1328,7 @@ impl AppView {
                         view.cursor_style = cursor_style;
                         view.transparent_bg = transparent_bg;
                         view.copy_on_select = settings.copy_on_select;
+                        view.right_click_action = settings.right_click_action.clone();
                     });
                 }
 
@@ -2152,6 +2182,9 @@ impl AppView {
     pub fn render_workspace(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let vp = window.viewport_size();
         self.workspace.viewport_size = (f32::from(vp.width), f32::from(vp.height));
+        if std::mem::take(&mut self.workspace.find_pending) && self.modal.is_none() {
+            self.open_terminal_find(window, cx);
+        }
         if std::mem::take(&mut self.workspace.focus_pending) && self.modal.is_none() {
             if let Some(entry) = self
                 .workspace
@@ -2636,7 +2669,7 @@ impl AppView {
                                         .child(icon(Icon::Image, 11., t.accent))
                                         .on_click(cx.listener(|this, _, window, cx| {
                                             this.open_settings_at(
-                                                crate::modals::SettingsTab::Terminal,
+                                                crate::modals::SettingsTab::Appearance,
                                                 window,
                                                 cx,
                                             );

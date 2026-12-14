@@ -178,6 +178,7 @@ pub(super) struct TerminalView {
     pub cursor_style: String,
     pub transparent_bg: bool,
     pub copy_on_select: bool,
+    pub right_click_action: String,
     pub agent: TabAgentTelemetry,
     pub is_active_tab: bool,
     pub search_matches: Vec<(i32, usize, usize)>,
@@ -211,6 +212,7 @@ impl TerminalView {
         cursor_style: String,
         transparent_bg: bool,
         copy_on_select: bool,
+        right_click_action: String,
         initial_cols: u16,
         initial_rows: u16,
         cx: &mut Context<Self>,
@@ -338,6 +340,7 @@ impl TerminalView {
             cursor_style,
             transparent_bg,
             copy_on_select,
+            right_click_action,
             agent: TabAgentTelemetry::default(),
             is_active_tab: true,
             search_matches: Vec::new(),
@@ -1096,49 +1099,142 @@ impl Render for TerminalView {
                 code.map(|c| c.to_string()).unwrap_or_else(|| "-".into())
             )),
         };
+        let has_selection = self
+            .session
+            .as_ref()
+            .and_then(|s| s.selected_text())
+            .is_some_and(|s| !s.is_empty());
         let menu = self.menu.map(|position| {
+            let sky: Hsla = gpui::rgb(0x38bdf8).into();
+            let amber: Hsla = gpui::rgb(0xf59e0b).into();
+            let cyan: Hsla = gpui::rgb(0x22d3ee).into();
+            let violet: Hsla = gpui::rgb(0xa78bfa).into();
+
             let mut entries = div()
-                .w(px(210.))
+                .id("terminal-context-menu")
+                .w(px(236.))
                 .p(px(5.))
                 .bg(t.surface)
                 .border_1()
                 .border_color(t.border_strong)
-                .rounded(px(9.))
+                .rounded(px(11.))
                 .shadow_lg()
-                .occlude();
-            for (command, label, mark) in [
-                ("copy", "复制  Ctrl+Shift+C", Icon::Copy),
-                ("paste", "粘贴  Ctrl+Shift+V", Icon::Edit),
-                ("clear", "清屏", Icon::Trash),
-                ("restart", "重新启动终端", Icon::RotateCw),
-                ("external", "在外部终端打开", Icon::ExternalLink),
-            ] {
-                entries = entries.child(
-                    button(
-                        format!("terminal-menu-{command}"),
-                        "",
-                        ButtonStyle::Ghost,
-                        t,
+                .occlude()
+                .on_mouse_down_out(cx.listener(|this, _, _, cx| {
+                    this.menu = None;
+                    cx.notify();
+                }));
+
+            let items: [(&str, &str, &str, Icon, Hsla, bool); 12] = [
+                (
+                    "copy",
+                    "复制",
+                    "Ctrl+Shift+C",
+                    Icon::Copy,
+                    if has_selection { t.accent } else { t.muted },
+                    false,
+                ),
+                ("paste", "粘贴", "Ctrl+Shift+V", Icon::Clipboard, t.green, false),
+                ("select-all", "全选输出", "", Icon::SelectAll, cyan, false),
+                ("find", "查找终端输出", "Ctrl+Shift+F", Icon::Search, sky, true),
+                ("timeline", "实时时间轴", "", Icon::Timeline, violet, false),
+                ("clear", "清屏", "", Icon::Trash, t.muted, false),
+                (
+                    "split-right",
+                    "向右分屏",
+                    "Ctrl+Shift+D",
+                    Icon::SplitHorizontal,
+                    t.accent,
+                    true,
+                ),
+                (
+                    "split-down",
+                    "向下分屏",
+                    "Ctrl+Shift+E",
+                    Icon::SplitVertical,
+                    t.accent,
+                    false,
+                ),
+                (
+                    "explorer",
+                    "打开当前目录",
+                    "",
+                    Icon::FolderSearch,
+                    amber,
+                    false,
+                ),
+                ("external", "在外部终端打开", "", Icon::ExternalLink, sky, false),
+                ("restart", "重新启动终端", "", Icon::RotateCw, t.muted, true),
+                ("close", "关闭当前标签", "Ctrl+W", Icon::X, t.danger, false),
+            ];
+
+            for (command, label, shortcut, mark, tint, divider_before) in items {
+                let danger = command == "close";
+                let row = button(
+                    format!("terminal-menu-{command}"),
+                    "",
+                    if danger {
+                        ButtonStyle::Danger
+                    } else {
+                        ButtonStyle::Ghost
+                    },
+                    t,
+                )
+                .w_full()
+                .h(px(28.))
+                .px(px(8.))
+                .gap(px(9.))
+                .rounded(px(7.))
+                .justify_between()
+                .text_color(if danger { t.danger } else { t.text_secondary })
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(9.))
+                        .child(icon(mark, 13.5, tint))
+                        .child(label),
+                )
+                .when(!shortcut.is_empty(), |s| {
+                    s.child(
+                        div()
+                            .text_size(px(10.))
+                            .text_color(t.muted.opacity(0.8))
+                            .child(shortcut),
                     )
-                    .w_full()
-                    .justify_start()
-                    .text_color(t.text_secondary)
-                    .child(icon(mark, 13., t.muted))
-                    .child(label)
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.menu = None;
-                        match command {
-                            "copy" => this.copy(cx),
-                            "paste" => this.paste(cx),
-                            "clear" => {
-                                if let Some(session) = &this.session {
-                                    let _ = session.clear_screen();
-                                }
-                            }
-                            _ => cx.emit(TerminalEvent::Command(command)),
+                })
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.menu = None;
+                    match command {
+                        "copy" => {
+                            this.copy(cx);
+                            cx.emit(TerminalEvent::Copied);
                         }
-                        cx.notify();
-                    })),
+                        "paste" => this.paste(cx),
+                        "select-all" => {
+                            if let Some(session) = &this.session {
+                                let _ = session.select_all();
+                            }
+                        }
+                        "clear" => {
+                            if let Some(session) = &this.session {
+                                let _ = session.clear_screen();
+                            }
+                        }
+                        _ => cx.emit(TerminalEvent::Command(command)),
+                    }
+                    cx.notify();
+                }));
+
+                entries = entries.child(
+                    div()
+                        .when(divider_before, |s| {
+                            s.pt(px(4.))
+                                .mt(px(4.))
+                                .border_t_1()
+                                .border_color(t.border_subtle)
+                        })
+                        .child(row),
                 );
             }
             deferred(
@@ -1298,10 +1394,33 @@ impl Render for TerminalView {
                 cx.listener(|this, event: &gpui::MouseDownEvent, window, cx| {
                     window.focus(&this.focus);
                     cx.emit(TerminalEvent::Focused);
-                    if !this.mouse(event.position, 2, false, event.modifiers) {
-                        this.menu = Some(event.position);
-                        cx.notify();
+                    let force_menu = event.modifiers.shift;
+                    if !force_menu && this.mouse(event.position, 2, false, event.modifiers) {
+                        cx.stop_propagation();
+                        return;
                     }
+                    if force_menu || this.right_click_action == "menu" {
+                        this.menu = Some(event.position);
+                    } else if this.right_click_action == "smart" {
+                        let selected = this
+                            .session
+                            .as_ref()
+                            .and_then(|s| s.selected_text())
+                            .filter(|s| !s.is_empty());
+                        if let Some(text) = selected {
+                            cx.write_to_clipboard(ClipboardItem::new_string(text));
+                            if let Some(session) = &this.session {
+                                let _ = session.clear_selection();
+                            }
+                            cx.emit(TerminalEvent::Copied);
+                        } else {
+                            this.paste(cx);
+                        }
+                    } else {
+                        // "paste": direct paste on right-click (Shift+RightClick still opens menu)
+                        this.paste(cx);
+                    }
+                    cx.notify();
                     cx.stop_propagation();
                 }),
             )

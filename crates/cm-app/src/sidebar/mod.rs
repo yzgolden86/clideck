@@ -128,7 +128,7 @@ impl AppView {
                                             "收起侧边栏 (Ctrl+B)",
                                             t,
                                         )
-                                        .rounded_full()
+                                        .rounded(px(7.))
                                         .on_click(cx.listener(|this, _, _, cx| {
                                             this.sidebar_hidden = true;
                                             cx.notify();
@@ -141,19 +141,27 @@ impl AppView {
                                             "新建分组 (Ctrl+Shift+N)",
                                             t,
                                         )
-                                        .rounded_full()
+                                        .rounded(px(7.))
                                         .on_click(cx.listener(|this, _, window, cx| {
                                             this.open_group(None, None, window, cx)
                                         })),
                                     )
                                     .child(
-                                        button("new-project", "", ButtonStyle::Primary, t)
+                                        button("new-project", "", ButtonStyle::Ghost, t)
                                             .w(px(26.))
                                             .h(px(26.))
                                             .px(px(0.))
-                                            .rounded_full()
+                                            .gap(px(0.))
+                                            .rounded(px(7.))
                                             .flex_shrink_0()
-                                            .child(icon(Icon::Plus, 13.5, t.accent_fg))
+                                            .bg(t.accent.opacity(0.14))
+                                            .border_1()
+                                            .border_color(t.accent.opacity(0.32))
+                                            .hover(move |s| {
+                                                s.bg(t.accent.opacity(0.24))
+                                                    .border_color(t.accent.opacity(0.5))
+                                            })
+                                            .child(icon(Icon::Plus, 14., t.accent))
                                             .tooltip(move |_, cx| {
                                                 cx.new(|_| Tooltip("新建项目 (Ctrl+N)".into(), t))
                                                     .into()
@@ -714,20 +722,28 @@ impl AppView {
                                         s.child(icon(Icon::AlertTriangle, 12.5, t.danger))
                                     })
                                     .child(
-                                        icon_button(
-                                            format!("proj-ext-{}", project.id),
-                                            Icon::ExternalLink,
-                                            "在外部终端打开",
+                                        button(
+                                            format!("proj-run-{}", project.id),
+                                            "",
+                                            ButtonStyle::Ghost,
                                             t,
                                         )
-                                        .w(px(20.))
-                                        .h(px(20.))
-                                        .rounded(px(5.))
+                                        .w(px(22.))
+                                        .h(px(22.))
+                                        .px(px(0.))
+                                        .gap(px(0.))
+                                        .flex_shrink_0()
+                                        .rounded(px(6.))
                                         .opacity(0.)
-                                        .group_hover(row_group, |s| s.opacity(0.9))
+                                        .group_hover(row_group, |s| s.opacity(0.95))
+                                        .hover(move |s| s.bg(t.green.opacity(0.16)))
+                                        .child(icon(Icon::Play, 13., t.green))
+                                        .tooltip(move |_, cx| {
+                                            cx.new(|_| Tooltip("在内置终端启动".into(), t)).into()
+                                        })
                                         .on_click(cx.listener(move |this, _, _, cx| {
                                             cx.stop_propagation();
-                                            this.launch(&ext_id, true, cx);
+                                            this.launch_embedded(&ext_id, cx);
                                         })),
                                     ),
                             )
@@ -742,38 +758,50 @@ impl AppView {
         let menu = self.menu.as_ref()?;
         let item = menu.item.clone();
         let t = self.t();
-        let entries: Vec<(&str, &str, Icon)> = match &item {
-            ItemId::Project(id) => vec![
-                ("open", "打开终端", Icon::Terminal),
-                ("embedded", "在内置终端打开", Icon::Terminal),
-                ("external", "在外部终端打开", Icon::ExternalLink),
-                ("explorer", "在资源管理器中打开", Icon::FolderSearch),
-                (
-                    "pin",
-                    if self.state.project(id).is_some_and(|p| p.pinned) {
-                        "取消置顶"
-                    } else {
-                        "置顶项目"
-                    },
-                    Icon::Pin,
-                ),
-                ("edit", "编辑项目", Icon::Edit),
-                ("clone", "克隆项目", Icon::Copy),
-                ("move", "移动到分组…", Icon::Move),
-                ("up", "上移", Icon::ArrowUp),
-                ("down", "下移", Icon::ArrowDown),
-                ("closed", "从运行中列表移除", Icon::X),
-                ("delete", "删除项目…", Icon::Trash),
-            ],
+        let sky: gpui::Hsla = gpui::rgb(0x38bdf8).into();
+        let amber: gpui::Hsla = gpui::rgb(0xf59e0b).into();
+        let blue: gpui::Hsla = gpui::rgb(0x60a5fa).into();
+        let cyan: gpui::Hsla = gpui::rgb(0x22d3ee).into();
+        let violet: gpui::Hsla = gpui::rgb(0xa78bfa).into();
+
+        let entries: Vec<(&str, &str, Icon, gpui::Hsla)> = match &item {
+            ItemId::Project(id) => {
+                let mut list = vec![
+                    ("embedded", "在内置终端启动", Icon::Play, t.green),
+                    ("external", "在外部终端打开", Icon::ExternalLink, sky),
+                    ("explorer", "在资源管理器中打开", Icon::FolderSearch, amber),
+                    (
+                        "pin",
+                        if self.state.project(id).is_some_and(|p| p.pinned) {
+                            "取消置顶"
+                        } else {
+                            "置顶项目"
+                        },
+                        Icon::Pin,
+                        t.accent,
+                    ),
+                    ("edit", "编辑项目", Icon::Edit, blue),
+                    ("clone", "克隆项目", Icon::Copy, cyan),
+                    ("move", "移动到分组…", Icon::Move, violet),
+                    ("up", "上移", Icon::ArrowUp, t.muted),
+                    ("down", "下移", Icon::ArrowDown, t.muted),
+                ];
+                if self.state.open_ids.contains(id) {
+                    list.push(("closed", "从运行中列表移除", Icon::X, t.muted));
+                }
+                list.push(("delete", "删除项目…", Icon::Trash, t.danger));
+                list
+            }
             ItemId::Group(_) => vec![
-                ("batch", "外部终端打开全部项目", Icon::ExternalLink),
-                ("new-project", "新建子项目", Icon::Plus),
-                ("new-group", "新建子分组", Icon::FolderPlus),
-                ("edit", "编辑分组", Icon::Edit),
-                ("move", "移动到分组…", Icon::Move),
-                ("up", "上移", Icon::ArrowUp),
-                ("down", "下移", Icon::ArrowDown),
-                ("delete", "删除分组…", Icon::Trash),
+                ("batch-embedded", "在内置终端打开全部项目", Icon::Play, t.green),
+                ("batch", "在外部终端打开全部项目", Icon::ExternalLink, sky),
+                ("new-project", "新建子项目", Icon::Plus, t.accent),
+                ("new-group", "新建子分组", Icon::FolderPlus, amber),
+                ("edit", "编辑分组", Icon::Edit, blue),
+                ("move", "移动到分组…", Icon::Move, violet),
+                ("up", "上移", Icon::ArrowUp, t.muted),
+                ("down", "下移", Icon::ArrowDown, t.muted),
+                ("delete", "删除分组…", Icon::Trash, t.danger),
             ],
         };
         Some(
@@ -781,9 +809,9 @@ impl AppView {
                 anchored().position(menu.position).snap_to_window().child(
                     div()
                         .id("context-menu")
-                        .w(px(224.))
+                        .w(px(228.))
                         .p(px(5.))
-                        .rounded(px(10.))
+                        .rounded(px(11.))
                         .bg(t.surface)
                         .border_1()
                         .border_color(t.border_strong)
@@ -793,16 +821,19 @@ impl AppView {
                             this.menu = None;
                             cx.notify();
                         }))
-                        .children(entries.into_iter().map(|(action, label, mark)| {
+                        .children(entries.into_iter().map(|(action, label, mark, tint)| {
                             let item = item.clone();
                             let danger = action == "delete";
                             div()
-                                .when(matches!(action, "pin" | "edit" | "delete"), |s| {
-                                    s.pt(px(4.))
-                                        .mt(px(4.))
-                                        .border_t_1()
-                                        .border_color(t.border_subtle)
-                                })
+                                .when(
+                                    matches!(action, "pin" | "new-project" | "edit" | "delete"),
+                                    |s| {
+                                        s.pt(px(4.))
+                                            .mt(px(4.))
+                                            .border_t_1()
+                                            .border_color(t.border_subtle)
+                                    },
+                                )
                                 .child(
                                     button(
                                         format!("menu-{action}"),
@@ -819,12 +850,13 @@ impl AppView {
                                     .h(px(29.))
                                     .px(px(8.))
                                     .gap(px(9.))
+                                    .rounded(px(7.))
                                     .text_color(if danger {
                                         t.danger
                                     } else {
                                         t.text_secondary
                                     })
-                                    .child(icon(mark, 13., if danger { t.danger } else { t.muted }))
+                                    .child(icon(mark, 13.5, tint))
                                     .child(label)
                                     .on_click(cx.listener(move |this, _, window, cx| {
                                         this.menu = None;
@@ -839,6 +871,13 @@ impl AppView {
         )
     }
 
+    pub fn launch_embedded(&mut self, id: &str, cx: &mut Context<Self>) {
+        let mode = self.state.settings.default_open_mode;
+        self.state.settings.default_open_mode = cm_core::settings::OpenMode::Embedded;
+        self.launch(id, false, cx);
+        self.state.settings.default_open_mode = mode;
+    }
+
     fn menu_action(
         &mut self,
         action: &str,
@@ -850,12 +889,7 @@ impl AppView {
         match action {
             "open" => self.launch(&id, false, cx),
             "external" => self.launch(&id, true, cx),
-            "embedded" => {
-                let mode = self.state.settings.default_open_mode;
-                self.state.settings.default_open_mode = cm_core::settings::OpenMode::Embedded;
-                self.launch(&id, false, cx);
-                self.state.settings.default_open_mode = mode;
-            }
+            "embedded" => self.launch_embedded(&id, cx),
             "explorer" => {
                 if let Some(p) = self.state.project(&id) {
                     let result = cm_pty::external::open_in_explorer(std::path::Path::new(
@@ -893,6 +927,11 @@ impl AppView {
                 self.state.open_ids.remove(&id);
                 self.workspace.external_ids.remove(&id);
                 self.sync_running(cx);
+            }
+            "batch-embedded" => {
+                for id in self.state.descendant_projects(&id) {
+                    self.launch_embedded(&id, cx);
+                }
             }
             "batch" => {
                 for id in self.state.descendant_projects(&id) {
