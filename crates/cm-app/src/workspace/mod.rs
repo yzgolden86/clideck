@@ -1,6 +1,7 @@
 //! Native terminal workspace: recursive split layout, drag-to-split tabs,
 //! custom GPU wallpaper layer, AI agent/subagent monitor, and independent tab entities.
 pub(crate) mod agent_monitor;
+pub(crate) mod clipboard_media;
 pub(crate) mod herdr_bridge;
 mod grid;
 mod terminal_view;
@@ -38,6 +39,7 @@ use terminal_view::{TerminalEvent, TerminalView};
 pub(crate) struct OpenEmbeddedTerminal {
     pub project_id: String,
     pub title: String,
+    pub cli_tool: String,
     pub spec: PtySpawnSpec,
     pub herdr_address: Option<String>,
 }
@@ -485,6 +487,7 @@ impl AppView {
         let transparent_bg = self.resolve_wallpaper_path(&settings).is_some();
         let copy_on_select = settings.copy_on_select;
         let right_click_action = settings.right_click_action.clone();
+        let clipboard_dir = self.state.paths.clipboard_dir();
         let target_pane = self.workspace.layout.focused_pane();
         let (init_cols, init_rows) = self.estimate_initial_grid(target_pane);
         let view = cx.new(|cx| {
@@ -499,6 +502,7 @@ impl AppView {
                 transparent_bg,
                 copy_on_select,
                 right_click_action,
+                clipboard_dir,
                 init_cols,
                 init_rows,
                 cx,
@@ -532,6 +536,9 @@ impl AppView {
             }
             TerminalEvent::LinkOpened(msg) => {
                 this.message(Ok(msg.clone()), cx);
+            }
+            TerminalEvent::Notice(result) => {
+                this.message(result.clone(), cx);
             }
             TerminalEvent::Command(command) => match *command {
                 "close" => this.close_terminal(tab, cx),
@@ -699,6 +706,7 @@ impl AppView {
         Ok(OpenEmbeddedTerminal {
             project_id: String::new(),
             title: "Shell".into(),
+            cli_tool: String::new(),
             spec,
             herdr_address: None,
         })
@@ -843,6 +851,7 @@ impl AppView {
         let cwd = tab.cwd.clone();
         let project_id = project.id.clone();
         let project_name = project.name.clone();
+        let project_cli_tool = project.cli_tool.clone();
         self.message(
             Ok(format!("正在通过 Herdr Core 启动「{project_name}」…")),
             cx,
@@ -870,6 +879,7 @@ impl AppView {
                         OpenEmbeddedTerminal {
                             project_id,
                             title: project_name,
+                            cli_tool: project_cli_tool,
                             spec: attach_spec,
                             herdr_address: Some(address.clone()),
                         },
@@ -928,6 +938,7 @@ impl AppView {
             OpenEmbeddedTerminal {
                 project_id: String::new(),
                 title,
+                cli_tool: info.agent.clone(),
                 spec: attach_spec,
                 herdr_address: Some(info.address.clone()),
             },
@@ -1343,6 +1354,7 @@ impl AppView {
                     OpenEmbeddedTerminal {
                         project_id: active.project_id,
                         title: active.title,
+                        cli_tool: String::new(),
                         spec,
                         herdr_address: None,
                     }

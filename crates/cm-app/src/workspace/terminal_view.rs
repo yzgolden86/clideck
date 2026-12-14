@@ -2,6 +2,10 @@
 use super::{
     OpenEmbeddedTerminal,
     agent_monitor::{AgentStatus, HookPayload, TabAgentTelemetry},
+    clipboard_media::{
+        self, ClipboardProbe, detect_image_paste_style, detect_shell_kind,
+        format_paths_for_terminal, is_image_path,
+    },
     grid::*,
 };
 use crate::ui::{
@@ -19,6 +23,7 @@ use gpui::{
 };
 use std::{
     ops::Range,
+    path::PathBuf,
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -33,6 +38,7 @@ pub(super) enum TerminalEvent {
     Focused,
     Copied,
     LinkOpened(String),
+    Notice(Result<String, String>),
     Command(&'static str),
 }
 
@@ -180,6 +186,7 @@ pub(super) struct TerminalView {
     pub transparent_bg: bool,
     pub copy_on_select: bool,
     pub right_click_action: String,
+    clipboard_dir: PathBuf,
     pub agent: TabAgentTelemetry,
     pub is_active_tab: bool,
     pub search_matches: Vec<(i32, usize, usize)>,
@@ -215,6 +222,7 @@ impl TerminalView {
         transparent_bg: bool,
         copy_on_select: bool,
         right_click_action: String,
+        clipboard_dir: PathBuf,
         initial_cols: u16,
         initial_rows: u16,
         cx: &mut Context<Self>,
@@ -343,6 +351,7 @@ impl TerminalView {
             transparent_bg,
             copy_on_select,
             right_click_action,
+            clipboard_dir,
             agent: TabAgentTelemetry::default(),
             is_active_tab: true,
             search_matches: Vec::new(),
@@ -680,16 +689,110 @@ impl TerminalView {
         }
     }
     pub fn paste(&mut self, cx: &mut Context<Self>) {
-        if let Some(text) = cx.read_from_clipboard().and_then(|c| c.text()) {
-            if let Some(session) = &self.session {
-                let _ = session.clear_selection();
-                let _ = session.scroll_to_bottom();
-                if let Err(error) = session.paste_text(&text) {
-                    self.error = Some(error);
-                }
+        match clipboard_media::probe_clipboard(false) {
+            ClipboardProbe::Files(paths) => {
+                let all_images = paths.iter().all(|p| is_image_path(p));
+                self.paste_paths(&paths, all_images, cx);
+                return;
             }
-            cx.notify();
+            ClipboardProbe::Image => {
+                self.paste_clipboard_image_async(cx);
+                return;
+            }
+            ClipboardProbe::Text | ClipboardProbe::Empty => {}
         }
+        if let Some(text) = cx.read_from_clipboard().and_then(|c| c.text()) {
+            self.paste_raw_text(&text, cx);
+        }
+    }
+
+    pub fn paste_image_only(&mut self, cx: &mut Context<Self>) -> bool {
+        match clipboard_media::probe_clipboard(true) {
+            ClipboardProbe::Image => {
+                self.paste_clipboard_image_async(cx);
+                true
+            }
+            ClipboardProbe::Files(paths) if !paths.is_empty() => {
+                self.paste_paths(&paths, true, cx);
+                true
+            }
+            _ => false,
+        }
+    }
+
+    fn paste_raw_text(&mut self, text: &str, cx: &mut Context<Self>) {
+        if text.is_empty() {
+            return;
+        }
+        if let Some(session) = &self.session {
+            let _ = session.clear_selection();
+            let _ = session.scroll_to_bottom();
+            if let Err(error) = session.paste_text(text) {
+                self.error = Some(error);
+            }
+        }
+        cx.notify();
+    }
+
+    fn paste_paths(&mut self, paths: &[PathBuf], as_image_attachment: bool, cx: &mut Context<Self>) {
+        let shell = detect_shell_kind(&self.request.spec.exe);
+        let style = detect_image_paste_style(&self.request.cli_tool, self.title.as_deref());
+        let formatted = format_paths_for_terminal(paths, shell, style, as_image_attachment);
+        if formatted.is_empty() {
+            return;
+        }
+        self.paste_raw_text(&formatted, cx);
+    }
+
+    fn paste_external_paths(&mut self, paths: &[PathBuf], cx: &mut Context<Self>) {
+        if paths.is_empty() {
+            return;
+        }
+        let all_images = paths.iter().all(|p| is_image_path(p));
+        self.paste_paths(paths, all_images, cx);
+        let label = if paths.len() == 1 {
+            let name = paths[0]
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("文件");
+            if all_images {
+                format!("已插入图片：{name}")
+            } else {
+                format!("已插入路径：{name}")
+            }
+        } else if all_images {
+            format!("已插入 {} 张图片路径", paths.len())
+        } else {
+            format!("已插入 {} 个文件路径", paths.len())
+        };
+        cx.emit(TerminalEvent::Notice(Ok(label)));
+    }
+
+    fn paste_clipboard_image_async(&mut self, cx: &mut Context<Self>) {
+        let dir = self.clipboard_dir.clone();
+        let cancelled = self.cancelled.clone();
+        let worker = cx
+            .background_executor()
+            .spawn(async move { clipboard_media::capture_clipboard_image_to_png(&dir) });
+        cx.spawn(async move |this, cx| {
+            let result = worker.await;
+            if cancelled.load(Ordering::Acquire) {
+                return;
+            }
+            let _ = this.update(cx, |view, cx| match result {
+                Ok(saved) => {
+                    view.paste_paths(&[saved.path], true, cx);
+                    cx.emit(TerminalEvent::Notice(Ok(format!(
+                        "已粘贴剪贴板图片 ({}×{})",
+                        saved.width, saved.height
+                    ))));
+                }
+                Err(err) => {
+                    cx.emit(TerminalEvent::Notice(Err(err)));
+                }
+            });
+        })
+        .detach();
     }
     fn cell(&self, position: Point<Pixels>) -> (i32, usize) {
         let origin = self.bounds.map(|b| b.origin).unwrap_or_default();
@@ -1424,11 +1527,33 @@ impl Render for TerminalView {
             .on_action(cx.listener(Self::send_key))
             .on_action(cx.listener(|this, _: &Copy, _, cx| this.copy(cx)))
             .on_action(cx.listener(|this, _: &Paste, _, cx| this.paste(cx)))
+            .drag_over::<gpui::ExternalPaths>(move |s, _, _, _| {
+                s.border_2().border_color(t.accent)
+            })
+            .on_drop(cx.listener(|this, external: &gpui::ExternalPaths, window, cx| {
+                window.focus(&this.focus);
+                cx.emit(TerminalEvent::Focused);
+                this.paste_external_paths(external.paths(), cx);
+            }))
             .on_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, _, cx| {
                 let key = &event.keystroke;
                 if key.modifiers.alt && !key.modifiers.control {
+                    if !key.modifiers.shift && key.key.eq_ignore_ascii_case("v") {
+                        if this.paste_image_only(cx) {
+                            cx.stop_propagation();
+                            return;
+                        }
+                    }
                     if let Some(text) = key.key_char.as_ref().filter(|s| !s.is_empty()) {
                         this.write(format!("\x1b{text}").as_bytes(), cx);
+                        cx.stop_propagation();
+                    } else if key.key.len() == 1 && key.key.is_ascii() {
+                        let ch = if key.modifiers.shift {
+                            key.key.to_ascii_uppercase()
+                        } else {
+                            key.key.clone()
+                        };
+                        this.write(format!("\x1b{ch}").as_bytes(), cx);
                         cx.stop_propagation();
                     }
                 }

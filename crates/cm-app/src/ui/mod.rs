@@ -221,6 +221,16 @@ impl AppView {
         };
         view.start_agent_hook_server(cx);
         view.init_herdr(cx);
+        let cleanup_clipboard_dir = view.state.paths.clipboard_dir();
+        cx.background_executor()
+            .spawn(async move {
+                crate::workspace::clipboard_media::prune_clipboard_dir(
+                    &cleanup_clipboard_dir,
+                    crate::workspace::clipboard_media::MAX_CLIPBOARD_FILES,
+                    crate::workspace::clipboard_media::CLIPBOARD_FILE_TTL,
+                );
+            })
+            .detach();
         let worker = cx.background_executor().spawn(async { detect_shells() });
         cx.spawn(async move |this, cx| {
             let shells = worker.await;
@@ -696,6 +706,7 @@ impl AppView {
                     let request = OpenEmbeddedTerminal {
                         project_id: project.id,
                         title: project.name,
+                        cli_tool: project.cli_tool,
                         spec,
                         herdr_address: None,
                     };
