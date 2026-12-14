@@ -530,6 +530,15 @@ impl AppView {
         (best, subagents)
     }
 
+    /// Count how many live embedded terminal tabs are currently running.
+    pub fn running_terminal_count(&self, cx: &Context<Self>) -> usize {
+        self.workspace
+            .tabs
+            .values()
+            .filter(|entry| entry.view.read(cx).running())
+            .count()
+    }
+
     /// Count how many live tabs currently have an actively running AI agent or subagent.
     pub fn active_running_agent_count(&self, cx: &Context<Self>) -> usize {
         self.workspace

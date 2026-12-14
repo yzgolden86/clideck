@@ -69,6 +69,7 @@ impl AppView {
             ("@group", "新建分组", "Ctrl+Shift+N", Icon::FolderPlus),
             ("@toggle-theme", toggle_label, "即时切换", toggle_icon),
             ("@settings", "打开设置", "Ctrl+,", Icon::Settings),
+            ("@quit", "退出 CliDeck", "Ctrl+Shift+Q", Icon::X),
         ] {
             if query.is_empty() || format!("{title} {detail}").to_lowercase().contains(&query) {
                 entries.push(PaletteEntry {
@@ -259,6 +260,7 @@ impl AppView {
             "@group" => self.open_group(None, None, window, cx),
             "@settings" => self.open_settings(window, cx),
             "@toggle-theme" => self.toggle_dark_light(cx),
+            "@quit" => self.request_quit(cx),
             id => {
                 self.state.selected = Some(id.into());
                 self.launch(id, external, cx);

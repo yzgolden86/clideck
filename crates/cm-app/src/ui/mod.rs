@@ -4,7 +4,7 @@ pub(crate) mod theme;
 mod titlebar;
 
 use crate::{
-    modals::{Dropdown, Modal},
+    modals::{CloseChoice, CloseConfirmState, Dropdown, Modal},
     state::{AppState, ItemId, PathInfo, external_tab},
     workspace::{OpenEmbeddedTerminal, WorkspaceHost},
 };
@@ -34,6 +34,7 @@ actions!(
         NewProject,
         NewGroup,
         OpenSettings,
+        QuitApp,
         Escape,
         Confirm,
         ConfirmExternal,
@@ -52,6 +53,7 @@ pub(crate) fn bind_keys(cx: &mut App) {
         KeyBinding::new("ctrl-n", NewProject, None),
         KeyBinding::new("ctrl-shift-n", NewGroup, None),
         KeyBinding::new("ctrl-,", OpenSettings, None),
+        KeyBinding::new("ctrl-shift-q", QuitApp, None),
         KeyBinding::new("escape", Escape, Some("!Terminal")),
         KeyBinding::new("enter", Confirm, Some("!Terminal")),
         KeyBinding::new("shift-enter", ConfirmExternal, Some("!Terminal")),
@@ -133,21 +135,55 @@ impl AppView {
             async {}
         }));
         let this = cx.weak_entity();
-        window.on_window_should_close(cx, move |_, cx| {
+        window.on_window_should_close(cx, move |window, cx| {
             let allow_close = this
                 .update(cx, |this, cx| {
-                    if !this.force_quit {
-                        let active_agents = this.active_running_agent_count(cx);
-                        if active_agents > 0 {
-                            this.modal = Some(Modal::ConfirmClose(active_agents));
+                    if this.force_quit || this.smoke_test_ms.is_some() {
+                        this.shutdown_terminals(cx);
+                        return true;
+                    }
+                    let terminal_count = this.running_terminal_count(cx);
+                    let active_agents = this.active_running_agent_count(cx);
+                    match this.state.settings.close_action.as_str() {
+                        "minimize" => {
+                            window.minimize_window();
+                            this.message(
+                                Ok("已最小化到任务栏（按 Ctrl+Shift+Q 可彻底退出）".into()),
+                                cx,
+                            );
+                            cx.notify();
+                            false
+                        }
+                        "exit" => {
+                            if active_agents > 0 {
+                                this.modal = Some(Modal::ConfirmClose(CloseConfirmState {
+                                    terminal_count,
+                                    running_agents: active_agents,
+                                    choice: CloseChoice::Exit,
+                                    remember: false,
+                                }));
+                                this.dropdown = None;
+                                this.menu = None;
+                                cx.notify();
+                                return false;
+                            }
+                            this.shutdown_terminals(cx);
+                            true
+                        }
+                        _ => {
+                            // Default "ask": CLI-Manager style anti-accidental-close confirmation.
+                            this.modal = Some(Modal::ConfirmClose(CloseConfirmState {
+                                terminal_count,
+                                running_agents: active_agents,
+                                choice: CloseChoice::Minimize,
+                                remember: false,
+                            }));
                             this.dropdown = None;
                             this.menu = None;
                             cx.notify();
-                            return false;
+                            false
                         }
                     }
-                    this.shutdown_terminals(cx);
-                    true
                 })
                 .unwrap_or(true);
             allow_close
@@ -301,6 +337,30 @@ impl AppView {
         })
         .detach();
     }
+    pub fn request_quit(&mut self, cx: &mut Context<Self>) {
+        let terminal_count = self.running_terminal_count(cx);
+        let active_agents = self.active_running_agent_count(cx);
+        if terminal_count == 0 && active_agents == 0 {
+            self.force_quit = true;
+            self.shutdown_terminals(cx);
+            cx.quit();
+            return;
+        }
+        self.modal = Some(Modal::ConfirmClose(CloseConfirmState {
+            terminal_count,
+            running_agents: active_agents,
+            choice: CloseChoice::Exit,
+            remember: false,
+        }));
+        self.dropdown = None;
+        self.menu = None;
+        cx.notify();
+    }
+
+    fn quit_action(&mut self, _: &QuitApp, _: &mut Window, cx: &mut Context<Self>) {
+        self.request_quit(cx);
+    }
+
     pub fn active_settings(&self) -> &cm_core::settings::AppSettings {
         match &self.modal {
             Some(Modal::Settings(form)) => &form.settings,
@@ -671,6 +731,7 @@ impl Render for AppView {
             .on_action(cx.listener(Self::new_project_action))
             .on_action(cx.listener(Self::new_group_action))
             .on_action(cx.listener(Self::settings_action))
+            .on_action(cx.listener(Self::quit_action))
             .on_action(cx.listener(Self::escape))
             .on_action(cx.listener(Self::confirm))
             .on_action(cx.listener(Self::confirm_external))

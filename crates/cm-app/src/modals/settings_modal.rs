@@ -1568,6 +1568,7 @@ impl AppView {
             ("左右分屏 / 上下分屏", "Ctrl+Shift+D / Ctrl+Shift+E"),
             ("直达第 1–9 个标签 / 切侧栏", "Ctrl+1..9 / Ctrl+B"),
             ("切换标签页 / 缩放字号", "Ctrl+Tab / Ctrl+= / Ctrl+-"),
+            ("安全退出 CliDeck", "Ctrl+Shift+Q"),
         ];
 
         div()
@@ -1628,6 +1629,52 @@ impl AppView {
                                 },
                             )),
                         ),
+                        false,
+                        t,
+                    ))
+                    .child(settings_row(
+                        "点击关闭按钮 (X) 行为",
+                        "防止误点右上角关闭按钮中断终端与智能体会话（按 Ctrl+Shift+Q 可随时主动退出）",
+                        div()
+                            .flex()
+                            .p(px(2.))
+                            .gap(px(2.))
+                            .rounded(px(8.))
+                            .bg(t.input_bg)
+                            .border_1()
+                            .border_color(t.border_subtle)
+                            .children(
+                                [
+                                    ("ask", "每次询问"),
+                                    ("minimize", "最小化窗口"),
+                                    ("exit", "直接退出"),
+                                ]
+                                .into_iter()
+                                .map(|(val, label)| {
+                                    let active = f.settings.close_action == val;
+                                    button(
+                                        format!("close-action-{val}"),
+                                        label,
+                                        ButtonStyle::Ghost,
+                                        t,
+                                    )
+                                    .h(px(26.))
+                                    .px(px(10.))
+                                    .rounded(px(6.))
+                                    .text_size(px(11.5))
+                                    .when(active, |s| {
+                                        s.bg(t.surface)
+                                            .border_color(t.border)
+                                            .text_color(t.text)
+                                    })
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        if let Some(Modal::Settings(form)) = &mut this.modal {
+                                            form.settings.close_action = val.into();
+                                        }
+                                        cx.notify();
+                                    }))
+                                }),
+                            ),
                         false,
                         t,
                     )),

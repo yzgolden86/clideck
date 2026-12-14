@@ -35,6 +35,20 @@ impl gpui::Render for ColorTip {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CloseChoice {
+    Minimize,
+    Exit,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct CloseConfirmState {
+    pub terminal_count: usize,
+    pub running_agents: usize,
+    pub choice: CloseChoice,
+    pub remember: bool,
+}
+
 pub(crate) enum Modal {
     Project(Box<ProjectForm>),
     Group(Box<GroupForm>),
@@ -43,7 +57,7 @@ pub(crate) enum Modal {
     Delete(ItemId),
     Move(ItemId),
     Restore(PathBuf),
-    ConfirmClose(usize),
+    ConfirmClose(CloseConfirmState),
     Update,
 }
 
@@ -369,26 +383,185 @@ impl AppView {
                 Some("替换并恢复"),
                 500.,
             ),
-            Modal::ConfirmClose(count) => (
-                "智能体仍在运行中",
-                "关闭窗口将终止正在执行的终端与子代理进程",
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(10.))
-                    .child(format!(
-                        "当前有 {count} 个 AI 智能体或子代理正在运行，确定要直接退出 CliDeck 吗？"
-                    ))
-                    .child(
-                        div()
-                            .text_size(px(11.5))
-                            .text_color(t.muted)
-                            .child("提示：当所有智能体空闲时关闭窗口将直接退出，不会弹窗打扰。"),
+            Modal::ConfirmClose(state) => {
+                let state = *state;
+                let summary = if state.running_agents > 0 {
+                    format!(
+                        "当前有 {} 个活跃终端（其中 {} 个 AI 智能体或子代理正在运行）",
+                        state.terminal_count, state.running_agents
                     )
-                    .into_any_element(),
-                Some("仍然退出"),
-                460.,
-            ),
+                } else if state.terminal_count > 0 {
+                    format!(
+                        "当前有 {} 个活跃终端标签，直接退出将终止这些终端会话",
+                        state.terminal_count
+                    )
+                } else {
+                    "点击右上角关闭按钮后，希望执行什么操作？".to_string()
+                };
+                let confirm_label = match state.choice {
+                    CloseChoice::Minimize => "最小化窗口",
+                    CloseChoice::Exit => "退出程序",
+                };
+                let radio_card = |id: &'static str,
+                                  choice: CloseChoice,
+                                  title: &'static str,
+                                  desc: &'static str,
+                                  mark: Icon,
+                                  accent_color: gpui::Hsla| {
+                    let active = state.choice == choice;
+                    div()
+                        .id(id)
+                        .p(px(11.))
+                        .rounded(px(9.))
+                        .cursor_pointer()
+                        .bg(if active {
+                            accent_color.opacity(0.11)
+                        } else {
+                            t.pane_header
+                        })
+                        .border_1()
+                        .border_color(if active {
+                            accent_color.opacity(0.55)
+                        } else {
+                            t.border_subtle
+                        })
+                        .hover(|s| s.border_color(accent_color.opacity(0.45)))
+                        .flex()
+                        .items_center()
+                        .gap(px(10.))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            if let Some(Modal::ConfirmClose(st)) = &mut this.modal {
+                                st.choice = choice;
+                            }
+                            cx.notify();
+                        }))
+                        .child(
+                            div()
+                                .w(px(16.))
+                                .h(px(16.))
+                                .rounded_full()
+                                .flex_shrink_0()
+                                .border_1()
+                                .border_color(if active { accent_color } else { t.border_strong })
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .when(active, |s| {
+                                    s.child(
+                                        div()
+                                            .w(px(8.))
+                                            .h(px(8.))
+                                            .rounded_full()
+                                            .bg(accent_color),
+                                    )
+                                }),
+                        )
+                        .child(icon(mark, 15., accent_color))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .flex()
+                                .flex_col()
+                                .gap(px(2.))
+                                .child(
+                                    div()
+                                        .text_size(px(12.5))
+                                        .font_weight(gpui::FontWeight::MEDIUM)
+                                        .text_color(t.text)
+                                        .child(title),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(11.))
+                                        .text_color(t.muted)
+                                        .child(desc),
+                                ),
+                        )
+                };
+                (
+                    "关闭窗口确认",
+                    "防止误点关闭按钮导致当前终端与智能体会话中断",
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(10.))
+                        .child(
+                            div()
+                                .text_size(px(12.))
+                                .text_color(if state.running_agents > 0 {
+                                    gpui::rgb(0xff9e64).into()
+                                } else {
+                                    t.text_secondary
+                                })
+                                .child(summary),
+                        )
+                        .child(radio_card(
+                            "close-opt-minimize",
+                            CloseChoice::Minimize,
+                            "最小化窗口（推荐）",
+                            "最小化到任务栏，保留全部终端与 AI 智能体会话不中断",
+                            Icon::Minimize,
+                            t.accent,
+                        ))
+                        .child(radio_card(
+                            "close-opt-exit",
+                            CloseChoice::Exit,
+                            "退出 CliDeck",
+                            "终止全部活跃终端与子代理进程并关闭程序",
+                            Icon::X,
+                            t.danger,
+                        ))
+                        .child(
+                            div()
+                                .id("close-remember")
+                                .mt(px(2.))
+                                .py(px(4.))
+                                .cursor_pointer()
+                                .flex()
+                                .items_center()
+                                .gap(px(8.))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    if let Some(Modal::ConfirmClose(st)) = &mut this.modal {
+                                        st.remember = !st.remember;
+                                    }
+                                    cx.notify();
+                                }))
+                                .child(
+                                    div()
+                                        .w(px(15.))
+                                        .h(px(15.))
+                                        .rounded(px(4.))
+                                        .border_1()
+                                        .border_color(if state.remember {
+                                            t.accent
+                                        } else {
+                                            t.border_strong
+                                        })
+                                        .bg(if state.remember {
+                                            t.accent
+                                        } else {
+                                            t.input_bg
+                                        })
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .when(state.remember, |s| {
+                                            s.child(icon(Icon::Check, 10.5, t.accent_fg))
+                                        }),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(11.5))
+                                        .text_color(t.text_secondary)
+                                        .child("记住我的选择（后续可在「设置 → 工作区与智能体」修改）"),
+                                ),
+                        )
+                        .into_any_element(),
+                    Some(confirm_label),
+                    480.,
+                )
+            }
             Modal::Update => {
                 let (info_opt, downloading) = match &self.update_state {
                     crate::updater::UpdateState::Available(info) => (Some(info.clone()), false),
@@ -623,7 +796,10 @@ impl AppView {
                                                 Some(
                                                     Modal::Delete(_)
                                                         | Modal::Restore(_)
-                                                        | Modal::ConfirmClose(_)
+                                                        | Modal::ConfirmClose(CloseConfirmState {
+                                                            choice: CloseChoice::Exit,
+                                                            ..
+                                                        })
                                                 )
                                             ) {
                                                 ButtonStyle::Danger
@@ -683,11 +859,32 @@ impl AppView {
                     cx,
                 );
             }
-            Some(Modal::ConfirmClose(_)) => {
-                self.force_quit = true;
-                self.modal = None;
-                self.shutdown_terminals(cx);
-                cx.quit();
+            Some(Modal::ConfirmClose(state)) => {
+                let state = *state;
+                if state.remember {
+                    let mut next = self.state.settings.clone();
+                    next.close_action = match state.choice {
+                        CloseChoice::Minimize => "minimize".into(),
+                        CloseChoice::Exit => "exit".into(),
+                    };
+                    let _ = self.state.save_settings(next);
+                }
+                match state.choice {
+                    CloseChoice::Minimize => {
+                        self.close_modal(window, cx);
+                        window.minimize_window();
+                        self.message(
+                            Ok("已最小化到任务栏（按 Ctrl+Shift+Q 可彻底退出）".into()),
+                            cx,
+                        );
+                    }
+                    CloseChoice::Exit => {
+                        self.force_quit = true;
+                        self.modal = None;
+                        self.shutdown_terminals(cx);
+                        cx.quit();
+                    }
+                }
             }
             Some(Modal::Update) => {
                 self.download_and_install_update(cx);

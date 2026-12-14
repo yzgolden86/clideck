@@ -42,6 +42,7 @@ pub struct AppSettings {
     pub enable_agent_hooks: bool,
     pub copy_on_select: bool,
     pub right_click_action: String,
+    pub close_action: String,
     pub ui_font_family: String,
     pub sidebar_width: f32,
     pub show_git_branch: bool,
@@ -69,6 +70,7 @@ impl Default for AppSettings {
             enable_agent_hooks: true,
             copy_on_select: true,
             right_click_action: "menu".into(),
+            close_action: "ask".into(),
             ui_font_family: "Microsoft YaHei UI".into(),
             sidebar_width: 260.0,
             show_git_branch: true,
@@ -181,6 +183,11 @@ impl AppSettings {
         ) {
             return Err(CoreError::InvalidInput(
                 "right_click_action must be menu, smart, or paste".into(),
+            ));
+        }
+        if !matches!(self.close_action.as_str(), "ask" | "minimize" | "exit") {
+            return Err(CoreError::InvalidInput(
+                "close_action must be ask, minimize, or exit".into(),
             ));
         }
         if !self.terminal_line_height.is_finite()

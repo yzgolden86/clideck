@@ -164,6 +164,7 @@ fn settings_round_trip_all_fields_and_replace_existing_files() {
         enable_agent_hooks: true,
         copy_on_select: false,
         right_click_action: "smart".into(),
+        close_action: "minimize".into(),
         ui_font_family: "Segoe UI".into(),
         sidebar_width: 300.0,
         show_git_branch: false,
