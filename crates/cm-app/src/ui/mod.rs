@@ -86,6 +86,7 @@ pub(crate) struct AppView {
     pub busy: bool,
     pub force_quit: bool,
     pub update_state: crate::updater::UpdateState,
+    pub update_cancel: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     pub sidebar_hidden: bool,
     pub resizing: bool,
     pub resize_start: f32,
@@ -207,6 +208,7 @@ impl AppView {
             busy: false,
             force_quit: false,
             update_state: crate::updater::UpdateState::Idle,
+            update_cancel: None,
             sidebar_hidden: false,
             resizing: false,
             resize_start: 0.,
@@ -278,8 +280,20 @@ impl AppView {
     pub fn check_for_updates(&mut self, manual: bool, cx: &mut Context<Self>) {
         if matches!(
             self.update_state,
-            crate::updater::UpdateState::Checking | crate::updater::UpdateState::Downloading(_)
+            crate::updater::UpdateState::Checking
+                | crate::updater::UpdateState::Downloading { .. }
+                | crate::updater::UpdateState::ReadyToInstall { .. }
         ) {
+            if manual
+                && matches!(
+                    self.update_state,
+                    crate::updater::UpdateState::Downloading { .. }
+                        | crate::updater::UpdateState::ReadyToInstall { .. }
+                )
+            {
+                self.modal = Some(Modal::Update);
+                cx.notify();
+            }
             return;
         }
         self.update_state = crate::updater::UpdateState::Checking;
@@ -327,42 +341,104 @@ impl AppView {
         .detach();
     }
 
-    pub fn download_and_install_update(&mut self, cx: &mut Context<Self>) {
+    pub fn start_download_update(&mut self, cx: &mut Context<Self>) {
         let info = match &self.update_state {
             crate::updater::UpdateState::Available(info) => info.clone(),
             _ => return,
         };
-        self.update_state = crate::updater::UpdateState::Downloading(info.clone());
-        self.message(Ok(format!("正在下载 CliDeck v{} 安装包…", info.version)), cx);
+        let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        self.update_cancel = Some(cancel.clone());
+        let initial_progress = crate::updater::DownloadProgress {
+            downloaded_bytes: 0,
+            total_bytes: info.installer_size,
+            speed_bps: 0,
+        };
+        self.update_state = crate::updater::UpdateState::Downloading {
+            info: info.clone(),
+            progress: initial_progress,
+        };
         cx.notify();
 
+        let (tx, rx) = async_channel::bounded::<crate::updater::DownloadProgress>(8);
+        cx.spawn(async move |this, cx| {
+            while let Ok(progress) = rx.recv().await {
+                if this
+                    .update(cx, |this, cx| {
+                        if let crate::updater::UpdateState::Downloading {
+                            progress: current, ..
+                        } = &mut this.update_state
+                        {
+                            *current = progress;
+                            cx.notify();
+                        }
+                    })
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        })
+        .detach();
+
         let dl_info = info.clone();
-        let worker = cx
-            .background_executor()
-            .spawn(async move { crate::updater::download_installer(&dl_info) });
+        let worker = cx.background_executor().spawn(async move {
+            crate::updater::download_installer_with_progress(&dl_info, cancel, tx)
+        });
         cx.spawn(async move |this, cx| {
             let result = worker.await;
-            let _ = this.update(cx, |this, cx| match result {
-                Ok(path) => match crate::updater::launch_installer(&path) {
-                    Ok(()) => {
-                        this.force_quit = true;
-                        this.shutdown_terminals(cx);
-                        cx.quit();
+            let _ = this.update(cx, |this, cx| {
+                this.update_cancel = None;
+                match result {
+                    Ok(installer_path) => {
+                        let ver = info.version.clone();
+                        this.update_state = crate::updater::UpdateState::ReadyToInstall {
+                            info,
+                            installer_path,
+                        };
+                        this.message(
+                            Ok(format!("CliDeck v{ver} 安装包已下载完成，请确认后安装")),
+                            cx,
+                        );
+                        cx.notify();
                     }
                     Err(err) => {
                         this.update_state = crate::updater::UpdateState::Available(info);
                         this.message(Err(err), cx);
                         cx.notify();
                     }
-                },
-                Err(err) => {
-                    this.update_state = crate::updater::UpdateState::Available(info);
-                    this.message(Err(err), cx);
-                    cx.notify();
                 }
             });
         })
         .detach();
+    }
+
+    pub fn cancel_download_update(&mut self, cx: &mut Context<Self>) {
+        if let Some(cancel) = &self.update_cancel {
+            cancel.store(true, std::sync::atomic::Ordering::Release);
+            self.message(Ok("正在取消下载…".into()), cx);
+        }
+    }
+
+    pub fn install_downloaded_update(&mut self, cx: &mut Context<Self>) {
+        let (info, path) = match &self.update_state {
+            crate::updater::UpdateState::ReadyToInstall {
+                info,
+                installer_path,
+            } => (info.clone(), installer_path.clone()),
+            _ => return,
+        };
+        match crate::updater::launch_installer(&path) {
+            Ok(()) => {
+                self.force_quit = true;
+                self.shutdown_terminals(cx);
+                cx.quit();
+            }
+            Err(err) => {
+                self.update_state = crate::updater::UpdateState::Available(info);
+                self.message(Err(err), cx);
+                cx.notify();
+            }
+        }
     }
     pub fn request_quit(&mut self, cx: &mut Context<Self>) {
         let terminal_count = self.running_terminal_count(cx);

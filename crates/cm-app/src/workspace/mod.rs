@@ -3307,8 +3307,15 @@ impl AppView {
                                     crate::updater::UpdateState::Available(info) => {
                                         Some((format!("发现新版本 v{}", info.version), false))
                                     }
-                                    crate::updater::UpdateState::Downloading(info) => {
-                                        Some((format!("正在下载 v{}…", info.version), true))
+                                    crate::updater::UpdateState::Downloading { info, progress } => {
+                                        let label = match progress.percent() {
+                                            Some(p) => format!("下载 v{} · {p}%", info.version),
+                                            None => format!("正在下载 v{}…", info.version),
+                                        };
+                                        Some((label, true))
+                                    }
+                                    crate::updater::UpdateState::ReadyToInstall { info, .. } => {
+                                        Some((format!("v{} 已就绪 · 点击安装", info.version), false))
                                     }
                                     _ => None,
                                 },

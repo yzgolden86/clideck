@@ -1881,9 +1881,28 @@ impl AppView {
                             "查看并更新",
                             true,
                         ),
-                        crate::updater::UpdateState::Downloading(info) => (
-                            format!("正在下载 v{} 安装包…", info.version),
-                            "查看进度",
+                        crate::updater::UpdateState::Downloading { info, progress } => {
+                            let pct = progress
+                                .percent()
+                                .map(|p| format!("{p}% · "))
+                                .unwrap_or_default();
+                            let bytes = match progress.total_bytes {
+                                Some(total) => format!(
+                                    "{} / {}",
+                                    crate::updater::format_bytes(progress.downloaded_bytes),
+                                    crate::updater::format_bytes(total)
+                                ),
+                                None => crate::updater::format_bytes(progress.downloaded_bytes),
+                            };
+                            (
+                                format!("正在下载 v{}（{pct}{bytes}）…", info.version),
+                                "查看进度",
+                                true,
+                            )
+                        }
+                        crate::updater::UpdateState::ReadyToInstall { info, .. } => (
+                            format!("v{} 安装包已就绪，点击确认后安装", info.version),
+                            "立即安装",
                             true,
                         ),
                         crate::updater::UpdateState::Error(err) => (err.clone(), "重试检查", false),

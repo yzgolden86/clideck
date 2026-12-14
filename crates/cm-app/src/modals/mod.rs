@@ -388,56 +388,71 @@ impl AppView {
             ),
             Modal::ConfirmClose(_) => unreachable!(),
             Modal::Update => {
-                let (info_opt, downloading) = match &self.update_state {
-                    crate::updater::UpdateState::Available(info) => (Some(info.clone()), false),
-                    crate::updater::UpdateState::Downloading(info) => (Some(info.clone()), true),
-                    _ => (None, false),
-                };
-                if let Some(info) = info_opt {
-                    let html_url = info.html_url.clone();
-                    let has_installer = info.installer_url.is_some();
-                    let body = div()
-                        .flex()
-                        .flex_col()
-                        .gap(px(12.))
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .justify_between()
-                                .child(
-                                    div()
-                                        .flex()
-                                        .items_center()
-                                        .gap(px(8.))
-                                        .child(
-                                            div()
-                                                .px(px(8.))
-                                                .py(px(3.))
-                                                .rounded_full()
-                                                .bg(t.pane_header)
-                                                .text_size(px(11.))
-                                                .text_color(t.muted)
-                                                .child(format!(
-                                                    "v{}",
-                                                    crate::updater::CURRENT_VERSION
-                                                )),
+                let running_terminals = self.running_terminal_count(cx);
+                let running_agents = self.active_running_agent_count(cx);
+                let amber: gpui::Hsla = gpui::rgb(0xf59e0b).into();
+                match self.update_state.clone() {
+                    crate::updater::UpdateState::Available(info) => {
+                        let html_url = info.html_url.clone();
+                        let has_installer = info.installer_url.is_some();
+                        let size_label = info
+                            .installer_size
+                            .map(crate::updater::format_bytes);
+                        let body = div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(12.))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(8.))
+                                            .child(
+                                                div()
+                                                    .px(px(8.))
+                                                    .py(px(3.))
+                                                    .rounded_full()
+                                                    .bg(t.pane_header)
+                                                    .text_size(px(11.))
+                                                    .text_color(t.muted)
+                                                    .child(format!(
+                                                        "v{}",
+                                                        crate::updater::CURRENT_VERSION
+                                                    )),
+                                            )
+                                            .child(div().text_color(t.muted).child("→"))
+                                            .child(
+                                                div()
+                                                    .px(px(8.))
+                                                    .py(px(3.))
+                                                    .rounded_full()
+                                                    .bg(t.accent.opacity(0.16))
+                                                    .text_size(px(11.))
+                                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                                    .text_color(t.accent)
+                                                    .child(format!("v{}", info.version)),
+                                            )
+                                            .when_some(size_label, |s, sz| {
+                                                s.child(
+                                                    div()
+                                                        .text_size(px(11.))
+                                                        .text_color(t.muted)
+                                                        .child(sz),
+                                                )
+                                            }),
+                                    )
+                                    .child(
+                                        button(
+                                            "open-release-page",
+                                            "在 GitHub 查看",
+                                            ButtonStyle::Ghost,
+                                            t,
                                         )
-                                        .child(div().text_color(t.muted).child("→"))
-                                        .child(
-                                            div()
-                                                .px(px(8.))
-                                                .py(px(3.))
-                                                .rounded_full()
-                                                .bg(t.accent.opacity(0.16))
-                                                .text_size(px(11.))
-                                                .font_weight(gpui::FontWeight::SEMIBOLD)
-                                                .text_color(t.accent)
-                                                .child(format!("v{}", info.version)),
-                                        ),
-                                )
-                                .child(
-                                    button("open-release-page", "在 GitHub 查看", ButtonStyle::Ghost, t)
                                         .h(px(26.))
                                         .px(px(8.))
                                         .text_size(px(11.))
@@ -446,53 +461,375 @@ impl AppView {
                                                 .args(["/C", "start", "", &html_url])
                                                 .spawn();
                                         })),
-                                ),
-                        )
-                        .child(
-                            div()
-                                .text_size(px(11.5))
-                                .font_weight(gpui::FontWeight::MEDIUM)
-                                .text_color(t.text_secondary)
-                                .child("简要更新日志"),
-                        )
-                        .child(
-                            div()
-                                .id("update-notes")
-                                .max_h(px(220.))
-                                .overflow_y_scroll()
-                                .p(px(12.))
-                                .rounded(px(8.))
-                                .bg(t.input_bg)
-                                .border_1()
-                                .border_color(t.border_subtle)
-                                .text_size(px(12.))
-                                .text_color(t.text_secondary)
-                                .child(info.notes),
-                        )
-                        .when(downloading, |s| {
-                            s.child(
+                                    ),
+                            )
+                            .child(
                                 div()
                                     .text_size(px(11.5))
-                                    .text_color(t.accent)
-                                    .child("正在后台下载安装包，下载完成后将自动启动安装向导…"),
+                                    .font_weight(gpui::FontWeight::MEDIUM)
+                                    .text_color(t.text_secondary)
+                                    .child("简要更新日志"),
                             )
-                        })
-                        .into_any_element();
-                    (
-                        "发现 CliDeck 新版本",
-                        "点击下方按钮可直接下载安装包并升级",
-                        body,
-                        if downloading {
-                            None
-                        } else if has_installer {
-                            Some("下载并安装更新")
+                            .child(
+                                div()
+                                    .id("update-notes")
+                                    .max_h(px(210.))
+                                    .overflow_y_scroll()
+                                    .p(px(12.))
+                                    .rounded(px(8.))
+                                    .bg(t.input_bg)
+                                    .border_1()
+                                    .border_color(t.border_subtle)
+                                    .text_size(px(12.))
+                                    .text_color(t.text_secondary)
+                                    .child(info.notes),
+                            )
+                            .when(running_terminals > 0, |s| {
+                                let hint = if running_agents > 0 {
+                                    format!(
+                                        "当前有 {running_terminals} 个终端运行中（含 {running_agents} 个活跃智能体）。下载过程不会中断会话，完成后会再次提醒你确认安装。"
+                                    )
+                                } else {
+                                    format!(
+                                        "当前有 {running_terminals} 个终端运行中。下载过程不会中断会话，完成后会由你手动确认再安装。"
+                                    )
+                                };
+                                s.child(
+                                    div()
+                                        .p(px(10.))
+                                        .rounded(px(8.))
+                                        .bg(amber.opacity(0.10))
+                                        .border_1()
+                                        .border_color(amber.opacity(0.32))
+                                        .flex()
+                                        .items_start()
+                                        .gap(px(8.))
+                                        .text_size(px(11.5))
+                                        .text_color(amber)
+                                        .child(icon(Icon::AlertTriangle, 14., amber))
+                                        .child(div().flex_1().min_w_0().child(hint)),
+                                )
+                            })
+                            .child(
+                                div()
+                                    .pt(px(4.))
+                                    .flex()
+                                    .items_center()
+                                    .justify_end()
+                                    .gap(px(8.))
+                                    .child(
+                                        button("update-later", "稍后再说", ButtonStyle::Secondary, t)
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                this.close_modal(window, cx);
+                                            })),
+                                    )
+                                    .when(has_installer, |s| {
+                                        s.child(
+                                            button(
+                                                "update-start-download",
+                                                "下载更新",
+                                                ButtonStyle::Primary,
+                                                t,
+                                            )
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.start_download_update(cx);
+                                            })),
+                                        )
+                                    }),
+                            )
+                            .into_any_element();
+                        (
+                            "发现 CliDeck 新版本",
+                            "先下载安装包，下载完成后由你确认再执行安装",
+                            body,
+                            None,
+                            540.,
+                        )
+                    }
+                    crate::updater::UpdateState::Downloading { info, progress } => {
+                        let frac = progress.fraction().unwrap_or(0.0);
+                        let pct_text = progress
+                            .percent()
+                            .map(|p| format!("{p}%"))
+                            .unwrap_or_else(|| "下载中…".into());
+                        let bytes_text = match progress.total_bytes {
+                            Some(total) => format!(
+                                "{} / {}",
+                                crate::updater::format_bytes(progress.downloaded_bytes),
+                                crate::updater::format_bytes(total)
+                            ),
+                            None => crate::updater::format_bytes(progress.downloaded_bytes),
+                        };
+                        let speed_text = if progress.speed_bps > 0 {
+                            format!("{}/s", crate::updater::format_bytes(progress.speed_bps))
                         } else {
-                            None
-                        },
-                        520.,
-                    )
-                } else {
-                    (
+                            "正在连接服务器…".into()
+                        };
+                        let body = div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(14.))
+                            .child(
+                                div()
+                                    .p(px(14.))
+                                    .rounded(px(10.))
+                                    .bg(t.input_bg)
+                                    .border_1()
+                                    .border_color(t.border_subtle)
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(10.))
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .justify_between()
+                                            .child(
+                                                div()
+                                                    .text_size(px(12.5))
+                                                    .font_weight(gpui::FontWeight::MEDIUM)
+                                                    .text_color(t.text)
+                                                    .child(format!(
+                                                        "正在下载 CliDeck v{} 安装包…",
+                                                        info.version
+                                                    )),
+                                            )
+                                            .child(
+                                                div()
+                                                    .font_family("Cascadia Mono")
+                                                    .text_size(px(12.5))
+                                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                                    .text_color(t.accent)
+                                                    .child(pct_text),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .w_full()
+                                            .h(px(8.))
+                                            .rounded_full()
+                                            .bg(t.surface)
+                                            .border_1()
+                                            .border_color(t.border_subtle)
+                                            .overflow_hidden()
+                                            .child(
+                                                div()
+                                                    .h_full()
+                                                    .w(gpui::relative(frac.max(0.02)))
+                                                    .rounded_full()
+                                                    .bg(t.accent),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .justify_between()
+                                            .text_size(px(11.))
+                                            .text_color(t.muted)
+                                            .child(bytes_text)
+                                            .child(speed_text),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(11.5))
+                                    .text_color(t.muted)
+                                    .child("下载过程完全在后台进行，不会影响当前运行中的终端与智能体；下载完成后会提示你确认安装。"),
+                            )
+                            .child(
+                                div()
+                                    .pt(px(4.))
+                                    .flex()
+                                    .items_center()
+                                    .justify_end()
+                                    .gap(px(8.))
+                                    .child(
+                                        button("update-cancel-dl", "取消下载", ButtonStyle::Ghost, t)
+                                            .text_color(t.danger)
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.cancel_download_update(cx);
+                                            })),
+                                    )
+                                    .child(
+                                        button(
+                                            "update-bg-dl",
+                                            "后台继续下载",
+                                            ButtonStyle::Secondary,
+                                            t,
+                                        )
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.close_modal(window, cx);
+                                        })),
+                                    ),
+                            )
+                            .into_any_element();
+                        (
+                            "正在下载更新",
+                            "你可以关闭此窗口继续工作，右下角会实时显示下载进度",
+                            body,
+                            None,
+                            500.,
+                        )
+                    }
+                    crate::updater::UpdateState::ReadyToInstall {
+                        info,
+                        installer_path,
+                    } => {
+                        let folder = installer_path
+                            .parent()
+                            .map(std::path::Path::to_path_buf)
+                            .unwrap_or_else(|| installer_path.clone());
+                        let body = div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(13.))
+                            .child(
+                                div()
+                                    .p(px(12.))
+                                    .rounded(px(9.))
+                                    .bg(t.green.opacity(0.11))
+                                    .border_1()
+                                    .border_color(t.green.opacity(0.32))
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap(px(8.))
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(8.))
+                                            .text_size(px(12.5))
+                                            .font_weight(gpui::FontWeight::MEDIUM)
+                                            .text_color(t.green)
+                                            .child(icon(Icon::Check, 15., t.green))
+                                            .child(format!(
+                                                "CliDeck v{} 安装包已下载完成",
+                                                info.version
+                                            )),
+                                    )
+                                    .child(
+                                        button(
+                                            "update-open-folder",
+                                            "打开所在目录",
+                                            ButtonStyle::Ghost,
+                                            t,
+                                        )
+                                        .h(px(26.))
+                                        .px(px(8.))
+                                        .text_size(px(11.))
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.open_explorer(folder.clone(), cx);
+                                        })),
+                                    ),
+                            )
+                            .when(running_terminals > 0, |s| {
+                                let title_warn = if running_agents > 0 {
+                                    format!(
+                                        "检测到 {running_terminals} 个终端运行中（含 {running_agents} 个活跃智能体）"
+                                    )
+                                } else {
+                                    format!("检测到 {running_terminals} 个运行中的终端会话")
+                                };
+                                s.child(
+                                    div()
+                                        .p(px(12.))
+                                        .rounded(px(9.))
+                                        .bg(amber.opacity(0.11))
+                                        .border_1()
+                                        .border_color(amber.opacity(0.4))
+                                        .flex()
+                                        .items_start()
+                                        .gap(px(10.))
+                                        .child(icon(Icon::AlertTriangle, 16., amber))
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .flex()
+                                                .flex_col()
+                                                .gap(px(4.))
+                                                .child(
+                                                    div()
+                                                        .text_size(px(12.5))
+                                                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                                                        .text_color(amber)
+                                                        .child(title_warn),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .text_size(px(11.5))
+                                                        .text_color(t.text_secondary)
+                                                        .child("现在安装会关闭 CliDeck 并结束所有本地内置终端（Herdr 编排会话在后台保持存活）。强烈建议等当前 Codex / Claude 任务结束后再点击右下角安装。"),
+                                                ),
+                                        ),
+                                )
+                            })
+                            .when(running_terminals == 0, |s| {
+                                s.child(
+                                    div()
+                                        .text_size(px(12.))
+                                        .text_color(t.text_secondary)
+                                        .child("当前无活跃终端，点击下方按钮将安全退出 CliDeck 并启动安装向导覆盖升级，原有项目与设置不受影响。"),
+                                )
+                            })
+                            .child(
+                                div()
+                                    .pt(px(4.))
+                                    .flex()
+                                    .items_center()
+                                    .justify_end()
+                                    .gap(px(8.))
+                                    .child(
+                                        button(
+                                            "update-install-later",
+                                            if running_terminals > 0 {
+                                                "稍后安装（保留当前会话）"
+                                            } else {
+                                                "稍后安装"
+                                            },
+                                            ButtonStyle::Secondary,
+                                            t,
+                                        )
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.close_modal(window, cx);
+                                        })),
+                                    )
+                                    .child(
+                                        button(
+                                            "update-install-now",
+                                            if running_terminals > 0 {
+                                                "仍要结束会话并安装"
+                                            } else {
+                                                "立即退出并安装"
+                                            },
+                                            if running_terminals > 0 {
+                                                ButtonStyle::Danger
+                                            } else {
+                                                ButtonStyle::Primary
+                                            },
+                                            t,
+                                        )
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.install_downloaded_update(cx);
+                                        })),
+                                    ),
+                            )
+                            .into_any_element();
+                        (
+                            "更新已就绪",
+                            if running_terminals > 0 {
+                                "请确认是否中断当前终端会话并安装更新"
+                            } else {
+                                "确认后将退出程序并启动安装向导"
+                            },
+                            body,
+                            None,
+                            520.,
+                        )
+                    }
+                    _ => (
                         "软件更新",
                         "",
                         div()
@@ -504,7 +841,7 @@ impl AppView {
                             .into_any_element(),
                         None,
                         420.,
-                    )
+                    ),
                 }
             }
         };
@@ -926,9 +1263,15 @@ impl AppView {
                     }
                 }
             }
-            Some(Modal::Update) => {
-                self.download_and_install_update(cx);
-            }
+            Some(Modal::Update) => match &self.update_state {
+                crate::updater::UpdateState::Available(_) => self.start_download_update(cx),
+                crate::updater::UpdateState::ReadyToInstall { .. }
+                    if self.running_terminal_count(cx) == 0 =>
+                {
+                    self.install_downloaded_update(cx);
+                }
+                _ => {}
+            },
             Some(Modal::Move(_)) => {}
             None => {
                 if let Some(id) = self.state.selected.clone() {
