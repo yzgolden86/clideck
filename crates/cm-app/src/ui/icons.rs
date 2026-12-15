@@ -2,28 +2,15 @@
 //! GPUI requires an explicit `.text_color(...)` tint on each `Svg` element.
 use super::theme::Theme;
 use cm_core::presets::find_preset;
-use gpui::{
-    AnyElement, AssetSource, BoxShadow, Div, Hsla, Img, SharedString, Svg, div, hsla, img,
-    linear_color_stop, linear_gradient, point, prelude::*, px, rgb, svg,
-};
+use gpui::{AnyElement, AssetSource, Hsla, Img, SharedString, Svg, img, prelude::*, px, rgb, svg};
 use std::borrow::Cow;
 
 pub(crate) const BRAND_LOGO_PATH: &str = "brand/clideck.png";
 const BRAND_LOGO_PNG: &[u8] = include_bytes!("../../../../assets/clideck-128.png");
 
+/// Multi-color gradient brand PNGs supersampled to 36x36 for crisp DirectX 11 sampling.
+/// Monochrome brands render via pure vector SVG (`svg()`) directly at target device pixels.
 const BRAND_PNG_ASSETS: &[(&str, &[u8])] = &[
-    (
-        "brands/claude.png",
-        include_bytes!("../../../../assets/brands/claude.png"),
-    ),
-    (
-        "brands/openai-dark.png",
-        include_bytes!("../../../../assets/brands/openai-dark.png"),
-    ),
-    (
-        "brands/openai-light.png",
-        include_bytes!("../../../../assets/brands/openai-light.png"),
-    ),
     (
         "brands/gemini.png",
         include_bytes!("../../../../assets/brands/gemini.png"),
@@ -33,44 +20,12 @@ const BRAND_PNG_ASSETS: &[(&str, &[u8])] = &[
         include_bytes!("../../../../assets/brands/antigravity.png"),
     ),
     (
-        "brands/opencode-dark.png",
-        include_bytes!("../../../../assets/brands/opencode-dark.png"),
-    ),
-    (
-        "brands/opencode-light.png",
-        include_bytes!("../../../../assets/brands/opencode-light.png"),
-    ),
-    (
         "brands/kimi-dark.png",
         include_bytes!("../../../../assets/brands/kimi-dark.png"),
     ),
     (
         "brands/kimi-light.png",
         include_bytes!("../../../../assets/brands/kimi-light.png"),
-    ),
-    (
-        "brands/qwen.png",
-        include_bytes!("../../../../assets/brands/qwen.png"),
-    ),
-    (
-        "brands/copilot-dark.png",
-        include_bytes!("../../../../assets/brands/copilot-dark.png"),
-    ),
-    (
-        "brands/copilot-light.png",
-        include_bytes!("../../../../assets/brands/copilot-light.png"),
-    ),
-    (
-        "brands/grok-dark.png",
-        include_bytes!("../../../../assets/brands/grok-dark.png"),
-    ),
-    (
-        "brands/grok-light.png",
-        include_bytes!("../../../../assets/brands/grok-light.png"),
-    ),
-    (
-        "brands/deepseek.png",
-        include_bytes!("../../../../assets/brands/deepseek.png"),
     ),
 ];
 
@@ -86,7 +41,7 @@ macro_rules! define_icons {
             fn source(self) -> &'static str { match self {
                 $(Self::$name => concat!("<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"", $size,
                     "\" height=\"", $size, "\" viewBox=\"0 0 ", $size, " ", $size,
-                    "\" fill=\"none\" stroke=\"#000000\" stroke-width=\"1.65\" stroke-linecap=\"round\" stroke-linejoin=\"round\">",
+                    "\" fill=\"none\" stroke=\"#000000\" stroke-width=\"1.35\" stroke-linecap=\"round\" stroke-linejoin=\"round\">",
                     $body, "</svg>"),)*
             }}
         }
@@ -94,23 +49,26 @@ macro_rules! define_icons {
 }
 
 define_icons! {
-    Folder, "24", r##"<path d="M3 7a2.2 2.2 0 0 1 2.2-2.2h4.2l2 2.2H18.8A2.2 2.2 0 0 1 21 9.2v8.6a2.2 2.2 0 0 1-2.2 2.2H5.2A2.2 2.2 0 0 1 3 17.8Z" fill="#000000" fill-opacity="0.18"/>"##;
-    FolderOpen, "24", r##"<path d="M3 10.2V7a2 2 0 0 1 2-2h4.4l2 2H19a2 2 0 0 1 2 2v1.2M3.3 10.6h17.4l-2.1 7.6a1.9 1.9 0 0 1-1.8 1.3H6.2a1.9 1.9 0 0 1-1.8-1.3Z" fill="#000000" fill-opacity="0.18"/>"##;
-    FolderPlus, "24", r##"<path d="M3 7a2 2 0 0 1 2-2h4.5l2 2H19a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2Z" fill="#000000" fill-opacity="0.14"/><path d="M12 11v6m-3-3h6"/>"##;
-    ChevronRight, "24", r#"<path d="m9.5 6.5 5.5 5.5-5.5 5.5"/>"#;
-    ChevronDown, "24", r#"<path d="m6.5 9.5 5.5 5.5 5.5-5.5"/>"#;
-    Plus, "24", r#"<path d="M12 4.75v14.5M4.75 12h14.5" stroke-width="1.8"/>"#;
-    Minus, "24", r#"<path d="M5.5 12h13" stroke-width="1.85"/>"#;
-    Play, "24", r##"<path d="M7.2 5.4a1.4 1.4 0 0 1 2.1-1.2l9.8 6.4a1.4 1.4 0 0 1 0 2.4l-9.8 6.4a1.4 1.4 0 0 1-2.1-1.2Z" fill="#000000" fill-opacity="0.24"/>"##;
-    Search, "24", r##"<circle cx="10" cy="10" r="5.5" fill="#000000" fill-opacity="0.12"/><path d="m14 14 5.5 5.5"/>"##;
-    X, "24", r#"<path d="m6.5 6.5 11 11m0-11-11 11"/>"#;
-    Terminal, "24", r##"<rect x="3" y="4" width="18" height="16" rx="3.2" fill="#000000" fill-opacity="0.16"/><path d="m7.5 9.5 3 2.5-3 2.5m5.5 0h3.5"/>"##;
-    SplitHorizontal, "24", r##"<rect x="4" y="4" width="16" height="16" rx="3" fill="#000000" fill-opacity="0.08"/><rect x="6" y="6" width="5" height="12" rx="1.2" fill="#000000" fill-opacity="0.28" stroke="none"/><path d="M12 4.75v14.5"/>"##;
-    SplitVertical, "24", r##"<rect x="4" y="4" width="16" height="16" rx="3" fill="#000000" fill-opacity="0.08"/><rect x="6" y="6" width="12" height="5" rx="1.2" fill="#000000" fill-opacity="0.28" stroke="none"/><path d="M4.75 12h14.5"/>"##;
-    ExternalLink, "24", r##"<rect x="4.5" y="6.5" width="13.5" height="13.5" rx="2.5" fill="#000000" fill-opacity="0.14" stroke="none"/><path d="M14.5 4h5.5v5.5m0-5.5-9.5 9.5m-.5-7H6.5a2 2 0 0 0-2 2v9a2 2 0 0 0 2 2h9a2 2 0 0 0 2-2V14"/>"##;
-    Maximize, "24", r#"<path d="M8.5 4.5H5a.5.5 0 0 0-.5.5v3.5m10-4H19a.5.5 0 0 1 .5.5v3.5M4.5 15.5V19a.5.5 0 0 0 .5.5h3.5M19.5 15.5V19a.5.5 0 0 1-.5.5H16"/>"#;
-    Minimize, "24", r#"<path d="M4.5 8H8a.5.5 0 0 0 .5-.5V4.5m7 0V7.5a.5.5 0 0 0 .5.5h3.5M8.5 19.5V16a.5.5 0 0 0-.5-.5H4.5m15 0H16a.5.5 0 0 0-.5.5v3.5"/>"#;
-    Settings, "24", r##"<path d="m9 3-.6 2.6-2.3 1.3-2.5-.7L2 9l1.9 1.9v2.2L2 15l1.6 2.8 2.5-.7 2.3 1.3L9 21h6l.6-2.6 2.3-1.3 2.5.7L22 15l-1.9-1.9v-2.2L22 9l-1.6-2.8-2.5.7-2.3-1.3L15 3Z" fill="#000000" fill-opacity="0.14"/><circle cx="12" cy="12" r="3"/>"##;
+    Folder, "24", r##"<path d="M3.5 7.4A2.4 2.4 0 0 1 5.9 5h3.55a2 2 0 0 1 1.48.66l1.12 1.24h6.05a2.4 2.4 0 0 1 2.4 2.4v7.9a2.4 2.4 0 0 1-2.4 2.4H5.9a2.4 2.4 0 0 1-2.4-2.4Z" fill="#000000" fill-opacity="0.11"/>"##;
+    FolderOpen, "24", r##"<path d="M3.5 9.8V7.3A2.3 2.3 0 0 1 5.8 5h3.6a1.9 1.9 0 0 1 1.42.63l1.08 1.22h6.3a2.3 2.3 0 0 1 2.3 2.3v.65" fill="#000000" fill-opacity="0.06"/><path d="M3.2 10.9a1.4 1.4 0 0 1 1.37-1.1h14.86a1.4 1.4 0 0 1 1.35 1.74l-1.56 6.3a2 2 0 0 1-1.94 1.56H6.72a2 2 0 0 1-1.94-1.56Z" fill="#000000" fill-opacity="0.13"/>"##;
+    FolderPlus, "24", r##"<path d="M3.5 7.4A2.3 2.3 0 0 1 5.8 5.1h3.6l1.9 2.1h6.9a2.3 2.3 0 0 1 2.3 2.3v7.8a2.3 2.3 0 0 1-2.3 2.3H5.8a2.3 2.3 0 0 1-2.3-2.3Z" fill="#000000" fill-opacity="0.09"/><path d="M12 11v5.5m-2.75-2.75h5.5"/>"##;
+    ChevronRight, "24", r#"<path d="m9.5 6.8 5.2 5.2-5.2 5.2"/>"#;
+    ChevronDown, "24", r#"<path d="m6.8 9.5 5.2 5.2 5.2-5.2"/>"#;
+    ChevronUp, "24", r#"<path d="m6.8 14.5 5.2-5.2 5.2 5.2"/>"#;
+    History, "24", r##"<path d="M3.75 12a8.25 8.25 0 1 0 2.4-5.85L3.75 8.5"/><path d="M3.75 4.25V8.5H8"/><path d="M12 7.75V12l2.9 1.7"/>"##;
+    Cpu, "24", r##"<rect x="6.5" y="6.5" width="11" height="11" rx="2.2" fill="#000000" fill-opacity="0.10"/><rect x="9.75" y="9.75" width="4.5" height="4.5" rx="0.9" fill="#000000" fill-opacity="0.18"/><path d="M9.5 3.75V6.5m5-2.75V6.5m-5 11v2.75m5-2.75v2.75M3.75 9.5H6.5m-2.75 5H6.5m11-5h2.75m-2.75 5h2.75"/>"##;
+    Plus, "24", r#"<path d="M12 5v14M5 12h14" stroke-width="1.5"/>"#;
+    Minus, "24", r#"<path d="M5.5 12h13" stroke-width="1.5"/>"#;
+    Play, "24", r##"<path d="M7.4 5.6a1.4 1.4 0 0 1 2.1-1.2l9.4 6.2a1.4 1.4 0 0 1 0 2.4l-9.4 6.2a1.4 1.4 0 0 1-2.1-1.2Z" fill="#000000" fill-opacity="0.16"/>"##;
+    Search, "24", r##"<circle cx="10.2" cy="10.2" r="5.6" fill="#000000" fill-opacity="0.07"/><path d="m14.4 14.4 5.1 5.1"/>"##;
+    X, "24", r#"<path d="m6.75 6.75 10.5 10.5m0-10.5-10.5 10.5"/>"#;
+    Terminal, "24", r##"<rect x="3.25" y="4.5" width="17.5" height="15" rx="3.4" fill="#000000" fill-opacity="0.09"/><path d="m7.75 9.6 2.9 2.4-2.9 2.4m4.75.1h3.75" stroke-width="1.4"/>"##;
+    SplitHorizontal, "24", r##"<rect x="4" y="4.25" width="16" height="15.5" rx="3" fill="#000000" fill-opacity="0.06"/><rect x="6" y="6.25" width="4.8" height="11.5" rx="1.1" fill="#000000" fill-opacity="0.18" stroke="none"/><path d="M12 4.75v14.5"/>"##;
+    SplitVertical, "24", r##"<rect x="4" y="4.25" width="16" height="15.5" rx="3" fill="#000000" fill-opacity="0.06"/><rect x="6" y="6.25" width="12" height="4.8" rx="1.1" fill="#000000" fill-opacity="0.18" stroke="none"/><path d="M4.75 12h14.5"/>"##;
+    ExternalLink, "24", r##"<rect x="4.5" y="6.5" width="13" height="13" rx="2.4" fill="#000000" fill-opacity="0.08" stroke="none"/><path d="M14.5 4.25h5.25V9.5m0-5.25-9.25 9.25m-.5-6.75H6.5a2 2 0 0 0-2 2v8.75a2 2 0 0 0 2 2h8.75a2 2 0 0 0 2-2V14"/>"##;
+    Maximize, "24", r#"<path d="M8.5 4.75H5.25a.5.5 0 0 0-.5.5V8.5m10.75-3.75h3.25a.5.5 0 0 1 .5.5V8.5M4.75 15.5v3.25a.5.5 0 0 0 .5.5H8.5m10.75-3.75v3.25a.5.5 0 0 1-.5.5H15.5"/>"#;
+    Minimize, "24", r#"<path d="M4.75 8.25H8a.5.5 0 0 0 .5-.5V4.75m7 0v3a.5.5 0 0 0 .5.5h3.25M8.5 19.25V16a.5.5 0 0 0-.5-.5H4.75m14.5 0H16a.5.5 0 0 0-.5.5v3.25"/>"#;
+    Settings, "24", r##"<path d="m9.2 3.4-.55 2.4-2.2 1.25-2.35-.65L2.5 9.1l1.8 1.8v2.2l-1.8 1.8 1.6 2.7 2.35-.65 2.2 1.25.55 2.4h5.6l.55-2.4 2.2-1.25 2.35.65 1.6-2.7-1.8-1.8v-2.2l1.8-1.8-1.6-2.7-2.35.65-2.2-1.25-.55-2.4Z" fill="#000000" fill-opacity="0.09"/><circle cx="12" cy="12" r="2.9"/>"##;
     Command, "24", r#"<path d="M8 8V5.5a2.5 2.5 0 1 0-2.5 2.5h13A2.5 2.5 0 1 0 16 5.5v13a2.5 2.5 0 1 0 2.5-2.5h-13A2.5 2.5 0 1 0 8 18.5Z"/>"#;
     Pin, "24", r##"<path d="m14.8 3.2 6 6-3.8 1.1-2.9 4.7v2.8l-7.9-7.9h2.8l4.7-2.9Z" fill="#000000" fill-opacity="0.20"/><path d="m10.5 13.5-6.5 6.5"/>"##;
     GitBranch, "24", r#"<circle cx="6" cy="5.5" r="2"/><circle cx="6" cy="18.5" r="2"/><circle cx="18" cy="5.5" r="2"/><path d="M6 7.5v9m12-9a8 8 0 0 1-8 8H6"/>"#;
@@ -118,9 +76,9 @@ define_icons! {
     PanelLeftClose, "24", r##"<rect x="3" y="4" width="18" height="16" rx="3" fill="#000000" fill-opacity="0.08"/><rect x="4.8" y="5.8" width="4.4" height="12.4" rx="1.2" fill="#000000" fill-opacity="0.26" stroke="none"/><path d="M10.5 4v16m5.2-11-3 3 3 3"/>"##;
     PanelLeftOpen, "24", r##"<rect x="3" y="4" width="18" height="16" rx="3" fill="#000000" fill-opacity="0.08"/><rect x="4.8" y="5.8" width="4.4" height="12.4" rx="1.2" fill="#000000" fill-opacity="0.26" stroke="none"/><path d="M10.5 4v16m3-11 3 3-3 3"/>"##;
     Link, "24", r#"<path d="m10 13 4-4m-7 6-1 1a4 4 0 0 0 6 6l4-4a4 4 0 0 0 0-6m1-3 1-1a4 4 0 0 0-6-6L8 6a4 4 0 0 0 0 6"/>"#;
-    Check, "24", r#"<path d="m5 12.5 4.2 4.2L19 6.8" stroke-width="1.9"/>"#;
-    Copy, "24", r##"<rect x="8.5" y="8.5" width="12" height="12" rx="2.4" fill="#000000" fill-opacity="0.18"/><path d="M15.5 8.5V5.5a2 2 0 0 0-2-2h-8a2 2 0 0 0-2 2v8a2 2 0 0 0 2 2h3"/>"##;
-    Clipboard, "24", r##"<rect x="5" y="5" width="14" height="16" rx="2.5" fill="#000000" fill-opacity="0.16"/><rect x="8.5" y="3" width="7" height="3.5" rx="1.2" fill="#000000" fill-opacity="0.32"/><path d="M9 12h6m-6 4h4"/>"##;
+    Check, "24", r#"<path d="m5.25 12.5 4.1 4.1L18.75 7.2" stroke-width="1.6"/>"#;
+    Copy, "24", r##"<rect x="8.75" y="8.75" width="11.5" height="11.5" rx="2.3" fill="#000000" fill-opacity="0.10"/><path d="M15.25 8.75V5.75a2 2 0 0 0-2-2h-7.5a2 2 0 0 0-2 2v7.5a2 2 0 0 0 2 2h3"/>"##;
+    Clipboard, "24", r##"<rect x="5.25" y="5.25" width="13.5" height="15.5" rx="2.4" fill="#000000" fill-opacity="0.09"/><rect x="8.75" y="3.25" width="6.5" height="3.25" rx="1.1" fill="#000000" fill-opacity="0.20"/><path d="M9 12h6m-6 3.75h4"/>"##;
     SelectAll, "24", r##"<rect x="4" y="4" width="16" height="16" rx="2.5" stroke-dasharray="3 2.5"/><rect x="8" y="8" width="8" height="8" rx="1.2" fill="#000000" fill-opacity="0.24"/>"##;
     Trash, "24", r##"<path d="M5.5 6.5h13l-.9 13a2 2 0 0 1-2 1.8H8.4a2 2 0 0 1-2-1.8Z" fill="#000000" fill-opacity="0.16"/><path d="M3.5 6.5h17M9 6.5V4a1 1 0 0 1 1-1h4a1 1 0 0 1 1 1v2.5M10 11v6m4-6v6"/>"##;
     Edit, "24", r##"<path d="m15.8 3.6 4.6 4.6L9.2 19.4l-5.2 1 1-5.2Z" fill="#000000" fill-opacity="0.16"/><path d="m13.8 5.6 4.6 4.6"/>"##;
@@ -139,8 +97,8 @@ define_icons! {
     Bot, "24", r##"<rect x="4" y="8" width="16" height="12" rx="3.2" fill="#000000" fill-opacity="0.16"/><path d="M12 4v4M9 13v2m6-2v2M2 14h2m16 0h2"/><circle cx="12" cy="3.5" r="1"/>"##;
     Zap, "24", r##"<path d="M13 2 4 14h7l-1 8 9-12h-7Z" fill="#000000" fill-opacity="0.20"/>"##;
     Merge, "24", r#"<path d="M8 6h8M4 12h16M8 18h8M6 9l-3 3 3 3m12-6 3 3-3 3"/>"#;
-    Timeline, "24", r##"<circle cx="6.5" cy="6.5" r="1.75" fill="#000000" fill-opacity="0.24"/><circle cx="6.5" cy="12" r="1.75" fill="#000000" fill-opacity="0.24"/><circle cx="6.5" cy="17.5" r="1.75" fill="#000000" fill-opacity="0.24"/><path d="M6.5 8.25v2m0 3.5v2m5-7.25h8m-8 5.5H18m-6.5 5.5h8"/>"##;
-    MoreHorizontal, "24", r##"<circle cx="6" cy="12" r="1.6" fill="#000000" stroke="none"/><circle cx="12" cy="12" r="1.6" fill="#000000" stroke="none"/><circle cx="18" cy="12" r="1.6" fill="#000000" stroke="none"/>"##;
+    Timeline, "24", r##"<circle cx="6.5" cy="6.5" r="1.5" fill="#000000" fill-opacity="0.16"/><circle cx="6.5" cy="12" r="1.5" fill="#000000" fill-opacity="0.16"/><circle cx="6.5" cy="17.5" r="1.5" fill="#000000" fill-opacity="0.16"/><path d="M6.5 8v2.5m0 3V16m4.75-9.5h8m-8 5.5h6.5m-6.5 5.5h8"/>"##;
+    MoreHorizontal, "24", r##"<circle cx="6.25" cy="12" r="1.3" fill="#000000" stroke="none"/><circle cx="12" cy="12" r="1.3" fill="#000000" stroke="none"/><circle cx="17.75" cy="12" r="1.3" fill="#000000" stroke="none"/>"##;
     WinMinimize, "16", r#"<path d="M3 8.5h10" stroke-width="1.2"/>"#;
     WinMaximize, "16", r#"<path d="M3.5 3.5h9v9h-9Z" stroke-width="1.2"/>"#;
     WinRestore, "16", r#"<path d="M5.5 5.5v-3h8v8h-3m-8-5h8v8h-8Z" stroke-width="1.2"/>"#;
@@ -228,18 +186,14 @@ pub(crate) fn cli_icon_for(cli_tool: &str) -> Icon {
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct CliBrandStyle {
     pub icon: Icon,
-    pub top: Hsla,
-    pub bottom: Hsla,
     pub accent: Hsla,
 }
 
-/// Curated brand accent tokens for preview cards, stripes, and fallback SVG glyphs.
+/// Curated brand accent tokens for preview bars and fallback SVG glyphs.
 pub(crate) fn cli_brand_style(cli_tool: &str, is_dark: bool) -> CliBrandStyle {
     if cli_tool.trim() == "__custom" {
         return CliBrandStyle {
             icon: Icon::Command,
-            top: rgb(0x64748b).into(),
-            bottom: rgb(0x334155).into(),
             accent: if is_dark {
                 rgb(0x94a3b8).into()
             } else {
@@ -248,127 +202,32 @@ pub(crate) fn cli_brand_style(cli_tool: &str, is_dark: bool) -> CliBrandStyle {
         };
     }
     let icon_mark = cli_icon_for(cli_tool);
-    match icon_mark {
-        Icon::CliClaude => CliBrandStyle {
-            icon: icon_mark,
-            top: rgb(0xec8962).into(),
-            bottom: rgb(0xc45a35).into(),
-            accent: if is_dark {
-                rgb(0xf08c67).into()
-            } else {
-                rgb(0xc85c37).into()
-            },
-        },
-        Icon::CliCodex => CliBrandStyle {
-            icon: icon_mark,
-            top: rgb(0x343b48).into(),
-            bottom: rgb(0x141820).into(),
-            accent: if is_dark {
-                rgb(0xf8fafc).into()
-            } else {
-                rgb(0x0f172a).into()
-            },
-        },
-        Icon::CliGemini => CliBrandStyle {
-            icon: icon_mark,
-            top: rgb(0x4285f4).into(),
-            bottom: rgb(0x34a853).into(),
-            accent: if is_dark {
-                rgb(0x73adff).into()
-            } else {
-                rgb(0x2563eb).into()
-            },
-        },
-        Icon::CliAgy => CliBrandStyle {
-            icon: icon_mark,
-            top: rgb(0x4285f4).into(),
-            bottom: rgb(0x34a853).into(),
-            accent: if is_dark {
-                rgb(0x60a5fa).into()
-            } else {
-                rgb(0x2563eb).into()
-            },
-        },
-        Icon::CliOpencode => CliBrandStyle {
-            icon: icon_mark,
-            top: rgb(0x475569).into(),
-            bottom: rgb(0x1e293b).into(),
-            accent: if is_dark {
-                rgb(0xe2e8f0).into()
-            } else {
-                rgb(0x1e293b).into()
-            },
-        },
-        Icon::CliKimi => CliBrandStyle {
-            icon: icon_mark,
-            top: rgb(0x38bdf8).into(),
-            bottom: rgb(0x2563eb).into(),
-            accent: if is_dark {
-                rgb(0x60a5fa).into()
-            } else {
-                rgb(0x1d4ed8).into()
-            },
-        },
-        Icon::CliQwen => CliBrandStyle {
-            icon: icon_mark,
-            top: rgb(0x3b82f6).into(),
-            bottom: rgb(0x4f46e5).into(),
-            accent: if is_dark {
-                rgb(0x60a5fa).into()
-            } else {
-                rgb(0x2563eb).into()
-            },
-        },
-        Icon::CliPi => CliBrandStyle {
-            icon: icon_mark,
-            top: rgb(0xfbbf24).into(),
-            bottom: rgb(0xd97706).into(),
-            accent: if is_dark {
-                rgb(0xfbbf24).into()
-            } else {
-                rgb(0xb45309).into()
-            },
-        },
-        Icon::CliCopilot => CliBrandStyle {
-            icon: icon_mark,
-            top: rgb(0x94a3b8).into(),
-            bottom: rgb(0x475569).into(),
-            accent: if is_dark {
-                rgb(0xe2e8f0).into()
-            } else {
-                rgb(0x1e293b).into()
-            },
-        },
-        Icon::CliGrok => CliBrandStyle {
-            icon: icon_mark,
-            top: rgb(0x32353d).into(),
-            bottom: rgb(0x0b0c10).into(),
-            accent: if is_dark {
-                rgb(0xf1f5f9).into()
-            } else {
-                rgb(0x18181b).into()
-            },
-        },
-        Icon::CliDeepseek => CliBrandStyle {
-            icon: icon_mark,
-            top: rgb(0x5e7eff).into(),
-            bottom: rgb(0x324fd9).into(),
-            accent: if is_dark {
-                rgb(0x6e8bff).into()
-            } else {
-                rgb(0x2f4ad4).into()
-            },
-        },
-        _ => CliBrandStyle {
-            icon: icon_mark,
-            top: rgb(0x22c58b).into(),
-            bottom: rgb(0x0b8d63).into(),
-            accent: if is_dark {
-                rgb(0x34d399).into()
-            } else {
-                rgb(0x059669).into()
-            },
-        },
+    let accent: Hsla = match icon_mark {
+        Icon::CliClaude => if is_dark { rgb(0xe8835e) } else { rgb(0xc85c37) }.into(),
+        Icon::CliCodex => if is_dark { rgb(0xf8fafc) } else { rgb(0x0f172a) }.into(),
+        Icon::CliGemini => if is_dark { rgb(0x73adff) } else { rgb(0x2563eb) }.into(),
+        Icon::CliAgy => if is_dark { rgb(0x60a5fa) } else { rgb(0x2563eb) }.into(),
+        Icon::CliOpencode => if is_dark { rgb(0xf1f5f9) } else { rgb(0x1e293b) }.into(),
+        Icon::CliKimi => if is_dark { rgb(0x60a5fa) } else { rgb(0x1d4ed8) }.into(),
+        Icon::CliQwen => if is_dark { rgb(0x7c6cff) } else { rgb(0x615ced) }.into(),
+        Icon::CliPi => if is_dark { rgb(0xfbbf24) } else { rgb(0xb45309) }.into(),
+        Icon::CliCopilot => if is_dark { rgb(0xe2e8f0) } else { rgb(0x1e293b) }.into(),
+        Icon::CliGrok => if is_dark { rgb(0xf8fafc) } else { rgb(0x0f172a) }.into(),
+        Icon::CliDeepseek => if is_dark { rgb(0x5b7cff) } else { rgb(0x3b5bff) }.into(),
+        _ => if is_dark { rgb(0x7cc4fa) } else { rgb(0x0284c7) }.into(),
+    };
+    CliBrandStyle {
+        icon: icon_mark,
+        accent,
+    }
+}
+
+/// Refined cool titanium-periwinkle default tint for group folders when no custom color is set.
+pub(crate) fn default_folder_color(is_dark: bool) -> Hsla {
+    if is_dark {
+        rgb(0x88a4c8).into()
+    } else {
+        rgb(0x5b789c).into()
     }
 }
 
@@ -377,41 +236,20 @@ fn brand_png_path(cli_tool: &str, is_dark: bool) -> Option<&'static str> {
         return None;
     }
     match cli_icon_for(cli_tool) {
-        Icon::CliClaude => Some("brands/claude.png"),
-        Icon::CliCodex => Some(if is_dark {
-            "brands/openai-dark.png"
-        } else {
-            "brands/openai-light.png"
-        }),
         Icon::CliGemini => Some("brands/gemini.png"),
         Icon::CliAgy => Some("brands/antigravity.png"),
-        Icon::CliOpencode => Some(if is_dark {
-            "brands/opencode-dark.png"
-        } else {
-            "brands/opencode-light.png"
-        }),
         Icon::CliKimi => Some(if is_dark {
             "brands/kimi-dark.png"
         } else {
             "brands/kimi-light.png"
         }),
-        Icon::CliQwen => Some("brands/qwen.png"),
-        Icon::CliCopilot => Some(if is_dark {
-            "brands/copilot-dark.png"
-        } else {
-            "brands/copilot-light.png"
-        }),
-        Icon::CliGrok => Some(if is_dark {
-            "brands/grok-dark.png"
-        } else {
-            "brands/grok-light.png"
-        }),
-        Icon::CliDeepseek => Some("brands/deepseek.png"),
         _ => None,
     }
 }
 
-/// Pure, authentic full-color official vendor logo (no artificial colored box).
+/// Pure, transparent official vendor logo:
+/// vector SVG rasterized at exact device pixels for monochrome brands,
+/// and 36px supersampled transparent PNGs for multi-color gradient brands.
 pub(crate) fn cli_brand_logo(cli_tool: &str, size: f32, t: Theme) -> AnyElement {
     if let Some(path) = brand_png_path(cli_tool, t.is_dark) {
         return img(path)
@@ -423,70 +261,12 @@ pub(crate) fn cli_brand_logo(cli_tool: &str, size: f32, t: Theme) -> AnyElement 
     let style = cli_brand_style(cli_tool, t.is_dark);
     let mark = if cli_tool.trim() == "__custom" {
         Icon::Command
-    } else if style.icon == Icon::CliPi {
-        Icon::CliPi
-    } else {
+    } else if style.icon == Icon::CliShell {
         Icon::Terminal
+    } else {
+        style.icon
     };
     icon(mark, size, style.accent).into_any_element()
-}
-
-/// Neutral sculpted 3D glass tile housing the authentic full-color official vendor logo.
-pub(crate) fn cli_brand_badge(cli_tool: &str, size: f32, t: Theme) -> Div {
-    let radius = (size * 0.28).clamp(4.5, 9.5);
-    let logo_size = (size * 0.72).max(12.0);
-    let (tile_top, tile_bottom, rim, sheen): (Hsla, Hsla, Hsla, Hsla) = if t.is_dark {
-        (
-            rgb(0x1f2530).into(),
-            rgb(0x13171f).into(),
-            hsla(0., 0., 1., 0.14),
-            hsla(0., 0., 1., 0.08),
-        )
-    } else {
-        (
-            rgb(0xffffff).into(),
-            rgb(0xf1f5f9).into(),
-            hsla(0.6, 0.2, 0.15, 0.12),
-            hsla(0., 0., 1., 0.55),
-        )
-    };
-    div()
-        .relative()
-        .w(px(size))
-        .h(px(size))
-        .flex_shrink_0()
-        .rounded(px(radius))
-        .overflow_hidden()
-        .border_1()
-        .border_color(rim)
-        .bg(linear_gradient(
-            180.,
-            linear_color_stop(tile_top, 0.),
-            linear_color_stop(tile_bottom, 1.),
-        ))
-        .shadow(vec![BoxShadow {
-            color: hsla(0., 0., 0., if t.is_dark { 0.34 } else { 0.10 }),
-            offset: point(px(0.), px(1.5)),
-            blur_radius: px(4.0),
-            spread_radius: px(0.),
-        }])
-        .flex()
-        .items_center()
-        .justify_center()
-        .child(
-            div()
-                .absolute()
-                .top_0()
-                .left_0()
-                .right_0()
-                .h(px((size * 0.45).max(6.)))
-                .bg(linear_gradient(
-                    180.,
-                    linear_color_stop(sheen, 0.),
-                    linear_color_stop(hsla(0., 0., 1., 0.0), 1.),
-                )),
-        )
-        .child(cli_brand_logo(cli_tool, logo_size, t))
 }
 
 #[cfg(test)]

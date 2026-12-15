@@ -1,7 +1,7 @@
 use crate::ui::{
     AppView,
     components::{ButtonStyle, button, kbd},
-    icons::{Icon, cli_brand_badge, icon},
+    icons::{Icon, cli_brand_logo, cli_brand_style, default_folder_color, icon},
 };
 use cm_core::presets::find_preset;
 use gpui::{AnyElement, Context, FontWeight, Hsla, Window, div, prelude::*, px, rgba};
@@ -59,13 +59,15 @@ impl AppView {
             "切换到深色主题"
         };
         let toggle_icon = if t.is_dark { Icon::Sun } else { Icon::Moon };
-        for (id, title, detail, mark) in [
-            ("@terminal", "新建终端标签", "Ctrl+Shift+T", Icon::Terminal),
-            ("@project", "新建项目", "Ctrl+N", Icon::Plus),
-            ("@group", "新建分组", "Ctrl+Shift+N", Icon::FolderPlus),
-            ("@toggle-theme", toggle_label, "即时切换", toggle_icon),
-            ("@settings", "打开设置", "Ctrl+,", Icon::Settings),
-            ("@quit", "退出 CliDeck", "Ctrl+Shift+Q", Icon::X),
+        let shell_tint = cli_brand_style("", t.is_dark).accent;
+        let folder_tint = default_folder_color(t.is_dark);
+        for (id, title, detail, mark, accent) in [
+            ("@terminal", "新建终端标签", "Ctrl+Shift+T", Icon::Terminal, shell_tint),
+            ("@project", "新建项目", "Ctrl+N", Icon::Plus, t.accent),
+            ("@group", "新建分组", "Ctrl+Shift+N", Icon::FolderPlus, folder_tint),
+            ("@toggle-theme", toggle_label, "即时切换", toggle_icon, t.accent),
+            ("@settings", "打开设置", "Ctrl+,", Icon::Settings, t.muted),
+            ("@quit", "退出 CliDeck", "Ctrl+Shift+Q", Icon::X, t.danger),
         ] {
             if query.is_empty() || format!("{title} {detail}").to_lowercase().contains(&query) {
                 entries.push(PaletteEntry {
@@ -75,7 +77,7 @@ impl AppView {
                     detail: detail.into(),
                     cli_tool: None,
                     mark,
-                    accent: t.accent,
+                    accent,
                 });
             }
         }
@@ -125,8 +127,24 @@ impl AppView {
                     .text_color(t.text)
                     .when(selected, |s| s.bg(t.accent.opacity(0.11)))
                     .child(match &entry.cli_tool {
-                        Some(tool) => cli_brand_badge(tool, 20., t).into_any_element(),
-                        None => icon(entry.mark, 15.5, entry.accent).into_any_element(),
+                        Some(tool) => div()
+                            .w(px(20.))
+                            .h(px(20.))
+                            .flex_shrink_0()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .child(cli_brand_logo(tool, 16.5, t))
+                            .into_any_element(),
+                        None => div()
+                            .w(px(20.))
+                            .h(px(20.))
+                            .flex_shrink_0()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .child(icon(entry.mark, 15., entry.accent))
+                            .into_any_element(),
                     })
                     .child(
                         div()

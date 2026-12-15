@@ -3,8 +3,8 @@ use crate::{
     state::normalize_project_path,
     ui::{
         AppView,
-        components::{ButtonStyle, button, field, text_input::TextInput, toggle_switch},
-        icons::{Icon, cli_brand_badge, cli_brand_logo, cli_brand_style, icon},
+        components::{ButtonStyle, button, field, icon_button, text_input::TextInput, toggle_switch},
+        icons::{Icon, cli_brand_logo, cli_brand_style, default_folder_color, icon},
         theme::color,
     },
 };
@@ -13,8 +13,8 @@ use cm_core::{
     presets::{CLI_PRESETS, find_preset},
 };
 use gpui::{
-    AnyElement, BoxShadow, Context, Entity, FontWeight, Window, div, hsla, linear_color_stop,
-    linear_gradient, point, prelude::*, px, rgb,
+    AnyElement, ClipboardItem, Context, Entity, FontWeight, Window, div, linear_color_stop,
+    linear_gradient, prelude::*, px, rgb,
 };
 
 pub(crate) struct ProjectForm {
@@ -152,63 +152,38 @@ impl AppView {
             .map(|p| (p.command.into(), p.label.into()))
             .collect();
         cli_options.push(("__custom".into(), "自定义命令…".into()));
-        let amber: gpui::Hsla = rgb(0xf59e0b).into();
         let teal: gpui::Hsla = rgb(0x14b8a6).into();
         let arg_color: gpui::Hsla = if t.is_dark {
-            rgb(0x7dd3fc).into()
+            rgb(0x94a3b8).into()
         } else {
-            rgb(0x0369a1).into()
+            rgb(0x475569).into()
         };
-        let (preview_caption, preview_head, preview_rest) = match effective_cmd.as_deref() {
+        let (preview_head, preview_rest) = match effective_cmd.as_deref() {
             Some(cmd) => {
                 let trimmed = cmd.trim();
-                let (head, rest) = match trimmed.split_once(char::is_whitespace) {
+                match trimmed.split_once(char::is_whitespace) {
                     Some((h, r)) => (h.to_owned(), r.trim_start().to_owned()),
                     None => (trimmed.to_owned(), String::new()),
-                };
-                (
-                    if has_custom_startup {
-                        "自定义启动命令"
-                    } else {
-                        "启动命令预览"
-                    },
-                    head,
-                    rest,
-                )
+                }
             }
-            None => ("默认交互终端", "交互式 Shell".to_owned(), String::new()),
+            None => ("交互式 Shell".to_owned(), String::new()),
         };
+        let copy_cmd_text = effective_cmd
+            .clone()
+            .unwrap_or_else(|| {
+                if current_shell.is_empty() {
+                    "pwsh".to_owned()
+                } else {
+                    current_shell.clone()
+                }
+            });
         let prompt_glyph = if current_shell.eq_ignore_ascii_case("cmd") {
             ">"
         } else {
             "$"
         };
-        let is_obsidian_brand = matches!(
-            preview_style.icon,
-            Icon::CliCodex | Icon::CliGrok | Icon::CliOpencode
-        );
-        let stripe_top = if is_obsidian_brand {
-            preview_style.accent
-        } else {
-            preview_style.top
-        };
-        let stripe_bottom = if is_obsidian_brand {
-            preview_style.accent.opacity(0.45)
-        } else {
-            preview_style.bottom
-        };
-        let card_glow = if is_obsidian_brand {
-            preview_style.accent.opacity(if t.is_dark { 0.11 } else { 0.06 })
-        } else {
-            preview_style.top.opacity(if t.is_dark { 0.17 } else { 0.09 })
-        };
-        let card_border = if is_obsidian_brand {
-            preview_style.accent.opacity(if t.is_dark { 0.26 } else { 0.22 })
-        } else if t.is_dark {
-            preview_style.accent.opacity(0.32)
-        } else {
-            preview_style.top.opacity(0.34)
-        };
+        let folder_tint = default_folder_color(t.is_dark);
+        let shell_tint = cli_brand_style("", t.is_dark).accent;
         div()
             .flex()
             .flex_col()
@@ -232,7 +207,7 @@ impl AppView {
                                     if current_group.is_empty() {
                                         t.muted
                                     } else {
-                                        amber.opacity(0.88)
+                                        folder_tint
                                     },
                                 )
                                 .into_any_element(),
@@ -301,147 +276,142 @@ impl AppView {
             })
             .child(field("附加启动参数", f.args.clone(), t))
             .child(field("自定义启动命令（优先执行）", f.command.clone(), t))
-            .child(
+            .child({
+                let glow_start = preview_style
+                    .accent
+                    .opacity(if t.is_dark { 0.16 } else { 0.11 });
+                let glow_border = preview_style
+                    .accent
+                    .opacity(if t.is_dark { 0.30 } else { 0.28 });
                 div()
                     .relative()
-                    .rounded(px(10.))
+                    .h(px(40.))
+                    .rounded(px(9.))
                     .overflow_hidden()
                     .border_1()
-                    .border_color(card_border)
+                    .border_color(glow_border)
                     .bg(linear_gradient(
-                        135.,
-                        linear_color_stop(card_glow, 0.),
-                        linear_color_stop(t.input_bg, 0.76),
+                        115.,
+                        linear_color_stop(glow_start, 0.),
+                        linear_color_stop(t.input_bg, 0.72),
                     ))
-                    .shadow(vec![BoxShadow {
-                        color: hsla(0., 0., 0., if t.is_dark { 0.24 } else { 0.07 }),
-                        offset: point(px(0.), px(2.)),
-                        blur_radius: px(8.),
-                        spread_radius: px(0.),
-                    }])
                     .flex()
+                    .items_center()
                     .child(
                         div()
-                            .absolute()
-                            .top_0()
-                            .bottom_0()
-                            .left_0()
-                            .w(px(3.5))
+                            .w(px(3.))
+                            .h_full()
+                            .flex_shrink_0()
                             .bg(linear_gradient(
                                 180.,
-                                linear_color_stop(stripe_top, 0.),
-                                linear_color_stop(stripe_bottom, 1.),
+                                linear_color_stop(preview_style.accent, 0.),
+                                linear_color_stop(preview_style.accent.opacity(0.45), 1.),
                             )),
                     )
                     .child(
                         div()
                             .flex_1()
                             .min_w_0()
-                            .pl(px(15.5))
-                            .pr(px(12.))
-                            .py(px(10.))
+                            .pl(px(10.))
+                            .pr(px(6.))
                             .flex()
                             .items_center()
-                            .gap(px(11.))
-                            .child(cli_brand_badge(preview_brand_key, 34., t))
+                            .gap(px(8.))
+                            .child(cli_brand_logo(preview_brand_key, 17., t))
                             .child(
                                 div()
                                     .flex_1()
                                     .min_w_0()
                                     .flex()
-                                    .flex_col()
-                                    .gap(px(4.))
+                                    .items_center()
+                                    .gap(px(5.))
+                                    .font_family("Cascadia Mono")
+                                    .text_size(px(12.))
                                     .child(
                                         div()
-                                            .flex()
-                                            .items_center()
-                                            .justify_between()
-                                            .gap(px(8.))
-                                            .child(
-                                                div()
-                                                    .text_size(px(10.5))
-                                                    .text_color(t.muted)
-                                                    .child(preview_caption),
-                                            )
-                                            .child(
-                                                div()
-                                                    .flex()
-                                                    .items_center()
-                                                    .gap(px(5.))
-                                                    .flex_shrink_0()
-                                                    .child(
-                                                        div()
-                                                            .px(px(7.))
-                                                            .py(px(1.5))
-                                                            .rounded_full()
-                                                            .bg(t.surface)
-                                                            .border_1()
-                                                            .border_color(t.border_subtle)
-                                                            .text_size(px(10.))
-                                                            .text_color(t.text_secondary)
-                                                            .child(shell_pill_label),
-                                                    )
-                                                    .when(f.project.use_herdr, |s| {
-                                                        s.child(
-                                                            div()
-                                                                .px(px(7.))
-                                                                .py(px(1.5))
-                                                                .rounded_full()
-                                                                .bg(teal.opacity(0.16))
-                                                                .border_1()
-                                                                .border_color(teal.opacity(0.38))
-                                                                .text_size(px(10.))
-                                                                .font_weight(FontWeight::MEDIUM)
-                                                                .text_color(teal)
-                                                                .child("Herdr 编排"),
-                                                        )
-                                                    }),
-                                            ),
+                                            .flex_shrink_0()
+                                            .text_color(preview_style.accent.opacity(0.72))
+                                            .child(prompt_glyph),
                                     )
                                     .child(
                                         div()
-                                            .w_full()
-                                            .min_w_0()
-                                            .flex()
-                                            .items_center()
-                                            .gap(px(6.))
-                                            .font_family("Cascadia Mono")
-                                            .text_size(px(12.5))
-                                            .child(
-                                                div()
-                                                    .flex_shrink_0()
-                                                    .text_color(preview_style.accent.opacity(0.72))
-                                                    .child(prompt_glyph),
-                                            )
-                                            .child(
-                                                div()
-                                                    .flex_shrink_0()
-                                                    .font_weight(FontWeight::SEMIBOLD)
-                                                    .text_color(preview_style.accent)
-                                                    .child(preview_head),
-                                            )
-                                            .when(!preview_rest.is_empty(), |s| {
-                                                s.child(
-                                                    div()
-                                                        .flex_1()
-                                                        .min_w_0()
-                                                        .overflow_hidden()
-                                                        .whitespace_nowrap()
-                                                        .text_color(arg_color)
-                                                        .child(preview_rest),
-                                                )
-                                            }),
+                                            .flex_shrink_0()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(t.text)
+                                            .child(preview_head),
+                                    )
+                                    .when(!preview_rest.is_empty(), |s| {
+                                        s.child(
+                                            div()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .overflow_hidden()
+                                                .whitespace_nowrap()
+                                                .text_color(arg_color)
+                                                .child(preview_rest),
+                                        )
+                                    }),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(5.))
+                                    .flex_shrink_0()
+                                    .child(
+                                        div()
+                                            .px(px(6.5))
+                                            .py(px(1.5))
+                                            .rounded(px(5.))
+                                            .bg(t.surface.opacity(0.85))
+                                            .border_1()
+                                            .border_color(t.border_subtle)
+                                            .text_size(px(10.))
+                                            .text_color(t.text_secondary)
+                                            .child(shell_pill_label),
+                                    )
+                                    .when(f.project.use_herdr, |s| {
+                                        s.child(
+                                            div()
+                                                .px(px(6.5))
+                                                .py(px(1.5))
+                                                .rounded(px(5.))
+                                                .bg(teal.opacity(0.14))
+                                                .border_1()
+                                                .border_color(teal.opacity(0.32))
+                                                .text_size(px(10.))
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(teal)
+                                                .child("Herdr"),
+                                        )
+                                    })
+                                    .child(
+                                        icon_button(
+                                            "copy-preview-cmd",
+                                            Icon::Copy,
+                                            "复制启动命令",
+                                            t,
+                                        )
+                                        .w(px(24.))
+                                        .h(px(24.))
+                                        .rounded(px(6.))
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            cx.write_to_clipboard(ClipboardItem::new_string(
+                                                copy_cmd_text.clone(),
+                                            ));
+                                            this.message(Ok("已复制启动命令".into()), cx);
+                                        })),
                                     ),
                             ),
-                    ),
-            )
+                    )
+            })
             .child(field(
                 "Shell 环境",
                 self.select_trigger(
                     "project-shell",
                     SelectTarget::ProjectShell,
                     shell_label,
-                    Some(icon(Icon::Terminal, 13.5, t.green.opacity(0.88)).into_any_element()),
+                    Some(icon(Icon::Terminal, 13.5, shell_tint).into_any_element()),
                     shells,
                     current_shell,
                     cx,

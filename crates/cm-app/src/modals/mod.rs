@@ -8,7 +8,7 @@ use crate::{
     ui::{
         AppView,
         components::{ButtonStyle, button, icon_button},
-        icons::{Icon, cli_brand_badge, icon},
+        icons::{Icon, cli_brand_logo, cli_brand_style, default_folder_color, icon},
     },
 };
 use gpui::{
@@ -17,7 +17,7 @@ use gpui::{
 };
 pub(crate) use group_modal::GroupForm;
 pub(crate) use project_modal::ProjectForm;
-pub(crate) use settings_modal::{SettingsForm, SettingsTab};
+pub(crate) use settings_modal::SettingsForm;
 use std::path::PathBuf;
 
 pub(super) struct ColorTip(&'static str, crate::ui::theme::Theme);
@@ -288,7 +288,8 @@ impl AppView {
                 (viewport.height - margin - px(est_h)).max(margin)
             }
         };
-        let amber: gpui::Hsla = rgb(0xf59e0b).into();
+        let folder_tint = default_folder_color(t.is_dark);
+        let shell_tint = cli_brand_style("", t.is_dark).accent;
         let sky: gpui::Hsla = rgb(0x38bdf8).into();
         Some(
             deferred(
@@ -330,18 +331,24 @@ impl AppView {
                                     let value = value.clone();
                                     let active = index == dropdown.index;
                                     let leading = if is_cli {
-                                        cli_brand_badge(&value, 25., t).into_any_element()
+                                        div()
+                                            .w(px(22.))
+                                            .h(px(22.))
+                                            .flex_shrink_0()
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .child(cli_brand_logo(&value, 18., t))
+                                            .into_any_element()
                                     } else {
                                         let (mark, tint) = match target {
                                             SelectTarget::ProjectGroup
                                             | SelectTarget::GroupParent => (
                                                 Icon::Folder,
-                                                if active {
-                                                    t.accent
-                                                } else if value.is_empty() {
+                                                if value.is_empty() {
                                                     t.muted
                                                 } else {
-                                                    amber.opacity(0.85)
+                                                    folder_tint
                                                 },
                                             ),
                                             SelectTarget::SettingsExternal => {
@@ -363,10 +370,7 @@ impl AppView {
                                                 Icon::PanelLeftOpen,
                                                 if active { t.accent } else { t.muted },
                                             ),
-                                            _ => (
-                                                Icon::Terminal,
-                                                if active { t.accent } else { t.green.opacity(0.85) },
-                                            ),
+                                            _ => (Icon::Terminal, shell_tint),
                                         };
                                         icon(mark, 14., tint).into_any_element()
                                     };

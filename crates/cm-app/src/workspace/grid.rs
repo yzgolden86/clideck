@@ -68,13 +68,32 @@ pub(super) fn background_runs(cells: &[CellSnapshot]) -> Vec<BackgroundRun> {
 #[derive(Clone, Copy, Default, Debug)]
 pub(super) struct KeyModifiers { pub control: bool, pub alt: bool, pub shift: bool }
 
-pub(super) fn encode_key(key: &str, m: KeyModifiers, app_cursor: bool) -> Option<Vec<u8>> {
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+pub(super) struct KeyEncodingContext {
+    pub app_cursor: bool,
+    pub kitty_keyboard: bool,
+    pub bracketed_paste: bool,
+    pub alternate_screen: bool,
+    pub win32_powershell: bool,
+}
+
+/// Win32 Input Mode press + release sequences for modified Enter on native Windows ConPTY
+/// (`VK_RETURN=13`, `Scan=28`, `Char=13`, `SHIFT_PRESSED=16`, `LEFT_CTRL_PRESSED=8`).
+const WIN32_SHIFT_ENTER: &[u8] = b"\x1b[13;28;13;1;16;1_\x1b[13;28;13;0;16;1_";
+const WIN32_CTRL_ENTER: &[u8] = b"\x1b[13;28;13;1;8;1_\x1b[13;28;13;0;8;1_";
+const WIN32_CTRL_SHIFT_ENTER: &[u8] = b"\x1b[13;28;13;1;24;1_\x1b[13;28;13;0;24;1_";
+
+pub(super) fn encode_key_with_context(
+    key: &str,
+    m: KeyModifiers,
+    ctx: KeyEncodingContext,
+) -> Option<Vec<u8>> {
     let modifier = 1 + u8::from(m.shift) + 2 * u8::from(m.alt) + 4 * u8::from(m.control);
     let final_char = match key { "up" => Some('A'), "down" => Some('B'), "right" => Some('C'),
         "left" => Some('D'), "home" => Some('H'), "end" => Some('F'), _ => None };
     if let Some(final_char) = final_char {
         return Some(if modifier > 1 { format!("\x1b[1;{modifier}{final_char}") }
-            else if app_cursor { format!("\x1bO{final_char}") }
+            else if ctx.app_cursor { format!("\x1bO{final_char}") }
             else { format!("\x1b[{final_char}") }.into_bytes());
     }
     let tilde = match key { "insert" => Some(2), "delete" => Some(3), "pageup" => Some(5),
@@ -88,8 +107,46 @@ pub(super) fn encode_key(key: &str, m: KeyModifiers, app_cursor: bool) -> Option
         return Some(if modifier > 1 { format!("\x1b[1;{modifier}{code}") }
             else { format!("\x1bO{code}") }.into_bytes());
     }
+    if key == "enter" {
+        let native_pwsh = ctx.win32_powershell && !ctx.bracketed_paste && !ctx.alternate_screen;
+        return Some(match (m.control, m.alt, m.shift) {
+            (false, false, false) => vec![b'\r'],
+            (false, true, false) => b"\x1b\r".to_vec(),
+            // Shift+Enter: universal soft newline across Kitty TUIs, native PowerShell, Codex, and Herdr.
+            (false, false, true) => {
+                if ctx.kitty_keyboard {
+                    b"\x1b[13;2u".to_vec()
+                } else if native_pwsh {
+                    WIN32_SHIFT_ENTER.to_vec()
+                } else {
+                    b"\x1b\r".to_vec()
+                }
+            }
+            // Ctrl+Enter: preserve distinct Ctrl+Enter semantics (submit in Kitty/legacy CLIs, InsertLineAbove in PowerShell).
+            (true, false, false) => {
+                if ctx.kitty_keyboard {
+                    b"\x1b[13;5u".to_vec()
+                } else if native_pwsh {
+                    WIN32_CTRL_ENTER.to_vec()
+                } else {
+                    vec![b'\r']
+                }
+            }
+            // Ctrl+Shift+Enter: distinct Kitty / PSReadLine InsertLineBelow chord.
+            (true, false, true) => {
+                if ctx.kitty_keyboard {
+                    b"\x1b[13;6u".to_vec()
+                } else if native_pwsh {
+                    WIN32_CTRL_SHIFT_ENTER.to_vec()
+                } else {
+                    b"\x1b\r".to_vec()
+                }
+            }
+            _ => b"\x1b\r".to_vec(),
+        });
+    }
     let mut bytes = match key {
-        "enter" => vec![b'\r'], "tab" if m.shift => b"\x1b[Z".to_vec(), "tab" => vec![b'\t'],
+        "tab" if m.shift => b"\x1b[Z".to_vec(), "tab" => vec![b'\t'],
         "backspace" => vec![if m.control { 8 } else { 127 }], "escape" => vec![27],
         "space" if m.control => vec![0],
         _ if m.control && key.len() == 1 && key.as_bytes()[0].is_ascii_alphabetic() => vec![key.as_bytes()[0].to_ascii_uppercase() - b'@'],
@@ -99,6 +156,18 @@ pub(super) fn encode_key(key: &str, m: KeyModifiers, app_cursor: bool) -> Option
     };
     if m.alt { bytes.insert(0, 27); }
     Some(bytes)
+}
+
+#[cfg(test)]
+pub(super) fn encode_key(key: &str, m: KeyModifiers, app_cursor: bool) -> Option<Vec<u8>> {
+    encode_key_with_context(
+        key,
+        m,
+        KeyEncodingContext {
+            app_cursor,
+            ..KeyEncodingContext::default()
+        },
+    )
 }
 
 pub(super) fn mouse_sequence(button: u8, column: usize, row: usize, release: bool,
@@ -158,6 +227,40 @@ mod tests {
         assert_eq!(encode_key("space", KeyModifiers { control: true, ..m }, false).unwrap(), [0]);
         assert!(encode_key("中", m, false).is_none());
     }
+    #[test]
+    fn modified_enter_encodes_soft_newline_for_kitty_codex_and_powershell() {
+        let shift = KeyModifiers { shift: true, ..Default::default() };
+        let ctrl = KeyModifiers { control: true, ..Default::default() };
+        let ctrl_shift = KeyModifiers { control: true, shift: true, ..Default::default() };
+        let alt = KeyModifiers { alt: true, ..Default::default() };
+        let plain = KeyModifiers::default();
+
+        // Plain Enter always submits CR regardless of mode.
+        let kitty = KeyEncodingContext { kitty_keyboard: true, bracketed_paste: true, ..Default::default() };
+        let codex = KeyEncodingContext { bracketed_paste: true, alternate_screen: true, win32_powershell: true, ..Default::default() };
+        let pwsh = KeyEncodingContext { win32_powershell: true, ..Default::default() };
+        let herdr = KeyEncodingContext::default();
+
+        for ctx in [kitty, codex, pwsh, herdr] {
+            assert_eq!(encode_key_with_context("enter", plain, ctx).unwrap(), b"\r");
+            assert_eq!(encode_key_with_context("enter", alt, ctx).unwrap(), b"\x1b\r");
+        }
+        // Kitty TUI (Claude / Antigravity / Gemini): Shift+Enter is soft newline, Ctrl+Enter stays distinct.
+        assert_eq!(encode_key_with_context("enter", shift, kitty).unwrap(), b"\x1b[13;2u");
+        assert_eq!(encode_key_with_context("enter", ctrl, kitty).unwrap(), b"\x1b[13;5u");
+        assert_eq!(encode_key_with_context("enter", ctrl_shift, kitty).unwrap(), b"\x1b[13;6u");
+        // Codex / TUI inside PowerShell (bracketed paste or alt screen active): Shift+Enter is ESC+CR, Ctrl+Enter submits CR.
+        assert_eq!(encode_key_with_context("enter", shift, codex).unwrap(), b"\x1b\r");
+        assert_eq!(encode_key_with_context("enter", ctrl, codex).unwrap(), b"\r");
+        // Plain Windows PowerShell prompt: native Win32 chords for PSReadLine AddLine / InsertLineAbove / InsertLineBelow.
+        assert_eq!(encode_key_with_context("enter", shift, pwsh).unwrap(), WIN32_SHIFT_ENTER);
+        assert_eq!(encode_key_with_context("enter", ctrl, pwsh).unwrap(), WIN32_CTRL_ENTER);
+        assert_eq!(encode_key_with_context("enter", ctrl_shift, pwsh).unwrap(), WIN32_CTRL_SHIFT_ENTER);
+        // Herdr / POSIX shells: Shift+Enter is ESC+CR, Ctrl+Enter submits CR.
+        assert_eq!(encode_key_with_context("enter", shift, herdr).unwrap(), b"\x1b\r");
+        assert_eq!(encode_key_with_context("enter", ctrl, herdr).unwrap(), b"\r");
+    }
+
     #[test]
     fn sgr_mouse_coordinates_are_one_based_and_release_is_lowercase() {
         assert_eq!(mouse_sequence(0, 2, 3, false, true, KeyModifiers::default()), b"\x1b[<0;3;4M");

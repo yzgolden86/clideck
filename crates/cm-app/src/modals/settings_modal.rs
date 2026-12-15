@@ -361,7 +361,7 @@ impl AppView {
 
         let nav_items: &[(&str, SettingsTab, &str, Icon, u32)] = &[
             ("视觉与终端", SettingsTab::Appearance, "外观与壁纸", Icon::Palette, 0xa855f7),
-            ("视觉与终端", SettingsTab::Terminal, "终端设置", Icon::Terminal, 0x3dd68c),
+            ("视觉与终端", SettingsTab::Terminal, "终端设置", Icon::Terminal, 0x38bdf8),
             ("工作流", SettingsTab::Workspace, "工作区与智能体", Icon::Bot, 0x60a5fa),
             ("数据与信息", SettingsTab::BackupAbout, "备份与关于", Icon::Database, 0xf59e0b),
         ];
@@ -1565,6 +1565,7 @@ impl AppView {
         };
 
         let shortcuts = [
+            ("终端内多行输入换行（不提交）", "Shift+Enter"),
             ("拖拽标签到窗格边缘", "将已有运行中标签拆分为分屏"),
             ("查找当前终端输出", "Ctrl+Shift+F"),
             ("快捷面板（搜索项目与动作）", "Ctrl+P"),

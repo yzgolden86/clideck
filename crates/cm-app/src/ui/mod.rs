@@ -141,6 +141,10 @@ impl AppView {
         }
         let focus = cx.focus_handle();
         window.focus(&focus);
+        crate::win_ime::install_on_current_window();
+        window.on_next_frame(|_, _| {
+            crate::win_ime::install_on_current_window();
+        });
         subscriptions.push(cx.on_app_quit(|this, cx| {
             this.shutdown_terminals(cx);
             async {}
@@ -281,6 +285,9 @@ impl AppView {
                     tick = tick.wrapping_add(1);
                     let keep_going = this
                         .update(cx, |this, cx| {
+                            if tick % 2 == 0 {
+                                this.refresh_process_memory(cx);
+                            }
                             if this.workspace.herdr_bin.is_none() {
                                 return;
                             }

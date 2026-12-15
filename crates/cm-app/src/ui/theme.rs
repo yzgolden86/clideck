@@ -589,14 +589,6 @@ impl Theme {
     pub fn from_settings(settings: &AppSettings) -> Self {
         Self::resolve(&settings.theme, &settings.palette)
     }
-
-    pub fn label(self) -> &'static str {
-        PALETTES
-            .iter()
-            .find(|p| p.id == self.palette_id)
-            .map(|p| p.label)
-            .unwrap_or("终端翡翠")
-    }
 }
 
 pub(crate) fn ui_font(family: &str) -> Font {

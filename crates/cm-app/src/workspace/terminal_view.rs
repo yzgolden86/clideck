@@ -3,7 +3,7 @@ use super::{
     OpenEmbeddedTerminal,
     agent_monitor::{AgentStatus, HookPayload, TabAgentTelemetry},
     clipboard_media::{
-        self, ClipboardProbe, detect_image_paste_style, detect_shell_kind,
+        self, ClipboardProbe, TerminalShellKind, detect_image_paste_style, detect_shell_kind,
         format_paths_for_terminal, is_image_path,
     },
     grid::*,
@@ -96,6 +96,9 @@ pub(super) fn bind_keys(cx: &mut App) {
             if key == "tab" && control {
                 continue;
             }
+            if key == "insert" && ((shift && !control && !alt) || (control && !shift && !alt)) {
+                continue;
+            }
             bindings.push(KeyBinding::new(
                 &format!("{prefix}{key}"),
                 SendKey {
@@ -137,7 +140,9 @@ pub(super) fn bind_keys(cx: &mut App) {
         ));
     }
     bindings.push(KeyBinding::new("ctrl-shift-c", Copy, Some("Terminal")));
+    bindings.push(KeyBinding::new("ctrl-insert", Copy, Some("Terminal")));
     bindings.push(KeyBinding::new("ctrl-shift-v", Paste, Some("Terminal")));
+    bindings.push(KeyBinding::new("shift-insert", Paste, Some("Terminal")));
     cx.bind_keys(bindings);
 }
 
@@ -651,7 +656,9 @@ impl TerminalView {
                 .and_then(|s| s.selected_text())
                 .is_some_and(|s| !s.is_empty())
         {
-            self.copy(cx);
+            if self.copy(cx) {
+                cx.emit(TerminalEvent::Copied);
+            }
             return;
         }
         if key.control && key.key == "v" {
@@ -664,21 +671,36 @@ impl TerminalView {
                 self.agent.record_user_prompt(&text, Some(line));
             }
         }
-        let app_cursor = self.session.as_ref().is_some_and(|s| s.modes().app_cursor);
-        if let Some(bytes) = encode_key(
+        let modes = self
+            .session
+            .as_ref()
+            .map(|s| s.modes())
+            .unwrap_or_default();
+        let win32_powershell = self.request.herdr_address.is_none()
+            && matches!(
+                detect_shell_kind(&self.request.spec.exe),
+                TerminalShellKind::PowerShell
+            );
+        if let Some(bytes) = encode_key_with_context(
             &key.key,
             KeyModifiers {
                 control: key.control,
                 alt: key.alt,
                 shift: key.shift,
             },
-            app_cursor,
+            KeyEncodingContext {
+                app_cursor: modes.app_cursor,
+                kitty_keyboard: modes.kitty_keyboard,
+                bracketed_paste: modes.bracketed_paste,
+                alternate_screen: modes.alternate_screen,
+                win32_powershell,
+            },
         ) {
             self.write(&bytes, cx);
         }
         cx.stop_propagation();
     }
-    pub fn copy(&mut self, cx: &mut Context<Self>) {
+    pub fn copy(&mut self, cx: &mut Context<Self>) -> bool {
         if let Some(text) = self
             .session
             .as_ref()
@@ -686,7 +708,9 @@ impl TerminalView {
             .filter(|s| !s.is_empty())
         {
             cx.write_to_clipboard(ClipboardItem::new_string(text));
+            return true;
         }
+        false
     }
     pub fn paste(&mut self, cx: &mut Context<Self>) {
         match clipboard_media::probe_clipboard(false) {
@@ -1087,13 +1111,6 @@ impl TerminalView {
                 if cursor.visible && cursor.line >= 0 && cursor.line < metrics.rows as i32 {
                     if !self.composition.text.is_empty() {
                         let text: SharedString = self.composition.text.clone().into();
-                        window.paint_quad(fill(
-                            Bounds::new(
-                                cursor_bounds.origin,
-                                size(cw * text.chars().count().max(1) as f32, ch),
-                            ),
-                            self.theme.pane,
-                        ));
                         let style = TextRun {
                             len: text.len(),
                             font: font.clone(),
@@ -1109,6 +1126,11 @@ impl TerminalView {
                         let line = window
                             .text_system()
                             .shape_line(text, font_size, &[style], None);
+                        let preedit_w = (line.width + px(4.)).max(cw);
+                        window.paint_quad(fill(
+                            Bounds::new(cursor_bounds.origin, size(preedit_w, ch)),
+                            self.theme.pane,
+                        ));
                         let _ = line.paint(cursor_bounds.origin, ch, window, cx);
                     } else if focused {
                         use cm_terminal::session::CursorShape;
@@ -1283,7 +1305,14 @@ impl EntityInputHandler for TerminalView {
         _: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let had_composition = !self.composition.text.is_empty();
         self.composition = Composition::default();
+        if text.is_empty() {
+            if had_composition {
+                cx.notify();
+            }
+            return;
+        }
         self.write(text.as_bytes(), cx);
     }
     fn replace_and_mark_text_in_range(
@@ -1335,7 +1364,7 @@ impl Render for TerminalView {
             .is_some_and(|s| !s.is_empty());
         let menu = self.menu.map(|position| {
             let sky: Hsla = gpui::rgb(0x38bdf8).into();
-            let amber: Hsla = gpui::rgb(0xf59e0b).into();
+            let folder_tint = crate::ui::icons::default_folder_color(t.is_dark);
             let cyan: Hsla = gpui::rgb(0x22d3ee).into();
             let violet: Hsla = gpui::rgb(0xa78bfa).into();
 
@@ -1390,7 +1419,7 @@ impl Render for TerminalView {
                     "打开当前目录",
                     "",
                     Icon::FolderSearch,
-                    amber,
+                    folder_tint,
                     false,
                 ),
                 ("external", "在外部终端打开", "", Icon::ExternalLink, sky, false),
@@ -1525,7 +1554,11 @@ impl Render for TerminalView {
             })
             .overflow_hidden()
             .on_action(cx.listener(Self::send_key))
-            .on_action(cx.listener(|this, _: &Copy, _, cx| this.copy(cx)))
+            .on_action(cx.listener(|this, _: &Copy, _, cx| {
+                if this.copy(cx) {
+                    cx.emit(TerminalEvent::Copied);
+                }
+            }))
             .on_action(cx.listener(|this, _: &Paste, _, cx| this.paste(cx)))
             .drag_over::<gpui::ExternalPaths>(move |s, _, _, _| {
                 s.border_2().border_color(t.accent)
@@ -1578,7 +1611,18 @@ impl Render for TerminalView {
                             }
                         }
                         if let Some(session) = &this.session {
-                            if event.click_count == 2 {
+                            if event.click_count >= 3 {
+                                let _ = session.select_line(cell.0);
+                                this.selecting = None;
+                                if this.copy_on_select
+                                    && session
+                                        .selected_text()
+                                        .is_some_and(|s| !s.trim().is_empty())
+                                {
+                                    this.copy(cx);
+                                    cx.emit(TerminalEvent::Copied);
+                                }
+                            } else if event.click_count == 2 {
                                 let _ = session.select_word(cell.0, cell.1);
                                 this.selecting = None;
                                 if this.copy_on_select
@@ -1654,8 +1698,20 @@ impl Render for TerminalView {
             )
             .on_mouse_up_out(
                 MouseButton::Left,
-                cx.listener(|this, _, _, _| {
-                    this.selecting = None;
+                cx.listener(|this, _, _, cx| {
+                    let was_selecting = this.selecting.take().is_some();
+                    if was_selecting && this.copy_on_select {
+                        if let Some(text) = this
+                            .session
+                            .as_ref()
+                            .and_then(|s| s.selected_text())
+                            .filter(|s| !s.is_empty())
+                        {
+                            cx.write_to_clipboard(ClipboardItem::new_string(text));
+                            cx.emit(TerminalEvent::Copied);
+                        }
+                    }
+                    cx.notify();
                 }),
             )
             .on_mouse_down(

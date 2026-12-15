@@ -2,7 +2,7 @@ use super::{Modal, SelectTarget};
 use crate::ui::{
     AppView,
     components::{ButtonStyle, button, field, text_input::TextInput},
-    icons::{Icon, icon},
+    icons::{Icon, default_folder_color, icon},
 };
 use cm_core::model::Group;
 use gpui::{AnyElement, Context, Entity, Window, div, prelude::*, px};
@@ -80,7 +80,18 @@ impl AppView {
                             "group-parent",
                             SelectTarget::GroupParent,
                             label,
-                            Some(icon(Icon::Folder, 13.5, t.muted).into_any_element()),
+                            Some(
+                                icon(
+                                    Icon::Folder,
+                                    13.5,
+                                    if current_parent.is_empty() {
+                                        t.muted
+                                    } else {
+                                        default_folder_color(t.is_dark)
+                                    },
+                                )
+                                .into_any_element(),
+                            ),
                             options,
                             current_parent,
                             cx,

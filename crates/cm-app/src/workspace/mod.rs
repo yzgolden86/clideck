@@ -3,13 +3,15 @@
 pub(crate) mod agent_monitor;
 pub(crate) mod clipboard_media;
 pub(crate) mod herdr_bridge;
+pub(crate) mod history_timeline;
+pub(crate) mod process_memory;
 mod grid;
 mod terminal_view;
 
 use crate::ui::{
     AppView,
     components::{ButtonStyle, button, icon_button, text_input::TextInput},
-    icons::{Icon, cli_brand_logo, clideck_logo, icon},
+    icons::{Icon, cli_brand_logo, clideck_logo, default_folder_color, icon},
     theme::{Theme, resolve_terminal_colors},
 };
 use agent_monitor::{
@@ -17,6 +19,8 @@ use agent_monitor::{
     parse_hook_tab_id,
 };
 use herdr_bridge::{HerdrServerInfo, HerdrTerminalInfo, HerdrUpdateState};
+use history_timeline::{HistoricalTimelineResult, load_recent_history};
+use process_memory::{current_process_memory_bytes, format_memory_label};
 use cm_core::git_head::read_git_branch;
 use cm_pty::{
     external::{ExternalTab, launch_external_console, launch_windows_terminal},
@@ -24,9 +28,10 @@ use cm_pty::{
 };
 use cm_terminal::{DropEdge, LayoutManager, PaneId, PaneNode, SplitAxis, SplitId, TabId};
 use gpui::{
-    AnyElement, App, Bounds, Context, CursorStyle, Entity, EventEmitter, FontWeight, Hsla,
-    KeyBinding, MouseButton, ObjectFit, Pixels, Point, Subscription, Window, actions, anchored,
-    canvas, deferred, div, img, point, prelude::*, px, relative, rgb,
+    AnyElement, App, Bounds, BoxShadow, Context, CursorStyle, Entity, EventEmitter, FontWeight,
+    Hsla, KeyBinding, MouseButton, ObjectFit, Pixels, Point, Subscription, Window, actions,
+    anchored, canvas, deferred, div, hsla, img, linear_color_stop, linear_gradient, point,
+    prelude::*, px, relative, rgb,
 };
 use std::{
     collections::{HashMap, HashSet},
@@ -245,6 +250,24 @@ pub(crate) struct HerdrMenu {
     pub position: Point<Pixels>,
 }
 
+#[derive(Default)]
+enum HistoryTimelineState {
+    #[default]
+    Idle,
+    Loading {
+        tab: TabId,
+    },
+    Loaded {
+        tab: TabId,
+        result: HistoricalTimelineResult,
+        expanded: Option<usize>,
+    },
+    Error {
+        tab: TabId,
+        message: String,
+    },
+}
+
 pub(crate) struct WorkspaceHost {
     pub layout: LayoutManager,
     tabs: HashMap<TabId, TerminalTab>,
@@ -258,8 +281,11 @@ pub(crate) struct WorkspaceHost {
     pane_menu: Option<PaneMenu>,
     pub herdr_menu: Option<HerdrMenu>,
     subagent_drawer_tab: Option<TabId>,
+    agents_popover_open: bool,
     timeline_open: bool,
     timeline_filter: Option<TimelineKind>,
+    history_timeline: HistoryTimelineState,
+    process_memory_bytes: Option<u64>,
     pub find_open: bool,
     find_pending: bool,
     pub find_input: Option<Entity<TextInput>>,
@@ -292,8 +318,11 @@ impl Default for WorkspaceHost {
             pane_menu: None,
             herdr_menu: None,
             subagent_drawer_tab: None,
+            agents_popover_open: false,
             timeline_open: false,
             timeline_filter: None,
+            history_timeline: HistoryTimelineState::Idle,
+            process_memory_bytes: current_process_memory_bytes(),
             find_open: false,
             find_pending: false,
             find_input: None,
@@ -555,8 +584,7 @@ impl AppView {
                 "split-right" => this.split_terminal(SplitAxis::Horizontal, cx),
                 "split-down" => this.split_terminal(SplitAxis::Vertical, cx),
                 "timeline" => {
-                    this.workspace.timeline_open = !this.workspace.timeline_open;
-                    cx.notify();
+                    this.toggle_timeline_drawer(cx);
                 }
                 "find" => {
                     this.workspace.find_pending = true;
@@ -1045,7 +1073,7 @@ impl AppView {
         let menu = self.workspace.herdr_menu.as_ref()?.clone();
         let t = self.t();
         let teal: Hsla = rgb(0x14b8a6).into();
-        let amber: Hsla = rgb(0xf59e0b).into();
+        let folder_tint = default_folder_color(t.is_dark);
         let cyan: Hsla = rgb(0x22d3ee).into();
         let term = menu.term;
         let addr = term.address.clone();
@@ -1138,7 +1166,7 @@ impl AppView {
                     .gap(px(9.))
                     .rounded(px(7.))
                     .text_color(t.text_secondary)
-                    .child(icon(Icon::FolderSearch, 13.5, amber))
+                    .child(icon(Icon::FolderSearch, 13.5, folder_tint))
                     .child("在资源管理器中打开")
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.workspace.herdr_menu = None;
@@ -1254,6 +1282,15 @@ impl AppView {
         if self.workspace.subagent_drawer_tab == Some(tab) {
             self.workspace.subagent_drawer_tab = None;
         }
+        let history_belongs_here = match &self.workspace.history_timeline {
+            HistoryTimelineState::Loading { tab: t }
+            | HistoryTimelineState::Loaded { tab: t, .. }
+            | HistoryTimelineState::Error { tab: t, .. } => *t == tab,
+            HistoryTimelineState::Idle => false,
+        };
+        if history_belongs_here {
+            self.workspace.history_timeline = HistoryTimelineState::Idle;
+        }
         if self.workspace.tab_menu.is_some_and(|m| m.tab == tab) {
             self.workspace.tab_menu = None;
         }
@@ -1336,6 +1373,10 @@ impl AppView {
 
     fn activate_terminal(&mut self, tab: TabId, window: &mut Window, cx: &mut Context<Self>) {
         let _ = self.workspace.layout.activate_tab(tab);
+        let focused = self.workspace.layout.focused_pane();
+        if self.workspace.maximized.is_some_and(|p| p != focused) {
+            self.workspace.maximized = None;
+        }
         self.sync_active_tab_flags(cx);
         if let Some(entry) = self.workspace.tabs.get(&tab) {
             window.focus(&entry.view.read(cx).focus);
@@ -1345,6 +1386,81 @@ impl AppView {
             }
         }
         cx.notify();
+    }
+
+    pub fn refresh_process_memory(&mut self, cx: &mut Context<Self>) {
+        let next = current_process_memory_bytes();
+        let prev_label = self.workspace.process_memory_bytes.map(format_memory_label);
+        let next_label = next.map(format_memory_label);
+        self.workspace.process_memory_bytes = next;
+        if prev_label != next_label {
+            cx.notify();
+        }
+    }
+
+    fn toggle_timeline_drawer(&mut self, cx: &mut Context<Self>) {
+        self.workspace.timeline_open = !self.workspace.timeline_open;
+        if !self.workspace.timeline_open {
+            // Route B guarantee: zero resident memory when the timeline drawer is closed.
+            self.workspace.history_timeline = HistoryTimelineState::Idle;
+        }
+        cx.notify();
+    }
+
+    fn load_active_history_timeline(&mut self, tab: TabId, cx: &mut Context<Self>) {
+        let Some(entry) = self.workspace.tabs.get(&tab) else {
+            return;
+        };
+        let (cwd, cli_tool, mut startup_args, project_id) = {
+            let v = entry.view.read(cx);
+            (
+                v.request.spec.cwd.clone(),
+                v.request.cli_tool.clone(),
+                v.request.spec.args.clone(),
+                v.request.project_id.clone(),
+            )
+        };
+        if !project_id.is_empty() {
+            if let Some(project) = self.state.projects.iter().find(|p| p.id == project_id) {
+                if !project.cli_args.trim().is_empty() {
+                    startup_args.push(project.cli_args.clone());
+                }
+                if !project.startup_cmd.trim().is_empty() {
+                    startup_args.push(project.startup_cmd.clone());
+                }
+            }
+        }
+        self.workspace.history_timeline = HistoryTimelineState::Loading { tab };
+        cx.notify();
+        let worker = cx
+            .background_executor()
+            .spawn(async move { load_recent_history(cwd.as_deref(), &cli_tool, &startup_args, 30) });
+        cx.spawn(async move |this, cx| {
+            let outcome = worker.await;
+            let _ = this.update(cx, |this, cx| {
+                if !this.workspace.timeline_open {
+                    this.workspace.history_timeline = HistoryTimelineState::Idle;
+                    return;
+                }
+                let still_waiting = matches!(
+                    this.workspace.history_timeline,
+                    HistoryTimelineState::Loading { tab: cur } if cur == tab
+                );
+                if !still_waiting {
+                    return;
+                }
+                this.workspace.history_timeline = match outcome {
+                    Ok(result) => HistoryTimelineState::Loaded {
+                        tab,
+                        result,
+                        expanded: None,
+                    },
+                    Err(message) => HistoryTimelineState::Error { tab, message },
+                };
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     pub fn focus_project_terminal(
@@ -1882,7 +1998,11 @@ impl AppView {
                     let running = view.running();
                     let agent_status = view.agent.status;
                     let active_subs = view.agent.active_subagents();
-                    let title = display_tab_title(&view.request.title, view.title.as_deref());
+                    let custom_name = self
+                        .state
+                        .project(&view.request.project_id)
+                        .map(|p| p.name.as_str());
+                    let title = display_tab_title(custom_name, &view.request.title);
                     let tooltip_title = title.clone();
                     let tooltip_cwd = view
                         .request
@@ -1935,11 +2055,30 @@ impl AppView {
                     };
 
                     let tab_group: gpui::SharedString = format!("tab-pill-{}", tab.0).into();
+                    let tab_accent: Hsla = if herdr_address.is_some() {
+                        rgb(0x2dd4bf).into()
+                    } else if attention_ring {
+                        rgb(AgentStatus::Attention.color_hex()).into()
+                    } else {
+                        t.accent
+                    };
+                    let active_top = if t.is_dark {
+                        t.surface_hover.opacity(0.95)
+                    } else {
+                        t.surface
+                    };
+                    let active_bottom = if t.is_dark {
+                        t.surface
+                    } else {
+                        t.surface_hover.opacity(0.5)
+                    };
                     tab_bar = tab_bar.child(
                         div()
                             .id(("tab", tab.0))
                             .group(tab_group.clone())
-                            .h(px(27.))
+                            .relative()
+                            .overflow_hidden()
+                            .h(px(28.))
                             .flex()
                             .items_center()
                             .gap(px(6.))
@@ -1947,19 +2086,40 @@ impl AppView {
                             .max_w(px(230.))
                             .min_w(px(76.))
                             .flex_shrink_0()
-                            .rounded_full()
+                            .rounded(px(8.))
                             .border_1()
                             .border_color(if is_active {
-                                t.border_strong.opacity(0.8)
+                                t.border_strong.opacity(0.88)
                             } else if attention_ring {
                                 rgb(AgentStatus::Attention.color_hex()).into()
                             } else {
-                                t.border_subtle.opacity(0.65)
+                                gpui::transparent_black()
                             })
-                            .bg(if is_active {
-                                t.surface
-                            } else {
-                                t.surface.opacity(0.32)
+                            .when(is_active, |s| {
+                                s.bg(linear_gradient(
+                                    180.,
+                                    linear_color_stop(active_top, 0.),
+                                    linear_color_stop(active_bottom, 1.),
+                                ))
+                                .shadow(vec![BoxShadow {
+                                    color: hsla(0., 0., 0., if t.is_dark { 0.30 } else { 0.08 }),
+                                    offset: point(px(0.), px(1.)),
+                                    blur_radius: px(4.),
+                                    spread_radius: px(0.),
+                                }])
+                                .child(
+                                    div()
+                                        .absolute()
+                                        .top_0()
+                                        .left(px(8.))
+                                        .right(px(8.))
+                                        .h(px(1.5))
+                                        .rounded_full()
+                                        .bg(tab_accent.opacity(0.82)),
+                                )
+                            })
+                            .when(!is_active, |s| {
+                                s.bg(t.surface.opacity(if t.is_dark { 0.24 } else { 0.45 }))
                             })
                             .when(compact, |s| s.px(px(7.)).gap(px(4.)))
                             .text_color(if is_active { t.text } else { t.muted })
@@ -2119,9 +2279,6 @@ impl AppView {
                     );
                 }
 
-                let pane_active_is_herdr = active_tab
-                    .and_then(|tab| self.workspace.tabs.get(&tab))
-                    .is_some_and(|entry| entry.view.read(cx).request.herdr_address.is_some());
                 let menu_open_here = self
                     .workspace
                     .pane_menu
@@ -2184,25 +2341,33 @@ impl AppView {
                             cx.notify();
                         })),
                     );
-                } else {
+                }
+                if !multi_pane || focused {
+                    let timeline_open = self.workspace.timeline_open;
                     tools = tools.child(
                         icon_button(
-                            format!("pane-{}-right", pane.0),
-                            Icon::SplitHorizontal,
-                            if pane_active_is_herdr {
-                                "向右新建 Herdr 互通分屏 (Ctrl+\\)"
+                            format!("pane-{}-timeline", pane.0),
+                            Icon::Timeline,
+                            if timeline_open {
+                                "收起实时时间轴"
                             } else {
-                                "向右分屏 (Ctrl+\\，或拖拽标签到边缘)"
+                                "打开实时时间轴"
                             },
                             t,
                         )
                         .w(btn_size)
                         .h(btn_size)
                         .rounded(px(7.))
+                        .when(timeline_open, |s| {
+                            s.bg(t.accent.opacity(0.16))
+                                .border_1()
+                                .border_color(t.accent.opacity(0.35))
+                                .text_color(t.accent)
+                        })
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.workspace.pane_menu = None;
                             let _ = this.workspace.layout.focus_pane(pane);
-                            this.split_terminal(SplitAxis::Horizontal, cx);
+                            this.toggle_timeline_drawer(cx);
                         })),
                     );
                 }
@@ -2230,7 +2395,7 @@ impl AppView {
                             this.workspace.pane_menu = Some(PaneMenu {
                                 pane,
                                 position: point(
-                                    (pos.x - px(216.)).max(px(10.)),
+                                    (pos.x - px(244.)).max(px(10.)),
                                     pos.y + px(18.),
                                 ),
                             });
@@ -2295,7 +2460,12 @@ impl AppView {
                     } else {
                         t.border
                     })
-                    .child(
+                    .child({
+                        let header_top = if t.is_dark {
+                            t.surface.opacity(0.92)
+                        } else {
+                            t.surface
+                        };
                         div()
                             .h(px(42.))
                             .flex_shrink_0()
@@ -2304,7 +2474,13 @@ impl AppView {
                             .flex()
                             .items_center()
                             .overflow_hidden()
-                            .bg(t.pane_header)
+                            .bg(linear_gradient(
+                                180.,
+                                linear_color_stop(header_top, 0.),
+                                linear_color_stop(t.pane_header, 1.),
+                            ))
+                            .border_b_1()
+                            .border_color(t.border_subtle.opacity(0.95))
                             .when(self.sidebar_hidden && focused, |s| {
                                 s.child(
                                     icon_button(
@@ -2321,8 +2497,8 @@ impl AppView {
                                 )
                             })
                             .child(tab_bar)
-                            .child(tools),
-                    )
+                            .child(tools)
+                    })
                     .child(
                         div()
                             .id(("pane-body", pane.0))
@@ -2739,9 +2915,12 @@ impl AppView {
         let has_herdr_bin = self.workspace.herdr_bin.is_some();
         let teal: Hsla = rgb(0x14b8a6).into();
 
+        let is_focused_pane = self.workspace.layout.focused_pane() == pane;
+        let timeline_exposed_on_header = !multi_pane || is_focused_pane;
+
         let mut items = div()
             .id("pane-actions-menu")
-            .w(px(228.))
+            .w(px(258.))
             .p(px(5.))
             .bg(t.surface)
             .border_1()
@@ -2764,6 +2943,7 @@ impl AppView {
                 .w_full()
                 .h(px(29.))
                 .px(px(8.))
+                .gap(px(10.))
                 .rounded(px(7.))
                 .justify_between()
                 .text_color(if active_mark { t.text } else { t.text_secondary })
@@ -2780,6 +2960,7 @@ impl AppView {
                     s.when_some(shortcut, |s, key| {
                         s.child(
                             div()
+                                .flex_shrink_0()
                                 .text_size(px(10.))
                                 .text_color(t.muted)
                                 .child(key),
@@ -2861,28 +3042,6 @@ impl AppView {
                     this.merge_pane_into_neighbor(pane, cx);
                 })),
             );
-            let is_max = self.workspace.maximized == Some(pane);
-            items = items.child(
-                menu_row(
-                    "pane-menu-maximize",
-                    if is_max { Icon::Minimize } else { Icon::Maximize },
-                    t.muted,
-                    if is_max {
-                        "还原分屏布局"
-                    } else {
-                        "最大化此窗格"
-                    },
-                    None,
-                    false,
-                )
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.workspace.pane_menu = None;
-                    let _ = this.workspace.layout.focus_pane(pane);
-                    this.workspace.maximized = if is_max { None } else { Some(pane) };
-                    this.restore_terminal_focus(cx);
-                    cx.notify();
-                })),
-            );
         }
 
         let mut tools_section = div()
@@ -2891,23 +3050,23 @@ impl AppView {
             .border_t_1()
             .border_color(t.border_subtle);
 
-        tools_section = tools_section
-            .child(
-                menu_row(
-                    "pane-menu-find",
-                    Icon::Search,
-                    t.muted,
-                    "查找终端输出",
-                    Some("Ctrl+Shift+F"),
-                    false,
-                )
-                .on_click(cx.listener(move |this, _, window, cx| {
-                    this.workspace.pane_menu = None;
-                    let _ = this.workspace.layout.focus_pane(pane);
-                    this.open_terminal_find(window, cx);
-                })),
+        tools_section = tools_section.child(
+            menu_row(
+                "pane-menu-find",
+                Icon::Search,
+                t.muted,
+                "查找终端输出",
+                Some("Ctrl+Shift+F"),
+                false,
             )
-            .child(
+            .on_click(cx.listener(move |this, _, window, cx| {
+                this.workspace.pane_menu = None;
+                let _ = this.workspace.layout.focus_pane(pane);
+                this.open_terminal_find(window, cx);
+            })),
+        );
+        if !timeline_exposed_on_header {
+            tools_section = tools_section.child(
                 menu_row(
                     "pane-menu-timeline",
                     Icon::Timeline,
@@ -2923,27 +3082,27 @@ impl AppView {
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.workspace.pane_menu = None;
                     let _ = this.workspace.layout.focus_pane(pane);
-                    this.workspace.timeline_open = !this.workspace.timeline_open;
-                    cx.notify();
-                })),
-            )
-            .child(
-                menu_row(
-                    "pane-menu-external",
-                    Icon::ExternalLink,
-                    t.muted,
-                    "在外部终端打开",
-                    None,
-                    false,
-                )
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.workspace.pane_menu = None;
-                    let _ = this.workspace.layout.focus_pane(pane);
-                    if let Some(tab) = this.workspace.active() {
-                        this.external_terminal(tab, cx);
-                    }
+                    this.toggle_timeline_drawer(cx);
                 })),
             );
+        }
+        tools_section = tools_section.child(
+            menu_row(
+                "pane-menu-external",
+                Icon::ExternalLink,
+                t.muted,
+                "在外部终端打开",
+                None,
+                false,
+            )
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.workspace.pane_menu = None;
+                let _ = this.workspace.layout.focus_pane(pane);
+                if let Some(tab) = this.workspace.active() {
+                    this.external_terminal(tab, cx);
+                }
+            })),
+        );
 
         if let Some(dir) = active_cwd {
             tools_section = tools_section.child(
@@ -2979,7 +3138,11 @@ impl AppView {
         let tab_id = self.workspace.subagent_drawer_tab?;
         let entry = self.workspace.tabs.get(&tab_id)?;
         let view = entry.view.read(cx);
-        let tab_title = display_tab_title(&view.request.title, view.title.as_deref());
+        let custom_name = self
+            .state
+            .project(&view.request.project_id)
+            .map(|p| p.name.as_str());
+        let tab_title = display_tab_title(custom_name, &view.request.title);
         let subagents: Vec<SubagentEntry> = view.agent.subagents.clone();
         let active_count = view.agent.active_subagents();
         let status_label = view.agent.status.label();
@@ -3139,7 +3302,11 @@ impl AppView {
         let active_tab = self.workspace.active()?;
         let entry = self.workspace.tabs.get(&active_tab)?;
         let view = entry.view.read(cx);
-        let tab_title = display_tab_title(&view.request.title, view.title.as_deref());
+        let custom_name = self
+            .state
+            .project(&view.request.project_id)
+            .map(|p| p.name.as_str());
+        let tab_title = display_tab_title(custom_name, &view.request.title);
         let filter = self.workspace.timeline_filter;
         let all_events: Vec<TimelineEvent> = view.agent.timeline.clone();
         let total_count = all_events.len();
@@ -3158,10 +3325,39 @@ impl AppView {
             (Some(TimelineKind::Subagent), "子代理"),
         ];
 
+        let sky: Hsla = rgb(0x38bdf8).into();
+        let history_for_tab = match &self.workspace.history_timeline {
+            HistoryTimelineState::Loading { tab } if *tab == active_tab => Some((true, None, None)),
+            HistoryTimelineState::Loaded {
+                tab,
+                result,
+                expanded,
+            } if *tab == active_tab => Some((false, Some((result.clone(), *expanded)), None)),
+            HistoryTimelineState::Error { tab, message } if *tab == active_tab => {
+                Some((false, None, Some(message.clone())))
+            }
+            _ => None,
+        };
+        let history_loading = history_for_tab.as_ref().is_some_and(|(loading, _, _)| *loading);
+        let history_loaded = history_for_tab
+            .as_ref()
+            .and_then(|(_, loaded, _)| loaded.clone());
+        let history_error = history_for_tab
+            .as_ref()
+            .and_then(|(_, _, err)| err.clone());
+        let has_history_items = history_loaded
+            .as_ref()
+            .is_some_and(|(res, _)| !res.items.is_empty());
+
+        let header_top = if t.is_dark {
+            t.surface.opacity(0.92)
+        } else {
+            t.surface
+        };
         Some(
             div()
                 .id("timeline-drawer")
-                .w(px(268.))
+                .w(px(296.))
                 .h_full()
                 .flex_shrink_0()
                 .rounded(px(12.))
@@ -3175,13 +3371,18 @@ impl AppView {
                     div()
                         .h(px(42.))
                         .flex_shrink_0()
-                        .px(px(12.))
-                        .bg(t.pane_header)
+                        .px(px(11.))
+                        .bg(linear_gradient(
+                            180.,
+                            linear_color_stop(header_top, 0.),
+                            linear_color_stop(t.pane_header, 1.),
+                        ))
                         .border_b_1()
-                        .border_color(t.border_subtle)
+                        .border_color(t.border_subtle.opacity(0.95))
                         .flex()
                         .items_center()
                         .justify_between()
+                        .gap(px(6.))
                         .child(
                             div()
                                 .flex()
@@ -3194,28 +3395,85 @@ impl AppView {
                                         .text_size(px(12.))
                                         .font_weight(FontWeight::SEMIBOLD)
                                         .text_color(t.text)
-                                        .child("实时时间轴"),
+                                        .child("时间轴"),
                                 )
                                 .child(
                                     div()
-                                        .px(px(5.))
+                                        .px(px(5.5))
                                         .py(px(1.))
                                         .rounded_full()
-                                        .bg(t.accent.opacity(0.14))
-                                        .text_size(px(10.))
-                                        .text_color(t.accent)
+                                        .bg(t.surface)
+                                        .border_1()
+                                        .border_color(t.border_subtle)
+                                        .text_size(px(9.5))
+                                        .text_color(t.muted)
                                         .child(format!("{total_count}")),
                                 ),
                         )
                         .child(
-                            icon_button("close-timeline-drawer", Icon::X, "收起时间轴", t)
-                                .w(px(22.))
-                                .h(px(22.))
-                                .rounded_full()
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.workspace.timeline_open = false;
-                                    cx.notify();
-                                })),
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(5.))
+                                .flex_shrink_0()
+                                .child(
+                                    div()
+                                        .id("timeline-load-history")
+                                        .h(px(23.))
+                                        .px(px(8.))
+                                        .rounded_full()
+                                        .bg(if history_loaded.is_some() {
+                                            sky.opacity(if t.is_dark { 0.16 } else { 0.12 })
+                                        } else {
+                                            t.surface
+                                        })
+                                        .border_1()
+                                        .border_color(if history_loaded.is_some() {
+                                            sky.opacity(0.38)
+                                        } else {
+                                            t.border_strong.opacity(0.75)
+                                        })
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(4.))
+                                        .cursor_pointer()
+                                        .text_size(px(10.))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(if history_loaded.is_some() {
+                                            sky
+                                        } else {
+                                            t.text_secondary
+                                        })
+                                        .hover(|h| h.bg(t.surface_hover).text_color(t.text))
+                                        .child(icon(
+                                            Icon::History,
+                                            11.,
+                                            if history_loaded.is_some() {
+                                                sky
+                                            } else {
+                                                t.muted
+                                            },
+                                        ))
+                                        .child(if history_loading {
+                                            "读取中…"
+                                        } else if history_loaded.is_some() {
+                                            "刷新历史"
+                                        } else {
+                                            "近期历史"
+                                        })
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.load_active_history_timeline(active_tab, cx);
+                                        })),
+                                )
+                                .child(
+                                    icon_button("close-timeline-drawer", Icon::X, "收起时间轴", t)
+                                        .w(px(22.))
+                                        .h(px(22.))
+                                        .rounded(px(6.))
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.toggle_timeline_drawer(cx);
+                                        })),
+                                ),
                         ),
                 )
                 .child(
@@ -3224,36 +3482,53 @@ impl AppView {
                         .py(px(7.))
                         .border_b_1()
                         .border_color(t.border_subtle)
-                        .flex()
-                        .items_center()
-                        .gap(px(4.))
-                        .children(filter_pills.into_iter().enumerate().map(|(i, (kind, label))| {
-                            let active = filter == kind;
+                        .child(
                             div()
-                                .id(("timeline-filter", i))
-                                .cursor_pointer()
-                                .px(px(7.))
-                                .py(px(3.))
-                                .rounded_full()
-                                .text_size(px(10.5))
-                                .font_weight(if active {
-                                    FontWeight::SEMIBOLD
-                                } else {
-                                    FontWeight::NORMAL
-                                })
-                                .bg(if active {
-                                    t.accent.opacity(0.16)
-                                } else {
-                                    gpui::transparent_black()
-                                })
-                                .text_color(if active { t.accent } else { t.muted })
-                                .hover(|s| s.bg(t.surface_hover))
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.workspace.timeline_filter = kind;
-                                    cx.notify();
-                                }))
-                                .child(label)
-                        })),
+                                .flex()
+                                .items_center()
+                                .p(px(2.))
+                                .gap(px(2.))
+                                .rounded(px(8.))
+                                .bg(t.input_bg)
+                                .border_1()
+                                .border_color(t.border_subtle)
+                                .children(filter_pills.into_iter().enumerate().map(
+                                    |(i, (kind, label))| {
+                                        let active = filter == kind;
+                                        div()
+                                            .id(("timeline-filter", i))
+                                            .flex_1()
+                                            .h(px(22.))
+                                            .cursor_pointer()
+                                            .rounded(px(6.))
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .text_size(px(10.5))
+                                            .font_weight(if active {
+                                                FontWeight::MEDIUM
+                                            } else {
+                                                FontWeight::NORMAL
+                                            })
+                                            .bg(if active {
+                                                t.surface
+                                            } else {
+                                                gpui::transparent_black()
+                                            })
+                                            .when(active, |s| {
+                                                s.border_1()
+                                                    .border_color(t.border.opacity(0.8))
+                                            })
+                                            .text_color(if active { t.text } else { t.muted })
+                                            .hover(|s| s.text_color(t.text))
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.workspace.timeline_filter = kind;
+                                                cx.notify();
+                                            }))
+                                            .child(label)
+                                    },
+                                )),
+                        ),
                 )
                 .child(
                     div()
@@ -3265,30 +3540,43 @@ impl AppView {
                         .py(px(8.))
                         .flex()
                         .flex_col()
-                        .gap(px(4.))
-                        .when(filtered.is_empty(), |s| {
+                        .gap(px(6.))
+                        .when(filtered.is_empty() && !has_history_items && !history_loading, |s| {
                             s.child(
                                 div()
-                                    .py(px(24.))
-                                    .px(px(10.))
+                                    .py(px(26.))
+                                    .px(px(12.))
                                     .flex()
                                     .flex_col()
                                     .items_center()
-                                    .gap(px(6.))
-                                    .child(icon(Icon::Timeline, 22., t.muted.opacity(0.5)))
+                                    .gap(px(7.))
+                                    .child(
+                                        div()
+                                            .w(px(36.))
+                                            .h(px(36.))
+                                            .rounded(px(10.))
+                                            .bg(t.input_bg)
+                                            .border_1()
+                                            .border_color(t.border_subtle)
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .child(icon(Icon::Timeline, 17., t.muted.opacity(0.75))),
+                                    )
                                     .child(
                                         div()
                                             .text_size(px(11.5))
-                                            .text_color(t.muted)
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(t.text_secondary)
                                             .text_center()
-                                            .child(format!("{tab_title} 暂无时间轴事件")),
+                                            .child(format!("{tab_title} 暂无实时节点")),
                                     )
                                     .child(
                                         div()
                                             .text_size(px(10.))
-                                            .text_color(t.muted.opacity(0.75))
+                                            .text_color(t.muted.opacity(0.85))
                                             .text_center()
-                                            .child("纯内存记录当前会话的提问、工具与子代理节点，点击可跳转定位"),
+                                            .child("实时记录本次会话提问与工具节点；点击顶部「近期历史」可按需读取历史提问"),
                                     ),
                             )
                         })
@@ -3303,16 +3591,17 @@ impl AppView {
                             let id = ev.seq as usize;
                             div()
                                 .id(("timeline-ev", id))
-                                .px(px(8.))
-                                .py(px(6.))
-                                .rounded(px(8.))
+                                .relative()
+                                .overflow_hidden()
+                                .rounded(px(9.))
+                                .bg(t.input_bg.opacity(0.62))
                                 .border_1()
-                                .border_color(gpui::transparent_black())
+                                .border_color(t.border_subtle)
                                 .when(line_target.is_some(), |s| {
                                     s.cursor_pointer()
                                         .hover(|h| {
                                             h.bg(t.surface_hover)
-                                                .border_color(t.border_subtle)
+                                                .border_color(t.border_strong)
                                         })
                                         .on_click(cx.listener(move |this, _, _, cx| {
                                             if let (Some(line), Some(entry)) =
@@ -3333,24 +3622,21 @@ impl AppView {
                                         }))
                                 })
                                 .flex()
-                                .items_start()
-                                .gap(px(8.))
                                 .child(
                                     div()
-                                        .mt(px(4.))
-                                        .w(px(7.))
-                                        .h(px(7.))
+                                        .w(px(2.5))
                                         .flex_shrink_0()
-                                        .rounded_full()
-                                        .bg(dot_color),
+                                        .bg(dot_color.opacity(0.75)),
                                 )
                                 .child(
                                     div()
                                         .flex_1()
                                         .min_w_0()
+                                        .px(px(9.))
+                                        .py(px(7.))
                                         .flex()
                                         .flex_col()
-                                        .gap(px(2.))
+                                        .gap(px(3.))
                                         .child(
                                             div()
                                                 .flex()
@@ -3359,13 +3645,27 @@ impl AppView {
                                                 .gap(px(6.))
                                                 .child(
                                                     div()
-                                                        .text_size(px(10.))
-                                                        .font_weight(FontWeight::SEMIBOLD)
-                                                        .text_color(dot_color)
-                                                        .child(ev.kind.label()),
+                                                        .flex()
+                                                        .items_center()
+                                                        .gap(px(5.))
+                                                        .child(
+                                                            div()
+                                                                .w(px(5.5))
+                                                                .h(px(5.5))
+                                                                .rounded_full()
+                                                                .bg(dot_color),
+                                                        )
+                                                        .child(
+                                                            div()
+                                                                .text_size(px(10.))
+                                                                .font_weight(FontWeight::SEMIBOLD)
+                                                                .text_color(dot_color)
+                                                                .child(ev.kind.label()),
+                                                        ),
                                                 )
                                                 .child(
                                                     div()
+                                                        .font_family("Cascadia Mono")
                                                         .text_size(px(9.5))
                                                         .text_color(t.muted)
                                                         .child(ev.time_label),
@@ -3391,6 +3691,629 @@ impl AppView {
                                                     .child(ev.detail),
                                             )
                                         }),
+                                )
+                        }))
+                        .when(history_loading, |s| {
+                            s.child(
+                                div()
+                                    .p(px(10.))
+                                    .rounded(px(9.))
+                                    .bg(t.input_bg)
+                                    .border_1()
+                                    .border_color(sky.opacity(0.28))
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(7.))
+                                    .text_size(px(11.))
+                                    .text_color(t.text_secondary)
+                                    .child(icon(Icon::History, 13., sky))
+                                    .child("正在按需读取会话尾部 3MB 日志…"),
+                            )
+                        })
+                        .when_some(history_error, |s, message| {
+                            s.child(
+                                div()
+                                    .p(px(10.))
+                                    .rounded(px(9.))
+                                    .bg(t.input_bg)
+                                    .border_1()
+                                    .border_color(t.border_subtle)
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(4.))
+                                    .child(
+                                        div()
+                                            .text_size(px(11.))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(t.text_secondary)
+                                            .child("未加载到历史记录"),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(10.))
+                                            .text_color(t.muted)
+                                            .child(message),
+                                    ),
+                            )
+                        })
+                        .when_some(history_loaded, |s, (result, expanded)| {
+                            let count = result.items.len();
+                            let source_brand = if result.source_label.contains("Claude") {
+                                "claude"
+                            } else {
+                                "codex"
+                            };
+                            let mut section = div()
+                                .when(total_count > 0, |s| {
+                                    s.mt(px(4.))
+                                        .pt(px(8.))
+                                        .border_t_1()
+                                        .border_color(t.border_subtle)
+                                })
+                                .flex()
+                                .flex_col()
+                                .gap(px(6.))
+                                .child(
+                                    div()
+                                        .px(px(9.))
+                                        .py(px(7.))
+                                        .rounded(px(9.))
+                                        .bg(linear_gradient(
+                                            115.,
+                                            linear_color_stop(
+                                                sky.opacity(if t.is_dark { 0.13 } else { 0.09 }),
+                                                0.,
+                                            ),
+                                            linear_color_stop(t.input_bg, 0.8),
+                                        ))
+                                        .border_1()
+                                        .border_color(sky.opacity(0.26))
+                                        .flex()
+                                        .items_center()
+                                        .justify_between()
+                                        .gap(px(6.))
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .items_center()
+                                                .gap(px(7.))
+                                                .min_w_0()
+                                                .child(cli_brand_logo(source_brand, 15., t))
+                                                .child(
+                                                    div()
+                                                        .min_w_0()
+                                                        .flex()
+                                                        .items_center()
+                                                        .gap(px(5.))
+                                                        .child(
+                                                            div()
+                                                                .min_w_0()
+                                                                .overflow_hidden()
+                                                                .whitespace_nowrap()
+                                                                .text_size(px(11.))
+                                                                .font_weight(FontWeight::SEMIBOLD)
+                                                                .text_color(t.text)
+                                                                .child(result.source_label.clone()),
+                                                        )
+                                                        .child(
+                                                            div()
+                                                                .px(px(5.5))
+                                                                .py(px(1.))
+                                                                .rounded_full()
+                                                                .bg(sky.opacity(0.16))
+                                                                .text_size(px(9.5))
+                                                                .font_weight(FontWeight::MEDIUM)
+                                                                .text_color(sky)
+                                                                .child(format!("{count}")),
+                                                        ),
+                                                ),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .items_center()
+                                                .gap(px(3.))
+                                                .flex_shrink_0()
+                                                .when(result.truncated, |b| {
+                                                    b.child(
+                                                        div()
+                                                            .px(px(5.))
+                                                            .py(px(1.))
+                                                            .rounded(px(4.))
+                                                            .bg(t.surface)
+                                                            .border_1()
+                                                            .border_color(t.border_subtle)
+                                                            .text_size(px(9.))
+                                                            .text_color(t.muted)
+                                                            .child("尾部 3MB"),
+                                                    )
+                                                })
+                                                .child(
+                                                    icon_button(
+                                                        "clear-history-timeline",
+                                                        Icon::X,
+                                                        "释放历史列表内存",
+                                                        t,
+                                                    )
+                                                    .w(px(20.))
+                                                    .h(px(20.))
+                                                    .rounded(px(5.))
+                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                        this.workspace.history_timeline =
+                                                            HistoryTimelineState::Idle;
+                                                        cx.notify();
+                                                    })),
+                                                ),
+                                        ),
+                                );
+                            if result.items.is_empty() {
+                                section = section.child(
+                                    div()
+                                        .px(px(10.))
+                                        .py(px(12.))
+                                        .rounded(px(9.))
+                                        .bg(t.input_bg.opacity(0.5))
+                                        .border_1()
+                                        .border_color(t.border_subtle)
+                                        .text_size(px(10.5))
+                                        .text_color(t.muted)
+                                        .child("匹配到的历史会话尾部暂无用户提问记录"),
+                                );
+                            } else {
+                                for (idx, item) in result.items.into_iter().enumerate().rev() {
+                                    let is_open = expanded == Some(idx);
+                                    let copy_text = item.full_text.clone();
+                                    let turn_num = idx + 1;
+                                    section = section.child(
+                                        div()
+                                            .id(("history-ev", idx))
+                                            .relative()
+                                            .overflow_hidden()
+                                            .rounded(px(9.))
+                                            .bg(if is_open {
+                                                t.input_bg
+                                            } else {
+                                                t.input_bg.opacity(0.62)
+                                            })
+                                            .border_1()
+                                            .border_color(if is_open {
+                                                sky.opacity(0.42)
+                                            } else {
+                                                t.border_subtle
+                                            })
+                                            .cursor_pointer()
+                                            .hover(|h| {
+                                                h.bg(t.surface_hover)
+                                                    .border_color(sky.opacity(0.32))
+                                            })
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                if let HistoryTimelineState::Loaded {
+                                                    expanded, ..
+                                                } = &mut this.workspace.history_timeline
+                                                {
+                                                    *expanded = if *expanded == Some(idx) {
+                                                        None
+                                                    } else {
+                                                        Some(idx)
+                                                    };
+                                                    cx.notify();
+                                                }
+                                            }))
+                                            .flex()
+                                            .child(
+                                                div()
+                                                    .w(px(2.5))
+                                                    .flex_shrink_0()
+                                                    .bg(if is_open {
+                                                        sky
+                                                    } else {
+                                                        sky.opacity(0.45)
+                                                    }),
+                                            )
+                                            .child(
+                                                div()
+                                                    .flex_1()
+                                                    .min_w_0()
+                                                    .px(px(9.))
+                                                    .py(px(8.))
+                                                    .flex()
+                                                    .flex_col()
+                                                    .gap(px(4.))
+                                                    .child(
+                                                        div()
+                                                            .flex()
+                                                            .items_center()
+                                                            .justify_between()
+                                                            .gap(px(6.))
+                                                            .child(
+                                                                div()
+                                                                    .flex()
+                                                                    .items_center()
+                                                                    .gap(px(5.))
+                                                                    .child(
+                                                                        div()
+                                                                            .px(px(5.))
+                                                                            .py(px(0.5))
+                                                                            .rounded(px(4.))
+                                                                            .bg(sky.opacity(0.14))
+                                                                            .font_family(
+                                                                                "Cascadia Mono",
+                                                                            )
+                                                                            .text_size(px(9.))
+                                                                            .font_weight(
+                                                                                FontWeight::SEMIBOLD,
+                                                                            )
+                                                                            .text_color(sky)
+                                                                            .child(format!(
+                                                                                "#{turn_num}"
+                                                                            )),
+                                                                    )
+                                                                    .child(
+                                                                        div()
+                                                                            .font_family(
+                                                                                "Cascadia Mono",
+                                                                            )
+                                                                            .text_size(px(9.5))
+                                                                            .text_color(t.muted)
+                                                                            .child(item.time_label),
+                                                                    ),
+                                                            )
+                                                            .child(icon(
+                                                                if is_open {
+                                                                    Icon::ChevronUp
+                                                                } else {
+                                                                    Icon::ChevronDown
+                                                                },
+                                                                11.,
+                                                                t.muted,
+                                                            )),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .min_w_0()
+                                                            .pr(px(4.))
+                                                            .overflow_hidden()
+                                                            .whitespace_nowrap()
+                                                            .text_size(px(11.5))
+                                                            .text_color(t.text)
+                                                            .child(item.title),
+                                                    )
+                                                    .when(is_open, |card| {
+                                                        card.child(
+                                                            div()
+                                                                .mt(px(2.))
+                                                                .p(px(8.))
+                                                                .rounded(px(7.))
+                                                                .bg(t.surface)
+                                                                .border_1()
+                                                                .border_color(t.border_subtle)
+                                                                .text_size(px(10.5))
+                                                                .text_color(t.text_secondary)
+                                                                .child(item.full_text),
+                                                        )
+                                                        .child(
+                                                            div()
+                                                                .pt(px(2.))
+                                                                .flex()
+                                                                .justify_end()
+                                                                .child(
+                                                                    div()
+                                                                        .id((
+                                                                            "copy-history-ev",
+                                                                            idx,
+                                                                        ))
+                                                                        .h(px(22.))
+                                                                        .px(px(8.))
+                                                                        .rounded(px(6.))
+                                                                        .bg(t.surface)
+                                                                        .border_1()
+                                                                        .border_color(t.border)
+                                                                        .flex()
+                                                                        .items_center()
+                                                                        .gap(px(4.))
+                                                                        .cursor_pointer()
+                                                                        .text_size(px(10.))
+                                                                        .text_color(t.text)
+                                                                        .hover(|h| {
+                                                                            h.bg(t.surface_hover)
+                                                                        })
+                                                                        .child(icon(
+                                                                            Icon::Copy,
+                                                                            10.5,
+                                                                            t.muted,
+                                                                        ))
+                                                                        .child("复制提问")
+                                                                        .on_click(cx.listener(
+                                                                            move |this, _, _, cx| {
+                                                                                cx.stop_propagation(
+                                                                                );
+                                                                                cx.write_to_clipboard(
+                                                                                    gpui::ClipboardItem::new_string(
+                                                                                        copy_text
+                                                                                            .clone(),
+                                                                                    ),
+                                                                                );
+                                                                                this.message(
+                                                                                    Ok("已复制历史提问"
+                                                                                        .into()),
+                                                                                    cx,
+                                                                                );
+                                                                            },
+                                                                        )),
+                                                                ),
+                                                        )
+                                                    }),
+                                            ),
+                                    );
+                                }
+                            }
+                            s.child(section)
+                        }),
+                )
+                .into_any_element(),
+        )
+    }
+
+    fn render_agents_popover(&self, t: Theme, cx: &mut Context<Self>) -> Option<AnyElement> {
+        if !self.workspace.agents_popover_open {
+            return None;
+        }
+        let active_tab = self.workspace.active();
+        let indigo: Hsla = if t.is_dark {
+            rgb(0x8b7cf6).into()
+        } else {
+            rgb(0x6366f1).into()
+        };
+        let amber: Hsla = rgb(0xf59e0b).into();
+        let teal: Hsla = rgb(0x14b8a6).into();
+
+        struct AgentSessionRow {
+            tab: TabId,
+            title: String,
+            cli_tool: String,
+            status: AgentStatus,
+            herdr: Option<String>,
+            subagents: usize,
+            priority: u8,
+        }
+
+        let mut rows: Vec<AgentSessionRow> = self
+            .workspace
+            .tabs
+            .iter()
+            .filter_map(|(&tab, entry)| {
+                let v = entry.view.read(cx);
+                if !v.running() {
+                    return None;
+                }
+                let is_agent = matches!(
+                    v.agent.status,
+                    AgentStatus::Running | AgentStatus::Attention | AgentStatus::Done
+                ) || !v.request.cli_tool.trim().is_empty();
+                if !is_agent {
+                    return None;
+                }
+                let priority = match v.agent.status {
+                    AgentStatus::Attention => 0,
+                    AgentStatus::Running => 1,
+                    AgentStatus::Done => 2,
+                    _ => 3,
+                };
+                let custom_name = self
+                    .state
+                    .project(&v.request.project_id)
+                    .map(|p| p.name.as_str());
+                Some(AgentSessionRow {
+                    tab,
+                    title: display_tab_title(custom_name, &v.request.title),
+                    cli_tool: v.request.cli_tool.clone(),
+                    status: v.agent.status,
+                    herdr: v.request.herdr_address.clone(),
+                    subagents: v.agent.active_subagents(),
+                    priority,
+                })
+            })
+            .collect();
+        rows.sort_by_key(|r| (r.priority, r.tab.0));
+        if rows.is_empty() {
+            return None;
+        }
+
+        let count = rows.len();
+        Some(
+            div()
+                .id("agents-popover")
+                .absolute()
+                .bottom(px(32.))
+                .left(px(10.))
+                .w(px(312.))
+                .max_h(px(340.))
+                .rounded(px(12.))
+                .bg(t.surface)
+                .border_1()
+                .border_color(t.border_strong)
+                .shadow_lg()
+                .overflow_hidden()
+                .occlude()
+                .flex()
+                .flex_col()
+                .on_mouse_down_out(cx.listener(|this, _, _, cx| {
+                    this.workspace.agents_popover_open = false;
+                    cx.notify();
+                }))
+                .child(
+                    div()
+                        .h(px(36.))
+                        .px(px(12.))
+                        .bg(t.pane_header)
+                        .border_b_1()
+                        .border_color(t.border_subtle)
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(6.))
+                                .child(
+                                    div()
+                                        .w(px(7.))
+                                        .h(px(7.))
+                                        .rounded_full()
+                                        .bg(indigo),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(11.5))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(t.text)
+                                        .child("活跃智能体会话"),
+                                )
+                                .child(
+                                    div()
+                                        .px(px(5.5))
+                                        .py(px(1.))
+                                        .rounded_full()
+                                        .bg(indigo.opacity(0.16))
+                                        .text_size(px(9.5))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(indigo)
+                                        .child(format!("{count}")),
+                                ),
+                        )
+                        .child(
+                            icon_button("close-agents-popover", Icon::X, "关闭列表", t)
+                                .w(px(20.))
+                                .h(px(20.))
+                                .rounded_full()
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.workspace.agents_popover_open = false;
+                                    cx.notify();
+                                })),
+                        ),
+                )
+                .child(
+                    div()
+                        .id("agents-popover-list")
+                        .flex_1()
+                        .min_h_0()
+                        .overflow_y_scroll()
+                        .p(px(5.))
+                        .flex()
+                        .flex_col()
+                        .gap(px(2.))
+                        .children(rows.into_iter().map(|row| {
+                            let is_current = active_tab == Some(row.tab);
+                            let (status_label, status_color) = match row.status {
+                                AgentStatus::Running => ("运行中", indigo),
+                                AgentStatus::Attention => ("待确认", amber),
+                                AgentStatus::Done => ("已完成", t.green),
+                                AgentStatus::Failed => ("异常", t.danger),
+                                _ => ("就绪", t.muted),
+                            };
+                            div()
+                                .id(("agent-popover-row", row.tab.0))
+                                .h(px(36.))
+                                .px(px(8.))
+                                .rounded(px(8.))
+                                .bg(if is_current {
+                                    t.selected
+                                } else {
+                                    gpui::transparent_black()
+                                })
+                                .border_1()
+                                .border_color(if is_current {
+                                    indigo.opacity(0.32)
+                                } else {
+                                    gpui::transparent_black()
+                                })
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap(px(8.))
+                                .cursor_pointer()
+                                .hover(|h| h.bg(t.surface_hover))
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.workspace.agents_popover_open = false;
+                                    this.activate_terminal(row.tab, window, cx);
+                                }))
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(8.))
+                                        .child(cli_brand_logo(&row.cli_tool, 16., t))
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .overflow_hidden()
+                                                .whitespace_nowrap()
+                                                .text_size(px(11.5))
+                                                .font_weight(if is_current {
+                                                    FontWeight::SEMIBOLD
+                                                } else {
+                                                    FontWeight::MEDIUM
+                                                })
+                                                .text_color(t.text)
+                                                .child(row.title),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .flex_shrink_0()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(4.))
+                                        .when_some(row.herdr, |s, addr| {
+                                            s.child(
+                                                div()
+                                                    .px(px(5.))
+                                                    .py(px(1.))
+                                                    .rounded_full()
+                                                    .bg(teal.opacity(0.14))
+                                                    .text_size(px(9.5))
+                                                    .font_family("Cascadia Mono")
+                                                    .text_color(teal)
+                                                    .child(addr),
+                                            )
+                                        })
+                                        .when(row.subagents > 0, |s| {
+                                            s.child(
+                                                div()
+                                                    .px(px(4.5))
+                                                    .py(px(1.))
+                                                    .rounded_full()
+                                                    .bg(indigo.opacity(0.15))
+                                                    .text_size(px(9.5))
+                                                    .text_color(indigo)
+                                                    .child(format!("+{}", row.subagents)),
+                                            )
+                                        })
+                                        .child(
+                                            div()
+                                                .px(px(6.))
+                                                .py(px(1.5))
+                                                .rounded_full()
+                                                .bg(status_color.opacity(0.15))
+                                                .flex()
+                                                .items_center()
+                                                .gap(px(4.))
+                                                .text_size(px(9.5))
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(status_color)
+                                                .child(
+                                                    div()
+                                                        .w(px(4.5))
+                                                        .h(px(4.5))
+                                                        .rounded_full()
+                                                        .bg(status_color),
+                                                )
+                                                .child(status_label),
+                                        ),
                                 )
                         })),
                 )
@@ -3632,13 +4555,29 @@ impl AppView {
             }
         }
 
-        let purple: Hsla = rgb(0xa78bfa).into();
+        let purple: Hsla = if t.is_dark {
+            rgb(0x8b7cf6).into()
+        } else {
+            rgb(0x6366f1).into()
+        };
         let amber: Hsla = rgb(0xff9e64).into();
         let teal: Hsla = rgb(0x14b8a6).into();
         let tab_menu = self.render_tab_context_menu(t, cx);
         let pane_menu = self.render_pane_menu(t, cx);
         let subagent_drawer = self.render_subagent_drawer(t, cx);
+        let agents_popover = self.render_agents_popover(t, cx);
         let timeline_drawer = self.render_timeline_drawer(t, cx);
+        let agents_open = self.workspace.agents_popover_open;
+        let herdr_active_count = if self.workspace.herdr_server.running {
+            self.workspace.herdr_terminals.len()
+        } else {
+            0
+        };
+        let memory_bytes = self.workspace.process_memory_bytes;
+        let zoomed_font = active_info
+            .as_ref()
+            .filter(|_| self.workspace.zoom.abs() > 0.05)
+            .map(|(_, _, font_size)| *font_size);
 
         div()
             .relative()
@@ -3676,32 +4615,34 @@ impl AppView {
                     .child(div().flex_1().min_w_0().h_full().child(content))
                     .when_some(timeline_drawer, |s, drawer| s.child(drawer)),
             )
-            // Smart, genuinely useful interactive status bar (zero static shortcut spam!)
+            // Smart, unified interactive status bar (every chip shares exact 20px height & 6px micro-chip geometry)
             .child(
                 div()
                     .relative()
-                    .h(px(26.))
+                    .h(px(28.))
                     .flex_shrink_0()
                     .px(px(10.))
+                    .border_t_1()
+                    .border_color(t.border_subtle.opacity(0.75))
                     .flex()
                     .items_center()
                     .justify_between()
                     .gap(px(10.))
                     .bg(if settings.bg_fill_workspace && wallpaper.is_some() {
-                        t.stage.opacity(0.82)
+                        t.stage.opacity(0.84)
                     } else {
                         t.stage
                     })
                     .text_size(px(10.5))
                     .text_color(t.muted)
-                    // Left: live CWD (click to open Explorer) + Git branch + AI Agent/Subagent badges
+                    // Left: live CWD + Git branch + Herdr link + AI Agent/Subagent/Attention chips
                     .child(
                         div()
                             .flex_1()
                             .min_w_0()
                             .flex()
                             .items_center()
-                            .gap(px(8.))
+                            .gap(px(6.))
                             .when_some(active_cwd.clone(), |s, cwd| {
                                 let display = shorten_display_path(&cwd);
                                 let copy_cwd = cwd.clone();
@@ -3710,14 +4651,18 @@ impl AppView {
                                         .id("status-cwd")
                                         .max_w(px(300.))
                                         .h(px(20.))
-                                        .px(px(6.))
-                                        .rounded(px(5.))
+                                        .px(px(7.))
+                                        .rounded(px(6.))
                                         .flex()
                                         .items_center()
-                                        .gap(px(4.))
+                                        .gap(px(5.))
                                         .cursor_pointer()
                                         .hover(|h| h.bg(t.surface_hover).text_color(t.text))
-                                        .child(icon(Icon::Folder, 11., t.muted))
+                                        .child(icon(
+                                            Icon::Folder,
+                                            11.5,
+                                            default_folder_color(t.is_dark),
+                                        ))
                                         .child(
                                             div()
                                                 .min_w_0()
@@ -3745,16 +4690,18 @@ impl AppView {
                             .when_some(active_branch, |s, branch| {
                                 s.child(
                                     div()
-                                        .h(px(18.))
-                                        .px(px(6.))
-                                        .rounded_full()
-                                        .bg(t.green_soft)
+                                        .h(px(20.))
+                                        .px(px(8.))
+                                        .rounded(px(6.))
+                                        .bg(t.green.opacity(if t.is_dark { 0.10 } else { 0.08 }))
+                                        .border_1()
+                                        .border_color(t.green.opacity(0.24))
                                         .flex()
                                         .items_center()
-                                        .gap(px(3.))
-                                        .text_size(px(10.))
+                                        .gap(px(4.))
+                                        .text_size(px(10.5))
                                         .text_color(t.green)
-                                        .child(icon(Icon::GitBranch, 9.5, t.green))
+                                        .child(icon(Icon::GitBranch, 10.5, t.green))
                                         .child(branch),
                                 )
                             })
@@ -3763,22 +4710,38 @@ impl AppView {
                                 s.child(
                                     div()
                                         .id("status-herdr-link")
-                                        .h(px(18.))
-                                        .px(px(6.))
-                                        .rounded_full()
-                                        .bg(pill_color.opacity(0.16))
+                                        .h(px(20.))
+                                        .px(px(8.))
+                                        .rounded(px(6.))
+                                        .bg(pill_color.opacity(if t.is_dark { 0.10 } else { 0.08 }))
                                         .border_1()
-                                        .border_color(pill_color.opacity(0.38))
+                                        .border_color(pill_color.opacity(0.24))
                                         .flex()
                                         .items_center()
-                                        .gap(px(4.))
+                                        .gap(px(5.))
                                         .cursor_pointer()
-                                        .text_size(px(10.))
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .text_color(pill_color)
-                                        .hover(move |h| h.bg(pill_color.opacity(0.24)))
-                                        .child(icon(Icon::Link, 9.5, pill_color))
-                                        .child(label)
+                                        .hover(move |h| {
+                                            h.bg(pill_color.opacity(if t.is_dark {
+                                                0.16
+                                            } else {
+                                                0.13
+                                            }))
+                                            .border_color(pill_color.opacity(0.42))
+                                        })
+                                        .child(
+                                            div()
+                                                .w(px(5.5))
+                                                .h(px(5.5))
+                                                .rounded_full()
+                                                .bg(pill_color),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_size(px(10.5))
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(t.text_secondary)
+                                                .child(label),
+                                        )
                                         .on_click(cx.listener(move |this, _, _, cx| {
                                             cx.write_to_clipboard(gpui::ClipboardItem::new_string(
                                                 copy_text.clone(),
@@ -3793,6 +4756,8 @@ impl AppView {
                             .when(active_cwd.is_none(), |s| {
                                 s.child(
                                     div()
+                                        .h(px(20.))
+                                        .px(px(4.))
                                         .flex()
                                         .items_center()
                                         .gap(px(6.))
@@ -3809,39 +4774,115 @@ impl AppView {
                             .when(running_agents > 0, |s| {
                                 s.child(
                                     div()
-                                        .h(px(18.))
-                                        .px(px(6.))
-                                        .rounded_full()
-                                        .bg(purple.opacity(0.15))
+                                        .id("status-running-agents")
+                                        .h(px(20.))
+                                        .px(px(8.))
+                                        .rounded(px(6.))
+                                        .bg(purple.opacity(if agents_open {
+                                            0.18
+                                        } else if t.is_dark {
+                                            0.10
+                                        } else {
+                                            0.08
+                                        }))
+                                        .border_1()
+                                        .border_color(purple.opacity(if agents_open {
+                                            0.48
+                                        } else {
+                                            0.24
+                                        }))
                                         .flex()
                                         .items_center()
-                                        .gap(px(4.))
-                                        .text_size(px(10.))
-                                        .text_color(purple)
-                                        .child(div().w(px(5.)).h(px(5.)).rounded_full().bg(purple))
-                                        .child(format!("{running_agents} 智能体运行中")),
+                                        .gap(px(5.))
+                                        .cursor_pointer()
+                                        .hover(move |h| {
+                                            h.bg(purple.opacity(if t.is_dark { 0.16 } else { 0.13 }))
+                                                .border_color(purple.opacity(0.42))
+                                        })
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.workspace.agents_popover_open =
+                                                !this.workspace.agents_popover_open;
+                                            cx.notify();
+                                        }))
+                                        .child(
+                                            div()
+                                                .w(px(5.5))
+                                                .h(px(5.5))
+                                                .rounded_full()
+                                                .bg(purple),
+                                        )
+                                        .child(
+                                            div()
+                                                .font_family("Cascadia Mono")
+                                                .text_size(px(10.5))
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(purple)
+                                                .child(format!("{running_agents}")),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_size(px(10.5))
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(t.text_secondary)
+                                                .child("智能体运行中"),
+                                        )
+                                        .child(icon(
+                                            if agents_open {
+                                                Icon::ChevronDown
+                                            } else {
+                                                Icon::ChevronUp
+                                            },
+                                            10.,
+                                            t.muted,
+                                        )),
                                 )
                             })
                             .when(total_subagents > 0, |s| {
                                 let target = subagent_tab.or(active_tab_id);
+                                let sub_open = self.workspace.subagent_drawer_tab.is_some();
                                 s.child(
                                     div()
                                         .id("status-subagents")
-                                        .h(px(18.))
-                                        .px(px(6.))
-                                        .rounded_full()
-                                        .bg(purple.opacity(0.18))
+                                        .h(px(20.))
+                                        .px(px(8.))
+                                        .rounded(px(6.))
+                                        .bg(purple.opacity(if sub_open {
+                                            0.18
+                                        } else if t.is_dark {
+                                            0.10
+                                        } else {
+                                            0.08
+                                        }))
                                         .border_1()
-                                        .border_color(purple.opacity(0.4))
+                                        .border_color(purple.opacity(if sub_open {
+                                            0.48
+                                        } else {
+                                            0.24
+                                        }))
                                         .flex()
                                         .items_center()
-                                        .gap(px(3.))
+                                        .gap(px(4.5))
                                         .cursor_pointer()
-                                        .text_size(px(10.))
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .text_color(purple)
-                                        .child(icon(Icon::Zap, 9.5, purple))
-                                        .child(format!("{total_subagents} 个子代理"))
+                                        .hover(move |h| {
+                                            h.bg(purple.opacity(if t.is_dark { 0.16 } else { 0.13 }))
+                                                .border_color(purple.opacity(0.42))
+                                        })
+                                        .child(icon(Icon::Zap, 10.5, purple))
+                                        .child(
+                                            div()
+                                                .font_family("Cascadia Mono")
+                                                .text_size(px(10.5))
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(purple)
+                                                .child(format!("{total_subagents}")),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_size(px(10.5))
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(t.text_secondary)
+                                                .child("子代理"),
+                                        )
                                         .on_click(cx.listener(move |this, _, _, cx| {
                                             if let Some(tab) = target {
                                                 this.workspace.subagent_drawer_tab =
@@ -3860,21 +4901,42 @@ impl AppView {
                                 s.child(
                                     div()
                                         .id("status-attention")
-                                        .h(px(18.))
-                                        .px(px(6.))
-                                        .rounded_full()
-                                        .bg(amber.opacity(0.18))
+                                        .h(px(20.))
+                                        .px(px(8.))
+                                        .rounded(px(6.))
+                                        .bg(amber.opacity(if t.is_dark { 0.11 } else { 0.09 }))
                                         .border_1()
-                                        .border_color(amber.opacity(0.45))
+                                        .border_color(amber.opacity(0.28))
                                         .flex()
                                         .items_center()
-                                        .gap(px(4.))
+                                        .gap(px(5.))
                                         .cursor_pointer()
-                                        .text_size(px(10.))
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .text_color(amber)
-                                        .child(div().w(px(5.)).h(px(5.)).rounded_full().bg(amber))
-                                        .child(format!("{attention_count} 待确认"))
+                                        .hover(move |h| {
+                                            h.bg(amber.opacity(if t.is_dark { 0.18 } else { 0.14 }))
+                                                .border_color(amber.opacity(0.45))
+                                        })
+                                        .child(
+                                            div()
+                                                .w(px(5.5))
+                                                .h(px(5.5))
+                                                .rounded_full()
+                                                .bg(amber),
+                                        )
+                                        .child(
+                                            div()
+                                                .font_family("Cascadia Mono")
+                                                .text_size(px(10.5))
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(amber)
+                                                .child(format!("{attention_count}")),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_size(px(10.5))
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(t.text_secondary)
+                                                .child("待确认"),
+                                        )
                                         .on_click(cx.listener(move |this, _, window, cx| {
                                             if let Some(tab) = attention_tab {
                                                 this.activate_terminal(tab, window, cx);
@@ -3883,49 +4945,55 @@ impl AppView {
                                 )
                             }),
                     )
-                    // Right: live update badge + terminal cols×rows + zoom badge + clickable theme pill
+                    // Right: conditional minimal micro-chips (update / Herdr active / zoom reset) + live RAM telemetry
                     .child(
                         div()
                             .flex_shrink_0()
                             .flex()
                             .items_center()
-                            .gap(px(7.))
+                            .gap(px(6.))
                             .when_some(
                                 match &self.update_state {
                                     crate::updater::UpdateState::Available(info) => {
-                                        Some((format!("发现新版本 v{}", info.version), false))
+                                        Some(format!("发现新版本 v{}", info.version))
                                     }
                                     crate::updater::UpdateState::Downloading { info, progress } => {
                                         let label = match progress.percent() {
                                             Some(p) => format!("下载 v{} · {p}%", info.version),
                                             None => format!("正在下载 v{}…", info.version),
                                         };
-                                        Some((label, true))
+                                        Some(label)
                                     }
                                     crate::updater::UpdateState::ReadyToInstall { info, .. } => {
-                                        Some((format!("v{} 已就绪 · 点击安装", info.version), false))
+                                        Some(format!("v{} 已就绪 · 点击安装", info.version))
                                     }
                                     _ => None,
                                 },
-                                |s, (label, _)| {
+                                |s, label| {
                                     s.child(
                                         div()
                                             .id("status-update-pill")
-                                            .h(px(18.))
-                                            .px(px(7.))
-                                            .rounded_full()
-                                            .bg(t.accent.opacity(0.18))
+                                            .h(px(20.))
+                                            .px(px(8.))
+                                            .rounded(px(6.))
+                                            .bg(t.accent.opacity(if t.is_dark { 0.12 } else { 0.09 }))
                                             .border_1()
-                                            .border_color(t.accent.opacity(0.45))
+                                            .border_color(t.accent.opacity(0.30))
                                             .flex()
                                             .items_center()
-                                            .gap(px(4.))
+                                            .gap(px(5.))
                                             .cursor_pointer()
-                                            .text_size(px(10.))
-                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_size(px(10.5))
+                                            .font_weight(FontWeight::MEDIUM)
                                             .text_color(t.accent)
-                                            .hover(|h| h.bg(t.accent.opacity(0.28)))
-                                            .child(div().w(px(5.)).h(px(5.)).rounded_full().bg(t.accent))
+                                            .hover(|h| h.bg(t.accent.opacity(0.20)))
+                                            .child(
+                                                div()
+                                                    .w(px(5.5))
+                                                    .h(px(5.5))
+                                                    .rounded_full()
+                                                    .bg(t.accent),
+                                            )
                                             .child(label)
                                             .on_click(cx.listener(|this, _, _, cx| {
                                                 this.modal = Some(crate::modals::Modal::Update);
@@ -3934,74 +5002,149 @@ impl AppView {
                                     )
                                 },
                             )
-                            .when_some(active_info, |s, (_, (cols, rows), font_size)| {
+                            .when(herdr_active_count > 0, |s| {
                                 s.child(
                                     div()
-                                        .text_size(px(10.))
-                                        .text_color(t.muted)
-                                        .child(format!("{cols}×{rows}")),
+                                        .id("status-herdr-active")
+                                        .h(px(20.))
+                                        .px(px(8.))
+                                        .rounded(px(6.))
+                                        .bg(teal.opacity(if t.is_dark { 0.10 } else { 0.08 }))
+                                        .border_1()
+                                        .border_color(teal.opacity(0.24))
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(5.))
+                                        .cursor_pointer()
+                                        .hover(move |h| {
+                                            h.bg(teal.opacity(if t.is_dark { 0.16 } else { 0.13 }))
+                                                .border_color(teal.opacity(0.42))
+                                        })
+                                        .child(
+                                            div()
+                                                .w(px(5.5))
+                                                .h(px(5.5))
+                                                .rounded_full()
+                                                .bg(teal),
+                                        )
+                                        .child(
+                                            div()
+                                                .font_family("Cascadia Mono")
+                                                .text_size(px(10.5))
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(teal)
+                                                .child(format!("{herdr_active_count}")),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_size(px(10.5))
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(t.text_secondary)
+                                                .child("Herdr 活跃"),
+                                        )
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.sidebar_hidden = false;
+                                            this.workspace.herdr_section_collapsed = false;
+                                            this.refresh_herdr(cx);
+                                            cx.notify();
+                                        })),
                                 )
-                                .child(
+                            })
+                            .when_some(zoomed_font, |s, font_size| {
+                                s.child(
                                     div()
                                         .id("status-zoom")
-                                        .h(px(18.))
-                                        .px(px(5.))
-                                        .rounded(px(4.))
+                                        .h(px(20.))
+                                        .px(px(8.))
+                                        .rounded(px(6.))
+                                        .bg(t.accent.opacity(if t.is_dark { 0.11 } else { 0.09 }))
+                                        .border_1()
+                                        .border_color(t.accent.opacity(0.28))
+                                        .flex()
+                                        .items_center()
                                         .cursor_pointer()
-                                        .hover(|h| h.bg(t.surface_hover).text_color(t.text))
-                                        .text_size(px(10.))
-                                        .text_color(if self.workspace.zoom.abs() > 0.05 {
-                                            t.accent
-                                        } else {
-                                            t.muted
-                                        })
-                                        .child(format!("{font_size:.1}px"))
+                                        .hover(|h| h.bg(t.accent.opacity(0.18)))
+                                        .text_size(px(10.5))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(t.accent)
+                                        .child(format!("缩放 {font_size:.1}px · 复位"))
                                         .on_click(cx.listener(|this, _, _, cx| {
                                             this.zoom_terminal(None, cx);
                                         })),
                                 )
                             })
-                            .when(wallpaper.is_some(), |s| {
+                            .when_some(memory_bytes, |s, bytes| {
+                                let label = format_memory_label(bytes);
+                                let (num_part, unit_part) = label
+                                    .rsplit_once(' ')
+                                    .map(|(n, u)| (n.to_owned(), u.to_owned()))
+                                    .unwrap_or((label, String::new()));
+                                let high = bytes >= 1_073_741_824;
+                                let mem_tint: Hsla = if high {
+                                    amber
+                                } else if t.is_dark {
+                                    rgb(0x7cc4fa).into()
+                                } else {
+                                    rgb(0x0284c7).into()
+                                };
                                 s.child(
                                     div()
-                                        .id("status-wallpaper")
-                                        .h(px(18.))
-                                        .px(px(5.))
-                                        .rounded(px(4.))
+                                        .id("status-memory")
+                                        .h(px(20.))
+                                        .px(px(8.))
+                                        .rounded(px(6.))
+                                        .bg(if high {
+                                            amber.opacity(0.10)
+                                        } else {
+                                            t.surface.opacity(if t.is_dark { 0.72 } else { 0.85 })
+                                        })
+                                        .border_1()
+                                        .border_color(if high {
+                                            amber.opacity(0.30)
+                                        } else {
+                                            t.border_subtle.opacity(0.95)
+                                        })
                                         .flex()
                                         .items_center()
+                                        .gap(px(4.5))
                                         .cursor_pointer()
-                                        .hover(|h| h.bg(t.surface_hover))
-                                        .child(icon(Icon::Image, 11., t.accent))
-                                        .on_click(cx.listener(|this, _, window, cx| {
-                                            this.open_settings_at(
-                                                crate::modals::SettingsTab::Appearance,
-                                                window,
-                                                cx,
-                                            );
+                                        .hover(|h| {
+                                            h.bg(t.surface_hover).border_color(t.border_strong)
+                                        })
+                                        .child(icon(Icon::Cpu, 11.5, mem_tint))
+                                        .child(
+                                            div()
+                                                .font_family("Cascadia Mono")
+                                                .text_size(px(10.5))
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(if high {
+                                                    amber
+                                                } else {
+                                                    t.text_secondary
+                                                })
+                                                .child(num_part),
+                                        )
+                                        .when(!unit_part.is_empty(), |u| {
+                                            u.child(
+                                                div()
+                                                    .font_family("Cascadia Mono")
+                                                    .text_size(px(9.5))
+                                                    .text_color(t.muted)
+                                                    .child(unit_part),
+                                            )
+                                        })
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.refresh_process_memory(cx);
+                                            if let Some(b) = this.workspace.process_memory_bytes {
+                                                let mb = b as f64 / 1_048_576.0;
+                                                this.message(
+                                                    Ok(format!("当前客户端内存占用：{mb:.1} MB")),
+                                                    cx,
+                                                );
+                                            }
                                         })),
                                 )
-                            })
-                            .child(
-                                div()
-                                    .id("status-theme-pill")
-                                    .h(px(18.))
-                                    .px(px(6.))
-                                    .rounded(px(4.))
-                                    .bg(t.accent_soft)
-                                    .text_size(px(10.))
-                                    .text_color(t.accent)
-                                    .cursor_pointer()
-                                    .hover(|h| h.bg(t.accent.opacity(0.22)))
-                                    .child(t.label())
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.open_settings_at(
-                                            crate::modals::SettingsTab::Appearance,
-                                            window,
-                                            cx,
-                                        );
-                                    })),
-                            ),
+                            }),
                     ),
             )
             // Auto-dismissing floating toast (never occupies permanent bottom-bar space!)
@@ -4122,6 +5265,7 @@ impl AppView {
                         ),
                 )
             })
+            .when_some(agents_popover, |s, popover| s.child(popover))
             .when_some(subagent_drawer, |s, drawer| s.child(drawer))
             .when_some(tab_menu, |s, menu| s.child(menu))
             .when_some(pane_menu, |s, menu| s.child(menu))
@@ -4140,29 +5284,15 @@ fn shorten_display_path(path: &Path) -> String {
     text
 }
 
-fn display_tab_title(request_title: &str, osc_title: Option<&str>) -> String {
-    let Some(raw) = osc_title.map(str::trim).filter(|s| !s.is_empty()) else {
-        return request_title.to_string();
-    };
-    let lower = raw.to_ascii_lowercase();
-    let is_exec_path = (lower.contains('\\') || lower.contains('/'))
-        && (lower.ends_with(".exe")
-            || lower.ends_with(".cmd")
-            || lower.ends_with(".bat")
-            || lower.ends_with("herdr-core"));
-    let is_default_shell_title = is_exec_path
-        || matches!(
-            lower.as_str(),
-            "windows powershell" | "powershell" | "powershell 7" | "command prompt" | "cmd"
-        )
-        || matches!(
-            lower.as_str(),
-            "powershell.exe" | "pwsh.exe" | "cmd.exe" | "wsl.exe" | "bash.exe" | "herdr-core.exe"
-        );
-    if is_default_shell_title && !request_title.trim().is_empty() {
-        request_title.to_string()
+fn display_tab_title(project_name: Option<&str>, request_title: &str) -> String {
+    if let Some(name) = project_name.map(str::trim).filter(|s| !s.is_empty()) {
+        return name.to_string();
+    }
+    let fallback = request_title.trim();
+    if !fallback.is_empty() {
+        fallback.to_string()
     } else {
-        raw.to_string()
+        "终端".to_string()
     }
 }
 
@@ -4195,29 +5325,21 @@ mod tests {
     use gpui::{Bounds, point, px, size};
 
     #[test]
-    fn keeps_project_title_when_shell_sets_executable_path_as_osc_title() {
+    fn tab_title_always_prefers_custom_project_name_over_session_title() {
         assert_eq!(
-            display_tab_title(
-                "Codex CLI",
-                Some(r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe"),
-            ),
-            "Codex CLI"
+            display_tab_title(Some("润色综述和专著"), "Codex CLI"),
+            "润色综述和专著"
         );
         assert_eq!(
-            display_tab_title("Codex CLI", Some("Windows PowerShell")),
-            "Codex CLI"
+            display_tab_title(Some("  大论文整理-第四章  "), "Shell"),
+            "大论文整理-第四章"
         );
+        assert_eq!(display_tab_title(None, "Shell"), "Shell");
         assert_eq!(
-            display_tab_title(
-                "antigravity · cli-managerv2",
-                Some(r"C:\Users\80470\AppData\Local\Programs\herdr-core\herdr-core.exe"),
-            ),
+            display_tab_title(Some(""), "antigravity · cli-managerv2"),
             "antigravity · cli-managerv2"
         );
-        assert_eq!(
-            display_tab_title("Codex CLI", Some("claude · cli-managerv2")),
-            "claude · cli-managerv2"
-        );
+        assert_eq!(display_tab_title(None, "   "), "终端");
     }
 
     #[test]

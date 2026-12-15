@@ -2,14 +2,21 @@ use super::{
     AppView,
     icons::{Icon, clideck_logo, icon},
 };
-use gpui::{AnyElement, Context, FontWeight, Window, WindowControlArea, div, prelude::*, px};
+use gpui::{
+    AnyElement, Context, FontWeight, Window, WindowControlArea, div, linear_color_stop,
+    linear_gradient, prelude::*, px,
+};
 
 impl AppView {
-    /// Quiet, seamless top titlebar inspired by upstream CLI-Manager:
-    /// crisp CliDeck icon + title on left, spacious drag region, native Win11 controls on right.
+    /// Quiet, refined top titlebar with subtle surface gradient and hairline separation.
     pub fn render_titlebar(&self, window: &mut Window, _cx: &mut Context<Self>) -> AnyElement {
         let t = self.t();
         let restore = window.is_maximized();
+        let bar_top = if t.is_dark {
+            t.surface.opacity(0.72)
+        } else {
+            t.surface
+        };
         div()
             .id("titlebar")
             .w_full()
@@ -17,7 +24,13 @@ impl AppView {
             .flex_shrink_0()
             .flex()
             .items_center()
-            .bg(t.titlebar)
+            .bg(linear_gradient(
+                180.,
+                linear_color_stop(bar_top, 0.),
+                linear_color_stop(t.titlebar, 1.),
+            ))
+            .border_b_1()
+            .border_color(t.border_subtle.opacity(0.85))
             .child(
                 div()
                     .flex_1()

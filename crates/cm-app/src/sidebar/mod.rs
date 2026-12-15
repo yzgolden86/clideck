@@ -4,7 +4,7 @@ use crate::{
     ui::{
         AppView, ContextMenu, OpenPalette,
         components::{ButtonStyle, button, icon_button},
-        icons::{Icon, cli_brand_logo, icon},
+        icons::{Icon, cli_brand_logo, default_folder_color, icon},
         theme::{Theme, color},
     },
 };
@@ -441,10 +441,20 @@ impl AppView {
                                                 ))
                                                 .child(
                                                     div()
-                                                        .w(px(6.))
-                                                        .h(px(6.))
+                                                        .w(px(10.))
+                                                        .h(px(10.))
                                                         .rounded_full()
-                                                        .bg(teal),
+                                                        .bg(teal.opacity(0.22))
+                                                        .flex()
+                                                        .items_center()
+                                                        .justify_center()
+                                                        .child(
+                                                            div()
+                                                                .w(px(5.5))
+                                                                .h(px(5.5))
+                                                                .rounded_full()
+                                                                .bg(teal),
+                                                        ),
                                                 )
                                                 .child(
                                                     div()
@@ -459,10 +469,12 @@ impl AppView {
                                                 )
                                                 .child(
                                                     div()
-                                                        .h(px(16.))
-                                                        .px(px(5.))
+                                                        .h(px(17.))
+                                                        .px(px(6.))
                                                         .rounded_full()
-                                                        .bg(teal.opacity(0.14))
+                                                        .bg(t.surface)
+                                                        .border_1()
+                                                        .border_color(teal.opacity(0.32))
                                                         .flex()
                                                         .items_center()
                                                         .text_size(px(9.5))
@@ -826,7 +838,7 @@ impl AppView {
                                     Icon::Folder
                                 },
                                 15.,
-                                color(&group.color, t.accent),
+                                color(&group.color, default_folder_color(t.is_dark)),
                             ))
                             .child(
                                 div()
@@ -1127,7 +1139,7 @@ impl AppView {
         let item = menu.item.clone();
         let t = self.t();
         let sky: gpui::Hsla = gpui::rgb(0x38bdf8).into();
-        let amber: gpui::Hsla = gpui::rgb(0xf59e0b).into();
+        let folder_tint = default_folder_color(t.is_dark);
         let blue: gpui::Hsla = gpui::rgb(0x60a5fa).into();
         let cyan: gpui::Hsla = gpui::rgb(0x22d3ee).into();
         let violet: gpui::Hsla = gpui::rgb(0xa78bfa).into();
@@ -1141,7 +1153,7 @@ impl AppView {
                 }
                 list.extend([
                     ("external", "在外部终端打开", Icon::ExternalLink, sky),
-                    ("explorer", "在资源管理器中打开", Icon::FolderSearch, amber),
+                    ("explorer", "在资源管理器中打开", Icon::FolderSearch, folder_tint),
                     (
                         "pin",
                         if self.state.project(id).is_some_and(|p| p.pinned) {
@@ -1168,7 +1180,7 @@ impl AppView {
                 ("batch-embedded", "在内置终端打开全部项目", Icon::Play, t.green),
                 ("batch", "在外部终端打开全部项目", Icon::ExternalLink, sky),
                 ("new-project", "新建子项目", Icon::Plus, t.accent),
-                ("new-group", "新建子分组", Icon::FolderPlus, amber),
+                ("new-group", "新建子分组", Icon::FolderPlus, folder_tint),
                 ("edit", "编辑分组", Icon::Edit, blue),
                 ("move", "移动到分组…", Icon::Move, violet),
                 ("up", "上移", Icon::ArrowUp, t.muted),

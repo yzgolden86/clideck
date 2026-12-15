@@ -15,7 +15,7 @@ pub const CLI_PRESETS: &[CliPreset] = &[
         command: "",
         label: "Shell",
         badge: ">_",
-        accent_hex: "#22C58B",
+        accent_hex: "#7DD3FC",
     },
     CliPreset {
         id: "claude",

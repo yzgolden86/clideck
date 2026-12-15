@@ -92,6 +92,9 @@ pub struct TerminalModes {
     pub sgr_mouse: bool,
     pub mouse_motion: bool,
     pub mouse_drag: bool,
+    pub alternate_screen: bool,
+    pub kitty_keyboard: bool,
+    pub kitty_report_all_keys: bool,
 }
 
 #[derive(Default)]
@@ -218,6 +221,7 @@ impl TerminalSession {
         let terminal = Arc::new(Mutex::new(Term::new(
             Config {
                 scrolling_history: scrollback,
+                kitty_keyboard: true,
                 ..Config::default()
             },
             &alacritty_terminal::term::test::TermSize::new(cols as usize, rows as usize),
@@ -462,6 +466,16 @@ impl TerminalSession {
         let mut terminal = self.terminal.lock().map_err(|e| e.to_string())?;
         terminal.selection = Some(Selection::new(SelectionType::Semantic,
             Point::new(Line(line), Column(column)), Side::Left));
+        Ok(())
+    }
+
+    pub fn select_line(&self, line: i32) -> Result<(), String> {
+        let mut terminal = self.terminal.lock().map_err(|e| e.to_string())?;
+        terminal.selection = Some(Selection::new(
+            SelectionType::Lines,
+            Point::new(Line(line), Column(0)),
+            Side::Left,
+        ));
         Ok(())
     }
 
@@ -783,6 +797,9 @@ fn terminal_modes(mode: TermMode) -> TerminalModes {
         sgr_mouse: mode.contains(TermMode::SGR_MOUSE),
         mouse_motion: mode.contains(TermMode::MOUSE_MOTION),
         mouse_drag: mode.contains(TermMode::MOUSE_DRAG),
+        alternate_screen: mode.contains(TermMode::ALT_SCREEN),
+        kitty_keyboard: mode.intersects(TermMode::KITTY_KEYBOARD_PROTOCOL),
+        kitty_report_all_keys: mode.contains(TermMode::REPORT_ALL_KEYS_AS_ESC),
     }
 }
 
@@ -1075,12 +1092,45 @@ mod tests {
             TermMode::APP_CURSOR
                 | TermMode::BRACKETED_PASTE
                 | TermMode::MOUSE_REPORT_CLICK
-                | TermMode::SGR_MOUSE,
+                | TermMode::SGR_MOUSE
+                | TermMode::ALT_SCREEN
+                | TermMode::DISAMBIGUATE_ESC_CODES,
         );
         assert!(modes.app_cursor);
         assert!(modes.bracketed_paste);
         assert!(modes.mouse_reporting);
         assert!(modes.sgr_mouse);
+        assert!(modes.alternate_screen);
+        assert!(modes.kitty_keyboard);
+        assert!(!modes.kitty_report_all_keys);
+    }
+
+    #[test]
+    fn kitty_keyboard_protocol_push_and_pop_tracks_active_state() {
+        let events = Arc::new(Mutex::new(SessionEvents::default()));
+        let proxy = EventProxy {
+            events: Arc::clone(&events),
+            wake: None,
+        };
+        let size = alacritty_terminal::term::test::TermSize::new(80, 24);
+        let mut terminal = Term::new(
+            Config {
+                scrolling_history: 16,
+                kitty_keyboard: true,
+                ..Config::default()
+            },
+            &size,
+            proxy,
+        );
+        let mut parser: alacritty_terminal::vte::ansi::Processor<
+            alacritty_terminal::vte::ansi::StdSyncHandler,
+        > = alacritty_terminal::vte::ansi::Processor::new();
+
+        assert!(!terminal_modes(*terminal.mode()).kitty_keyboard);
+        parser.advance(&mut terminal, b"\x1b[>1u");
+        assert!(terminal_modes(*terminal.mode()).kitty_keyboard);
+        parser.advance(&mut terminal, b"\x1b[<u");
+        assert!(!terminal_modes(*terminal.mode()).kitty_keyboard);
     }
 
     #[test]
@@ -1133,6 +1183,32 @@ mod tests {
         assert!(
             visible_text.contains("unique_anchor"),
             "expected prompt in viewport after jump, got: {visible_text:?}"
+        );
+    }
+
+    #[test]
+    fn chinese_double_quotes_render_and_select_cleanly_in_utf8_grid() {
+        let events = Arc::new(Mutex::new(SessionEvents::default()));
+        let proxy = EventProxy {
+            events: Arc::clone(&events),
+            wake: None,
+        };
+        let size = alacritty_terminal::term::test::TermSize::new(40, 6);
+        let mut terminal = Term::new(Config::default(), &size, proxy);
+        let mut parser: alacritty_terminal::vte::ansi::Processor<
+            alacritty_terminal::vte::ansi::StdSyncHandler,
+        > = alacritty_terminal::vte::ansi::Processor::new();
+
+        parser.advance(&mut terminal, "输出：“中文引号测试”".as_bytes());
+        terminal.selection = Some(Selection::new(
+            SelectionType::Lines,
+            Point::new(Line(0), Column(0)),
+            Side::Left,
+        ));
+        let selected = terminal.selection_to_string().unwrap_or_default();
+        assert!(
+            selected.contains("“中文引号测试”"),
+            "expected full Chinese double quotes in grid selection, got: {selected:?}"
         );
     }
 }

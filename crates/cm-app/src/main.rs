@@ -6,6 +6,7 @@ mod sidebar;
 mod state;
 mod ui;
 mod updater;
+mod win_ime;
 mod workspace;
 
 use std::{
