@@ -106,20 +106,95 @@ impl Project {
 
     pub fn build_effective_startup_cmd(&self) -> Option<String> {
         let override_command = self.startup_cmd.trim();
-        if !override_command.is_empty() {
-            return Some(override_command.to_owned());
-        }
-        let command = self.cli_tool.trim();
-        if command.is_empty() {
-            return None;
-        }
-        let arguments = self.cli_args.trim();
-        Some(if arguments.is_empty() {
-            command.to_owned()
+        let raw = if !override_command.is_empty() {
+            override_command.to_owned()
         } else {
-            format!("{command} {arguments}")
-        })
+            let command = self.cli_tool.trim();
+            if command.is_empty() {
+                return None;
+            }
+            let arguments = self.cli_args.trim();
+            if arguments.is_empty() {
+                command.to_owned()
+            } else {
+                format!("{command} {arguments}")
+            }
+        };
+        Some(ensure_codex_no_daemon(raw))
     }
+}
+
+/// Automatically inserts `--no-daemon` for interactive Codex CLI launches so updated
+/// `config.toml` / Magpie model configurations take effect immediately without reusing
+/// a stale shared background daemon.
+fn ensure_codex_no_daemon(cmd: String) -> String {
+    let trimmed = cmd.trim();
+    if trimmed.is_empty() {
+        return cmd;
+    }
+    let (head_end, head_unquoted) = if let Some(after_quote) = trimmed.strip_prefix('"') {
+        match after_quote.find('"') {
+            Some(close_idx) => (close_idx + 2, &after_quote[..close_idx]),
+            None => return cmd,
+        }
+    } else {
+        match trimmed.find(char::is_whitespace) {
+            Some(space_idx) => (space_idx, &trimmed[..space_idx]),
+            None => (trimmed.len(), trimmed),
+        }
+    };
+    if !crate::presets::find_preset(head_unquoted).is_some_and(|p| p.id == "codex") {
+        return cmd;
+    }
+
+    let head = &trimmed[..head_end];
+    let rest = trimmed[head_end..].trim_start();
+    if rest.is_empty() {
+        return format!("{head} --no-daemon");
+    }
+
+    let mut first_subcommand: Option<&str> = None;
+    for token in rest.split_whitespace() {
+        if token.eq_ignore_ascii_case("--no-daemon")
+            || token.eq_ignore_ascii_case("--remote")
+            || token.starts_with("--remote=")
+            || matches!(token, "-h" | "--help" | "-V" | "--version")
+        {
+            return cmd;
+        }
+        if first_subcommand.is_none() && !token.starts_with('-') {
+            first_subcommand = Some(token);
+        }
+    }
+    if let Some(sub) = first_subcommand {
+        if matches!(
+            sub.to_ascii_lowercase().as_str(),
+            "app-server"
+                | "remote-control"
+                | "login"
+                | "logout"
+                | "update"
+                | "doctor"
+                | "mcp"
+                | "plugin"
+                | "completion"
+                | "sandbox"
+                | "debug"
+                | "help"
+                | "app"
+                | "exec-server"
+                | "features"
+                | "archive"
+                | "unarchive"
+                | "delete"
+                | "queue"
+                | "migrate-rollouts"
+                | "migrate-nfs-db"
+        ) {
+            return cmd;
+        }
+    }
+    format!("{head} --no-daemon {rest}")
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

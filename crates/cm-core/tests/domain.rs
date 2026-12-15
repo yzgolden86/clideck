@@ -122,6 +122,49 @@ fn startup_override_wins_and_cli_arguments_are_preserved() {
 }
 
 #[test]
+fn codex_launches_automatically_include_no_daemon_without_duplicating() {
+    let mut entry = Project {
+        cli_tool: "codex".into(),
+        ..Project::default()
+    };
+    assert_eq!(
+        entry.build_effective_startup_cmd().as_deref(),
+        Some("codex --no-daemon")
+    );
+
+    entry.cli_args = "resume 01a25163-d062-7c50-95c1-94733472640e".into();
+    assert_eq!(
+        entry.build_effective_startup_cmd().as_deref(),
+        Some("codex --no-daemon resume 01a25163-d062-7c50-95c1-94733472640e")
+    );
+
+    entry.cli_args = "--no-daemon resume 01a25163".into();
+    assert_eq!(
+        entry.build_effective_startup_cmd().as_deref(),
+        Some("codex --no-daemon resume 01a25163")
+    );
+
+    entry.cli_args.clear();
+    entry.startup_cmd = r#""C:\Tools\codex.cmd" resume --last"#.into();
+    assert_eq!(
+        entry.build_effective_startup_cmd().as_deref(),
+        Some(r#""C:\Tools\codex.cmd" --no-daemon resume --last"#)
+    );
+
+    entry.startup_cmd = "codex app-server daemon status".into();
+    assert_eq!(
+        entry.build_effective_startup_cmd().as_deref(),
+        Some("codex app-server daemon status")
+    );
+
+    entry.startup_cmd = "codex --remote ws://127.0.0.1:8080".into();
+    assert_eq!(
+        entry.build_effective_startup_cmd().as_deref(),
+        Some("codex --remote ws://127.0.0.1:8080")
+    );
+}
+
+#[test]
 fn custom_paths_bypass_group_bindings() {
     let mut parent = group("root", None);
     parent.bound_path = "C:/inherited".into();

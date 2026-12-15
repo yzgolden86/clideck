@@ -5114,25 +5114,29 @@ impl AppView {
                                         .child(icon(Icon::Cpu, 11.5, mem_tint))
                                         .child(
                                             div()
+                                                .flex()
+                                                .items_center()
+                                                .gap(px(3.))
                                                 .font_family("Cascadia Mono")
                                                 .text_size(px(10.5))
-                                                .font_weight(FontWeight::MEDIUM)
-                                                .text_color(if high {
-                                                    amber
-                                                } else {
-                                                    t.text_secondary
-                                                })
-                                                .child(num_part),
+                                                .child(
+                                                    div()
+                                                        .font_weight(FontWeight::MEDIUM)
+                                                        .text_color(if high {
+                                                            amber
+                                                        } else {
+                                                            t.text_secondary
+                                                        })
+                                                        .child(num_part),
+                                                )
+                                                .when(!unit_part.is_empty(), |u| {
+                                                    u.child(
+                                                        div()
+                                                            .text_color(t.muted)
+                                                            .child(unit_part),
+                                                    )
+                                                }),
                                         )
-                                        .when(!unit_part.is_empty(), |u| {
-                                            u.child(
-                                                div()
-                                                    .font_family("Cascadia Mono")
-                                                    .text_size(px(9.5))
-                                                    .text_color(t.muted)
-                                                    .child(unit_part),
-                                            )
-                                        })
                                         .on_click(cx.listener(|this, _, _, cx| {
                                             this.refresh_process_memory(cx);
                                             if let Some(b) = this.workspace.process_memory_bytes {

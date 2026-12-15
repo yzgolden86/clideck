@@ -56,7 +56,7 @@ define_icons! {
     ChevronDown, "24", r#"<path d="m6.8 9.5 5.2 5.2 5.2-5.2"/>"#;
     ChevronUp, "24", r#"<path d="m6.8 14.5 5.2-5.2 5.2 5.2"/>"#;
     History, "24", r##"<path d="M3.75 12a8.25 8.25 0 1 0 2.4-5.85L3.75 8.5"/><path d="M3.75 4.25V8.5H8"/><path d="M12 7.75V12l2.9 1.7"/>"##;
-    Cpu, "24", r##"<rect x="6.5" y="6.5" width="11" height="11" rx="2.2" fill="#000000" fill-opacity="0.10"/><rect x="9.75" y="9.75" width="4.5" height="4.5" rx="0.9" fill="#000000" fill-opacity="0.18"/><path d="M9.5 3.75V6.5m5-2.75V6.5m-5 11v2.75m5-2.75v2.75M3.75 9.5H6.5m-2.75 5H6.5m11-5h2.75m-2.75 5h2.75"/>"##;
+    Cpu, "24", r##"<rect x="5.5" y="5.5" width="13" height="13" rx="2.6" fill="#000000" fill-opacity="0.10"/><rect x="9.5" y="9.5" width="5" height="5" rx="1" fill="#000000" fill-opacity="0.22" stroke="none"/><path d="M9.5 3v2.5m5-2.5v2.5m-5 13V21m5-2.5V21M3 9.5h2.5M3 14.5h2.5m13-5H21m-2.5 5H21"/>"##;
     Plus, "24", r#"<path d="M12 5v14M5 12h14" stroke-width="1.5"/>"#;
     Minus, "24", r#"<path d="M5.5 12h13" stroke-width="1.5"/>"#;
     Play, "24", r##"<path d="M7.4 5.6a1.4 1.4 0 0 1 2.1-1.2l9.4 6.2a1.4 1.4 0 0 1 0 2.4l-9.4 6.2a1.4 1.4 0 0 1-2.1-1.2Z" fill="#000000" fill-opacity="0.16"/>"##;
