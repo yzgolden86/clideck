@@ -171,6 +171,8 @@ fn settings_round_trip_all_fields_and_replace_existing_files() {
         close_action: "minimize".into(),
         ui_font_family: "Segoe UI".into(),
         sidebar_width: 300.0,
+        right_drawer_width: 340.0,
+        right_preview_width: 520.0,
         show_git_branch: false,
     };
     settings.save(&path).unwrap();

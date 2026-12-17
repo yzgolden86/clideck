@@ -1,4 +1,5 @@
 mod group_modal;
+mod file_preview_modal;
 mod palette_modal;
 mod project_modal;
 mod settings_modal;
@@ -16,6 +17,7 @@ use gpui::{
     hsla, point, prelude::*, px, rgb, rgba, size,
 };
 pub(crate) use group_modal::GroupForm;
+pub(crate) use file_preview_modal::FilePreviewState;
 pub(crate) use project_modal::ProjectForm;
 pub(crate) use settings_modal::SettingsForm;
 use std::path::PathBuf;
@@ -60,6 +62,7 @@ pub(crate) enum Modal {
     Restore(PathBuf),
     ConfirmClose(CloseConfirmState),
     Update,
+    FilePreview(Box<FilePreviewState>),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -441,6 +444,9 @@ impl AppView {
         if let Modal::ConfirmClose(state) = modal {
             return Some(self.render_close_confirm_shell(*state, cx));
         }
+        if let Modal::FilePreview(state) = modal {
+            return Some(self.render_file_preview_shell(state, window, cx));
+        }
         let (title, subtitle, content, confirm, width) = match modal {
             Modal::Project(form) => (
                 if form.editing {
@@ -467,6 +473,7 @@ impl AppView {
                 540.,
             ),
             Modal::Settings(_) | Modal::Palette => unreachable!(),
+            Modal::FilePreview(_) => unreachable!(),
             Modal::Delete(item) => {
                 let (name, message) = match item {
                     ItemId::Project(id) => (
@@ -1449,6 +1456,7 @@ impl AppView {
                 _ => {}
             },
             Some(Modal::Move(_)) => {}
+            Some(Modal::FilePreview(_)) => {}
             None => {
                 if let Some(id) = self.state.selected.clone() {
                     self.launch(&id, external, cx);

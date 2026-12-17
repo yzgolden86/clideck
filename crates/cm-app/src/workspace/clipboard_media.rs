@@ -20,7 +20,7 @@ pub(crate) const CLIPBOARD_FILE_TTL: Duration = Duration::from_secs(24 * 60 * 60
 static CLIPBOARD_SEQ: AtomicU32 = AtomicU32::new(1);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum TerminalShellKind {
+pub(crate) enum TerminalShellKind {
     PowerShell,
     Cmd,
     GitBash,
@@ -28,7 +28,7 @@ pub(super) enum TerminalShellKind {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum ImagePasteStyle {
+pub(crate) enum ImagePasteStyle {
     /// Plain path (Claude Code, Codex, Herdr, plain shell, default).
     Path,
     /// `@<path>` attachment reference (Gemini CLI, OpenCode, Kimi, Qwen).
@@ -52,7 +52,7 @@ pub(super) struct SavedClipboardImage {
     pub height: u32,
 }
 
-pub(super) fn detect_shell_kind(exe: &str) -> TerminalShellKind {
+pub(crate) fn detect_shell_kind(exe: &str) -> TerminalShellKind {
     let name = Path::new(exe)
         .file_name()
         .and_then(|n| n.to_str())
@@ -69,7 +69,7 @@ pub(super) fn detect_shell_kind(exe: &str) -> TerminalShellKind {
     }
 }
 
-pub(super) fn detect_image_paste_style(
+pub(crate) fn detect_image_paste_style(
     cli_tool: &str,
     terminal_title: Option<&str>,
 ) -> ImagePasteStyle {
@@ -99,7 +99,7 @@ pub(super) fn detect_image_paste_style(
     ImagePasteStyle::Path
 }
 
-pub(super) fn is_image_path(path: &Path) -> bool {
+pub(crate) fn is_image_path(path: &Path) -> bool {
     path.extension()
         .and_then(|e| e.to_str())
         .is_some_and(|ext| {
@@ -115,7 +115,7 @@ pub(super) fn is_image_path(path: &Path) -> bool {
 ///
 /// Paths without spaces or shell metacharacters are intentionally left unquoted on Windows
 /// PowerShell/CMD so Claude Code and Codex recognize bracketed-pasted image paths directly.
-pub(super) fn format_paths_for_terminal(
+pub(crate) fn format_paths_for_terminal(
     paths: &[PathBuf],
     shell: TerminalShellKind,
     image_style: ImagePasteStyle,
@@ -237,6 +237,82 @@ fn validate_dimensions(width: u32, height: u32) -> Result<(), String> {
         return Err("剪贴板图片分辨率超过限制（最大 4000 万像素）".into());
     }
     Ok(())
+}
+
+/// Convert RGBA pixels into a Windows CF_DIB bitmap with bottom-up BGRA rows.
+pub(crate) fn rgba_to_cf_dib(width: u32, height: u32, rgba: &[u8]) -> Result<Vec<u8>, String> {
+    let invalid = || "图片像素数据或尺寸无效".to_string();
+    if width == 0 || height == 0 {
+        return Err(invalid());
+    }
+    let pixel_count = u64::from(width)
+        .checked_mul(u64::from(height))
+        .filter(|count| *count <= MAX_PIXELS)
+        .ok_or_else(invalid)?;
+    let byte_count = usize::try_from(pixel_count)
+        .ok()
+        .and_then(|count| count.checked_mul(4))
+        .ok_or_else(invalid)?;
+    if rgba.len() != byte_count {
+        return Err(invalid());
+    }
+
+    let image_size = u32::try_from(byte_count).map_err(|_| invalid())?;
+    let row_bytes = usize::try_from(width)
+        .ok()
+        .and_then(|value| value.checked_mul(4))
+        .ok_or_else(invalid)?;
+    let mut dib = Vec::with_capacity(40 + byte_count);
+    dib.extend_from_slice(&40u32.to_le_bytes());
+    dib.extend_from_slice(&(width as i32).to_le_bytes());
+    dib.extend_from_slice(&(height as i32).to_le_bytes());
+    dib.extend_from_slice(&1u16.to_le_bytes());
+    dib.extend_from_slice(&32u16.to_le_bytes());
+    dib.extend_from_slice(&0u32.to_le_bytes());
+    dib.extend_from_slice(&image_size.to_le_bytes());
+    dib.extend_from_slice(&0i32.to_le_bytes());
+    dib.extend_from_slice(&0i32.to_le_bytes());
+    dib.extend_from_slice(&0u32.to_le_bytes());
+    dib.extend_from_slice(&0u32.to_le_bytes());
+
+    for y in (0..height as usize).rev() {
+        let row_start = y.checked_mul(row_bytes).ok_or_else(invalid)?;
+        let row = &rgba[row_start..row_start + row_bytes];
+        for pixel in row.chunks_exact(4) {
+            dib.extend_from_slice(&[pixel[2], pixel[1], pixel[0], pixel[3]]);
+        }
+    }
+    Ok(dib)
+}
+
+/// Decode an image and publish both its PNG representation and a CF_DIB bitmap on Windows.
+pub(crate) fn copy_image_file_to_clipboard(path: &Path) -> Result<(), String> {
+    let image = image::ImageReader::open(path)
+        .map_err(|error| format!("无法打开图片：{error}"))?
+        .with_guessed_format()
+        .map_err(|error| format!("无法识别图片格式：{error}"))?
+        .decode()
+        .map_err(|error| format!("无法解码图片：{error}"))?;
+    validate_dimensions(image.width(), image.height())?;
+    let rgba = image.to_rgba8();
+    let dib = rgba_to_cf_dib(rgba.width(), rgba.height(), rgba.as_raw())?;
+
+    let png_bytes = if path
+        .extension()
+        .and_then(|extension| extension.to_str())
+        .is_some_and(|extension| extension.eq_ignore_ascii_case("png"))
+        && fs::metadata(path).is_ok_and(|metadata| metadata.len() <= MAX_PNG_BYTES as u64)
+    {
+        fs::read(path).map_err(|error| format!("无法读取 PNG 文件：{error}"))?
+    } else {
+        let mut output = Cursor::new(Vec::new());
+        image
+            .write_to(&mut output, ImageFormat::Png)
+            .map_err(|error| format!("PNG 编码失败：{error}"))?;
+        output.into_inner()
+    };
+
+    win::copy_image_formats_to_clipboard(&png_bytes, &dib)
 }
 
 /// Convert packed Windows `CF_DIB` / `CF_DIBV5` bytes into a full BMP byte stream,
@@ -458,11 +534,14 @@ mod win {
     const CF_HDROP: u32 = 15;
     const CF_DIBV5: u32 = 17;
     const DRAGDROP_GET_FILES_COUNT: u32 = 0xFFFF_FFFF;
+    const GMEM_MOVEABLE: u32 = 0x0002;
 
     #[link(name = "user32")]
     unsafe extern "system" {
         fn OpenClipboard(hwnd_new_owner: isize) -> i32;
         fn CloseClipboard() -> i32;
+        fn EmptyClipboard() -> i32;
+        fn SetClipboardData(u_format: u32, h_mem: *mut c_void) -> *mut c_void;
         fn IsClipboardFormatAvailable(format: u32) -> i32;
         fn GetClipboardData(u_format: u32) -> *mut c_void;
         fn GetClipboardSequenceNumber() -> u32;
@@ -472,6 +551,8 @@ mod win {
     #[link(name = "kernel32")]
     unsafe extern "system" {
         fn GlobalSize(h_mem: *mut c_void) -> usize;
+        fn GlobalAlloc(u_flags: u32, dw_bytes: usize) -> *mut c_void;
+        fn GlobalFree(h_mem: *mut c_void) -> *mut c_void;
         fn GlobalLock(h_mem: *mut c_void) -> *mut c_void;
         fn GlobalUnlock(h_mem: *mut c_void) -> i32;
     }
@@ -509,6 +590,43 @@ mod win {
             }
         }
         Err("剪贴板正被其他程序占用，请稍后重试".into())
+    }
+
+    fn set_clipboard_bytes(format: u32, bytes: &[u8]) -> Result<(), String> {
+        if format == 0 || bytes.is_empty() {
+            return Err("无法注册或写入图片剪贴板格式".into());
+        }
+        let handle = unsafe { GlobalAlloc(GMEM_MOVEABLE, bytes.len()) };
+        if handle.is_null() {
+            return Err("无法分配图片剪贴板内存".into());
+        }
+        let destination = unsafe { GlobalLock(handle) };
+        if destination.is_null() {
+            unsafe {
+                GlobalFree(handle);
+            }
+            return Err("无法锁定图片剪贴板内存".into());
+        }
+        unsafe {
+            std::ptr::copy_nonoverlapping(bytes.as_ptr(), destination.cast::<u8>(), bytes.len());
+            GlobalUnlock(handle);
+        }
+        if unsafe { SetClipboardData(format, handle) }.is_null() {
+            unsafe {
+                GlobalFree(handle);
+            }
+            return Err("无法写入图片剪贴板".into());
+        }
+        Ok(())
+    }
+
+    pub(crate) fn copy_image_formats_to_clipboard(png: &[u8], dib: &[u8]) -> Result<(), String> {
+        let _guard = open_clipboard_retry(5)?;
+        if unsafe { EmptyClipboard() } == 0 {
+            return Err("无法清空系统剪贴板".into());
+        }
+        set_clipboard_bytes(*FMT_PNG, png)?;
+        set_clipboard_bytes(CF_DIB, dib)
     }
 
     fn has_any_image_format() -> bool {
@@ -675,6 +793,10 @@ mod win {
     pub(crate) fn capture_clipboard_image_to_png(_dir: &Path) -> Result<SavedClipboardImage, String> {
         Err("当前平台暂不支持原生剪贴板图片粘贴".into())
     }
+
+    pub(crate) fn copy_image_formats_to_clipboard(_png: &[u8], _dib: &[u8]) -> Result<(), String> {
+        Err("当前平台暂不支持复制图片到系统剪贴板".into())
+    }
 }
 
 pub(super) use win::{capture_clipboard_image_to_png, probe_clipboard};
@@ -731,6 +853,26 @@ mod tests {
 
         assert!(validate_dimensions(8000, 5000).is_ok());
         assert!(validate_dimensions(8000, 5001).is_err());
+    }
+
+    #[test]
+    fn rgba_to_cf_dib_builds_bottom_up_bgra_bitmap_header() {
+        let rgba = [
+            255, 0, 0, 1, 0, 255, 0, 2,
+            0, 0, 255, 3, 255, 255, 255, 4,
+        ];
+        let dib = rgba_to_cf_dib(2, 2, &rgba).unwrap();
+        assert_eq!(dib.len(), 56);
+        assert_eq!(u32::from_le_bytes(dib[0..4].try_into().unwrap()), 40);
+        assert_eq!(i32::from_le_bytes(dib[4..8].try_into().unwrap()), 2);
+        assert_eq!(i32::from_le_bytes(dib[8..12].try_into().unwrap()), 2);
+        assert_eq!(u16::from_le_bytes(dib[12..14].try_into().unwrap()), 1);
+        assert_eq!(u16::from_le_bytes(dib[14..16].try_into().unwrap()), 32);
+        assert_eq!(u32::from_le_bytes(dib[16..20].try_into().unwrap()), 0);
+        assert_eq!(u32::from_le_bytes(dib[20..24].try_into().unwrap()), 16);
+        assert_eq!(&dib[40..], &[255, 0, 0, 3, 255, 255, 255, 4, 0, 0, 255, 1, 0, 255, 0, 2]);
+        assert!(rgba_to_cf_dib(0, 1, &[]).is_err());
+        assert!(rgba_to_cf_dib(2, 1, &[0; 4]).is_err());
     }
 
     #[test]

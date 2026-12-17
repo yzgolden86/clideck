@@ -55,6 +55,8 @@ impl AppState {
         let paths = AppPaths::resolve(data_dir).map_err(|e| e.to_string())?;
         let mut settings = AppSettings::load(paths.settings_path()).map_err(|e| e.to_string())?;
         settings.sidebar_width = settings.sidebar_width.clamp(220., 420.);
+        settings.right_drawer_width = settings.right_drawer_width.clamp(250., 900.);
+        settings.right_preview_width = settings.right_preview_width.clamp(320., 1100.);
         let database = Database::open(paths.database_path()).map_err(|e| e.to_string())?;
         let mut state = Self {
             database: Arc::new(Mutex::new(database)),

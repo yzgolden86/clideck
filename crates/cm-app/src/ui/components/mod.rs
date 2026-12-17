@@ -141,7 +141,7 @@ pub(crate) fn switch_knob(enabled: bool, t: Theme) -> Div {
         )
 }
 
-struct Tip(&'static str, Theme);
+pub(crate) struct Tip(pub &'static str, pub Theme);
 impl gpui::Render for Tip {
     fn render(&mut self, _: &mut gpui::Window, _: &mut gpui::Context<Self>) -> impl IntoElement {
         div()

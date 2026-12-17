@@ -95,6 +95,9 @@ pub(crate) struct AppView {
     pub sidebar_hidden: bool,
     pub resizing: bool,
     pub resize_start: f32,
+    pub right_resizing: bool,
+    pub right_resize_start_x: f32,
+    pub right_resize_start_w: f32,
     pub herdr_panel_height: f32,
     pub herdr_resizing: bool,
     pub herdr_resize_start_y: f32,
@@ -226,6 +229,9 @@ impl AppView {
             sidebar_hidden: false,
             resizing: false,
             resize_start: 0.,
+            right_resizing: false,
+            right_resize_start_x: 0.,
+            right_resize_start_w: 308.,
             herdr_panel_height: crate::sidebar::HERDR_PANEL_DEFAULT_H,
             herdr_resizing: false,
             herdr_resize_start_y: 0.,
@@ -509,6 +515,28 @@ impl AppView {
     }
     pub fn active_sidebar_width(&self) -> f32 {
         self.active_settings().sidebar_width
+    }
+    pub(crate) fn is_right_inline_preview_active(&self) -> bool {
+        self.workspace.right_drawer == Some(crate::workspace::RightDrawerTab::Files)
+            && self.workspace.inline_preview.is_some()
+    }
+    pub(crate) fn effective_right_drawer_width(&self, viewport_w: f32) -> f32 {
+        if self.workspace.right_drawer.is_none() {
+            return 0.0;
+        }
+        let left_w = if self.sidebar_hidden {
+            0.0
+        } else {
+            self.active_sidebar_width() + 4.0
+        };
+        let is_preview = self.is_right_inline_preview_active();
+        let raw = if is_preview {
+            self.state.settings.right_preview_width
+        } else {
+            self.state.settings.right_drawer_width
+        };
+        let (min_w, max_w) = crate::workspace::right_drawer_bounds(viewport_w, left_w, is_preview);
+        raw.clamp(min_w, max_w)
     }
     pub fn toggle_dark_light(&mut self, cx: &mut Context<Self>) {
         let mut next = self.state.settings.clone();
@@ -914,6 +942,25 @@ impl Render for AppView {
                         (this.herdr_resize_start_h + delta).clamp(min_h, max_h);
                     cx.notify();
                 }
+                if this.right_resizing {
+                    let vp_w = f32::from(window.viewport_size().width);
+                    let left_w = if this.sidebar_hidden {
+                        0.0
+                    } else {
+                        this.active_sidebar_width() + 4.0
+                    };
+                    let is_preview = this.is_right_inline_preview_active();
+                    let (min_w, max_w) =
+                        crate::workspace::right_drawer_bounds(vp_w, left_w, is_preview);
+                    let delta = this.right_resize_start_x - f32::from(event.position.x);
+                    let next_w = (this.right_resize_start_w + delta).clamp(min_w, max_w);
+                    if is_preview {
+                        this.state.settings.right_preview_width = next_w;
+                    } else {
+                        this.state.settings.right_drawer_width = next_w;
+                    }
+                    cx.notify();
+                }
             }))
             .on_mouse_up(
                 gpui::MouseButton::Left,
@@ -933,6 +980,18 @@ impl Render for AppView {
                         if let Err(e) = result {
                             this.message(Err(e), cx);
                         }
+                    }
+                    if this.right_resizing {
+                        this.right_resizing = false;
+                        let result = this
+                            .state
+                            .settings
+                            .save(this.state.paths.settings_path())
+                            .map_err(|e| e.to_string());
+                        if let Err(e) = result {
+                            this.message(Err(e), cx);
+                        }
+                        cx.notify();
                     }
                 }),
             )

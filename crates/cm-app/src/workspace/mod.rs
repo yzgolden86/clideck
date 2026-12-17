@@ -2,8 +2,10 @@
 //! custom GPU wallpaper layer, AI agent/subagent monitor, and independent tab entities.
 pub(crate) mod agent_monitor;
 pub(crate) mod clipboard_media;
+pub(crate) mod file_explorer;
 pub(crate) mod herdr_bridge;
 pub(crate) mod history_timeline;
+pub(crate) mod markdown_preview;
 pub(crate) mod process_memory;
 mod grid;
 mod terminal_view;
@@ -18,6 +20,7 @@ use agent_monitor::{
     AgentHookServer, AgentStatus, SubagentEntry, TimelineEvent, TimelineKind, flash_taskbar_if_background,
     parse_hook_tab_id,
 };
+use file_explorer::{ExplorerFileKind, FileExplorerState, format_file_size};
 use herdr_bridge::{HerdrServerInfo, HerdrTerminalInfo, HerdrUpdateState};
 use history_timeline::{HistoricalTimelineResult, load_recent_history};
 use process_memory::{current_process_memory_bytes, format_memory_label};
@@ -268,6 +271,12 @@ enum HistoryTimelineState {
     },
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RightDrawerTab {
+    Timeline,
+    Files,
+}
+
 pub(crate) struct WorkspaceHost {
     pub layout: LayoutManager,
     tabs: HashMap<TabId, TerminalTab>,
@@ -282,7 +291,10 @@ pub(crate) struct WorkspaceHost {
     pub herdr_menu: Option<HerdrMenu>,
     subagent_drawer_tab: Option<TabId>,
     agents_popover_open: bool,
-    timeline_open: bool,
+    pub right_drawer: Option<RightDrawerTab>,
+    pub file_explorer: FileExplorerState,
+    pub(crate) inline_preview: Option<crate::modals::FilePreviewState>,
+    pub(crate) file_tree_scroll: gpui::ScrollHandle,
     timeline_filter: Option<TimelineKind>,
     history_timeline: HistoryTimelineState,
     process_memory_bytes: Option<u64>,
@@ -301,6 +313,7 @@ pub(crate) struct WorkspaceHost {
     pub herdr_update_state: HerdrUpdateState,
     zoom: f32,
     focus_pending: bool,
+    pub modal_focus_pending: bool,
 }
 
 impl Default for WorkspaceHost {
@@ -319,7 +332,10 @@ impl Default for WorkspaceHost {
             herdr_menu: None,
             subagent_drawer_tab: None,
             agents_popover_open: false,
-            timeline_open: false,
+            right_drawer: None,
+            file_explorer: FileExplorerState::default(),
+            inline_preview: None,
+            file_tree_scroll: gpui::ScrollHandle::new(),
             timeline_filter: None,
             history_timeline: HistoryTimelineState::Idle,
             process_memory_bytes: current_process_memory_bytes(),
@@ -338,6 +354,7 @@ impl Default for WorkspaceHost {
             herdr_update_state: HerdrUpdateState::Idle,
             zoom: 0.,
             focus_pending: false,
+            modal_focus_pending: false,
         }
     }
 }
@@ -381,6 +398,17 @@ fn resolve_drop_zone(
     } else {
         TabDropZone::Bottom
     }
+}
+
+pub(crate) fn right_drawer_bounds(
+    viewport_w: f32,
+    left_sidebar_w: f32,
+    is_preview: bool,
+) -> (f32, f32) {
+    let min_w = if is_preview { 320.0 } else { 250.0 };
+    let available_max = (viewport_w - left_sidebar_w - 340.0).min(viewport_w * 0.62);
+    let max_w = available_max.max(min_w);
+    (min_w, max_w)
 }
 
 impl AppView {
@@ -573,6 +601,21 @@ impl AppView {
             TerminalEvent::LinkOpened(msg) => {
                 this.message(Ok(msg.clone()), cx);
             }
+            TerminalEvent::PreviewFile { path, session_seq } => {
+                let gallery = session_seq
+                    .and_then(|_| this.workspace.tabs.get(&tab))
+                    .map(|entry| {
+                        entry
+                            .view
+                            .read(cx)
+                            .added_files
+                            .iter()
+                            .map(|item| (Some(item.seq), item.path.clone()))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                this.open_inline_file_preview(path.clone(), *session_seq, gallery, cx);
+            }
             TerminalEvent::Notice(result) => {
                 this.message(result.clone(), cx);
             }
@@ -628,6 +671,9 @@ impl AppView {
                     view.agent.mark_focused();
                 }
             });
+        }
+        if self.workspace.right_drawer == Some(RightDrawerTab::Files) {
+            self.sync_file_explorer_root(cx);
         }
     }
 
@@ -1371,6 +1417,31 @@ impl AppView {
         cx.notify();
     }
 
+    pub(crate) fn insert_path_into_active_terminal(
+        &mut self,
+        path: &Path,
+        image_attachment: bool,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(tab) = self.workspace.active() else {
+            self.message(Err("没有可用的终端".into()), cx);
+            return false;
+        };
+        let Some(entry) = self.workspace.tabs.get(&tab) else {
+            return false;
+        };
+        let path = path.to_path_buf();
+        let inserted = entry
+            .view
+            .update(cx, |view, cx| view.insert_path(&path, image_attachment, cx));
+        if inserted {
+            self.message(Ok("已插入路径到当前终端".into()), cx);
+            true
+        } else {
+            false
+        }
+    }
+
     fn activate_terminal(&mut self, tab: TabId, window: &mut Window, cx: &mut Context<Self>) {
         let _ = self.workspace.layout.activate_tab(tab);
         let focused = self.workspace.layout.focused_pane();
@@ -1399,10 +1470,50 @@ impl AppView {
     }
 
     fn toggle_timeline_drawer(&mut self, cx: &mut Context<Self>) {
-        self.workspace.timeline_open = !self.workspace.timeline_open;
-        if !self.workspace.timeline_open {
-            // Route B guarantee: zero resident memory when the timeline drawer is closed.
+        self.toggle_right_drawer(RightDrawerTab::Timeline, cx);
+    }
+
+    fn toggle_files_drawer(&mut self, cx: &mut Context<Self>) {
+        self.toggle_right_drawer(RightDrawerTab::Files, cx);
+    }
+
+    fn toggle_right_drawer(&mut self, tab: RightDrawerTab, cx: &mut Context<Self>) {
+        let next = (self.workspace.right_drawer != Some(tab)).then_some(tab);
+        self.set_right_drawer(next, cx);
+    }
+
+    fn sync_file_explorer_root(&mut self, cx: &Context<Self>) {
+        let cwd = self
+            .workspace
+            .active()
+            .and_then(|active| self.workspace.tabs.get(&active))
+            .and_then(|entry| entry.view.read(cx).request.spec.cwd.clone());
+        if self.workspace.file_explorer.root() == cwd.as_deref() {
+            return;
+        }
+        self.workspace.file_explorer.set_root(cwd);
+        self.workspace.file_tree_scroll = gpui::ScrollHandle::new();
+        // Pasted session images remain useful while chatting in another project.
+        let clipboard_dir = self.state.paths.clipboard_dir();
+        if !self
+            .workspace
+            .inline_preview
+            .as_ref()
+            .is_some_and(|preview| preview.path.starts_with(&clipboard_dir))
+        {
+            self.workspace.inline_preview = None;
+        }
+    }
+
+    pub(crate) fn set_right_drawer(&mut self, next: Option<RightDrawerTab>, cx: &mut Context<Self>) {
+        self.workspace.right_drawer = next;
+        if next.is_none() {
             self.workspace.history_timeline = HistoryTimelineState::Idle;
+            self.workspace.file_explorer.clear();
+            self.workspace.inline_preview = None;
+            self.workspace.file_tree_scroll = gpui::ScrollHandle::new();
+        } else if next == Some(RightDrawerTab::Files) {
+            self.sync_file_explorer_root(cx);
         }
         cx.notify();
     }
@@ -1438,7 +1549,7 @@ impl AppView {
         cx.spawn(async move |this, cx| {
             let outcome = worker.await;
             let _ = this.update(cx, |this, cx| {
-                if !this.workspace.timeline_open {
+                if this.workspace.right_drawer != Some(RightDrawerTab::Timeline) {
                     this.workspace.history_timeline = HistoryTimelineState::Idle;
                     return;
                 }
@@ -2283,6 +2394,10 @@ impl AppView {
                     .workspace
                     .pane_menu
                     .is_some_and(|m| m.pane == pane);
+                let pane_added_count = active_tab
+                    .and_then(|tab| self.workspace.tabs.get(&tab))
+                    .map(|entry| entry.view.read(cx).added_files.len())
+                    .unwrap_or(0);
                 let btn_size = if compact { px(22.) } else { px(25.) };
 
                 let mut tools = div()
@@ -2343,7 +2458,63 @@ impl AppView {
                     );
                 }
                 if !multi_pane || focused {
-                    let timeline_open = self.workspace.timeline_open;
+                    let files_active = self.workspace.right_drawer == Some(RightDrawerTab::Files);
+                    if pane_added_count > 0 {
+                        tools = tools.child(
+                            div()
+                                .id(("pane-files", pane.0))
+                                .h(btn_size)
+                                .px(px(7.))
+                                .rounded(px(7.))
+                                .bg(if files_active { t.accent.opacity(0.14) } else { t.surface.opacity(0.55) })
+                                .border_1()
+                                .border_color(if files_active { t.accent.opacity(0.35) } else { t.border_subtle })
+                                .flex()
+                                .items_center()
+                                .gap(px(4.))
+                                .cursor_pointer()
+                                .hover(|hover| hover.bg(t.surface_hover).border_color(t.border_strong))
+                                .child(icon(Icon::Paperclip, 12.5, if files_active { t.accent } else { rgb(0x38bdf8).into() }))
+                                .child(
+                                    div()
+                                        .font_family("Cascadia Mono")
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_size(px(10.5))
+                                        .text_color(if files_active { t.accent } else { t.text_secondary })
+                                        .child(pane_added_count.to_string()),
+                                )
+                                .tooltip(move |_, cx| {
+                                    cx.new(|_| crate::ui::components::Tip("文件与会话素材", t)).into()
+                                })
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.workspace.pane_menu = None;
+                                    let _ = this.workspace.layout.focus_pane(pane);
+                                    this.toggle_files_drawer(cx);
+                                })),
+                        );
+                    } else {
+                        tools = tools.child(
+                            icon_button(
+                                format!("pane-{}-files", pane.0),
+                                Icon::Folder,
+                                "项目文件与预览",
+                                t,
+                            )
+                            .w(btn_size)
+                            .h(btn_size)
+                            .rounded(px(7.))
+                            .when(files_active, |style| {
+                                style.bg(t.accent.opacity(0.16)).border_1().border_color(t.accent.opacity(0.35)).text_color(t.accent)
+                            })
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.workspace.pane_menu = None;
+                                let _ = this.workspace.layout.focus_pane(pane);
+                                this.toggle_files_drawer(cx);
+                            })),
+                        );
+                    }
+
+                    let timeline_open = self.workspace.right_drawer == Some(RightDrawerTab::Timeline);
                     tools = tools.child(
                         icon_button(
                             format!("pane-{}-timeline", pane.0),
@@ -3070,19 +3241,34 @@ impl AppView {
                 menu_row(
                     "pane-menu-timeline",
                     Icon::Timeline,
-                    if self.workspace.timeline_open {
+                    if self.workspace.right_drawer == Some(RightDrawerTab::Timeline) {
                         t.accent
                     } else {
                         t.muted
                     },
                     "实时时间轴",
                     None,
-                    self.workspace.timeline_open,
+                    self.workspace.right_drawer == Some(RightDrawerTab::Timeline),
                 )
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.workspace.pane_menu = None;
                     let _ = this.workspace.layout.focus_pane(pane);
                     this.toggle_timeline_drawer(cx);
+                })),
+            );
+            tools_section = tools_section.child(
+                menu_row(
+                    "pane-menu-files",
+                    Icon::Folder,
+                    if self.workspace.right_drawer == Some(RightDrawerTab::Files) { t.accent } else { t.muted },
+                    "项目文件与预览",
+                    None,
+                    self.workspace.right_drawer == Some(RightDrawerTab::Files),
+                )
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.workspace.pane_menu = None;
+                    let _ = this.workspace.layout.focus_pane(pane);
+                    this.toggle_files_drawer(cx);
                 })),
             );
         }
@@ -3295,8 +3481,607 @@ impl AppView {
         )
     }
 
-    fn render_timeline_drawer(&self, t: Theme, cx: &mut Context<Self>) -> Option<AnyElement> {
-        if !self.workspace.timeline_open {
+    fn render_files_drawer(&self, drawer_w: f32, t: Theme, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let active_tab = self.workspace.active()?;
+        let terminal = self.workspace.tabs.get(&active_tab)?.view.read(cx);
+        let added_files = terminal.added_files.clone();
+        let added_count = added_files.len();
+        let root = self.workspace.file_explorer.root().map(Path::to_path_buf);
+        let entries = self.workspace.file_explorer.entries().to_vec();
+        let last_error = self.workspace.file_explorer.last_error().map(str::to_owned);
+        let timeline_count = terminal.agent.timeline.len();
+        let header_top = if t.is_dark {
+            t.surface.opacity(0.92)
+        } else {
+            t.surface
+        };
+        let sky: Hsla = rgb(0x38bdf8).into();
+        let violet: Hsla = rgb(0xa78bfa).into();
+        let teal: Hsla = rgb(0x2dd4bf).into();
+
+        let tab_switcher = div()
+            .h(px(28.))
+            .p(px(2.))
+            .rounded(px(8.))
+            .bg(t.input_bg)
+            .border_1()
+            .border_color(t.border_subtle)
+            .flex()
+            .items_center()
+            .gap(px(2.))
+            .child(drawer_tab_segment(
+                "right-drawer-timeline-tab-files-view",
+                Icon::Timeline,
+                "时间轴",
+                timeline_count,
+                false,
+                t,
+                cx.listener(|this, _, _, cx| {
+                    this.set_right_drawer(Some(RightDrawerTab::Timeline), cx)
+                }),
+            ))
+            .child(drawer_tab_segment(
+                "right-drawer-files-tab-files-view",
+                Icon::Folder,
+                "文件",
+                added_count,
+                true,
+                t,
+                cx.listener(|this, _, _, cx| {
+                    this.set_right_drawer(Some(RightDrawerTab::Files), cx)
+                }),
+            ));
+
+        let header_actions = div()
+            .flex()
+            .items_center()
+            .gap(px(3.))
+            .flex_shrink_0()
+            .child(
+                icon_button("refresh-file-tree", Icon::RotateCw, "刷新目录", t)
+                    .w(px(22.))
+                    .h(px(22.))
+                    .rounded(px(6.))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.workspace.file_explorer.refresh();
+                        cx.notify();
+                    })),
+            )
+            .when_some(root.clone(), |actions, cwd| {
+                actions.child(
+                    icon_button("open-file-tree-explorer", Icon::FolderSearch, "在资源管理器打开", t)
+                        .w(px(22.))
+                        .h(px(22.))
+                        .rounded(px(6.))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.open_explorer(cwd.clone(), cx);
+                        })),
+                )
+            })
+            .child(
+                icon_button("close-file-drawer", Icon::X, "收起工作区面板", t)
+                    .w(px(22.))
+                    .h(px(22.))
+                    .rounded(px(6.))
+                    .on_click(cx.listener(|this, _, _, cx| this.set_right_drawer(None, cx))),
+            );
+
+        let mut sections = div()
+            .flex_1()
+            .min_h_0()
+            .flex()
+            .flex_col();
+
+        if !added_files.is_empty() {
+            let gallery = added_files
+                .iter()
+                .map(|item| (Some(item.seq), item.path.clone()))
+                .collect::<Vec<_>>();
+            let cards = added_files.iter().enumerate().map(|(index, item)| {
+                let path = item.path.clone();
+                let copy_path = path.clone();
+                let insert_path = path.clone();
+                let preview_path = path.clone();
+                let gallery_for_card = gallery.clone();
+                let session_seq = item.seq;
+                let is_image = item.is_image;
+                let dimensions = item.dimensions;
+                let size_label = if let Some((width, height)) = dimensions {
+                    format!("{width}×{height} · {}", format_file_size(item.size_bytes))
+                } else if item.is_image {
+                    format!("{} · {}", format_file_size(item.size_bytes), item.time_label)
+                } else {
+                    format_file_size(item.size_bytes)
+                };
+                let filename = path
+                    .file_name()
+                    .map(|name| name.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| path.to_string_lossy().into_owned());
+                let file_tint = if item.is_image {
+                    violet
+                } else if item.path.extension().and_then(|ext| ext.to_str()).is_some_and(|ext| {
+                    matches!(ext.to_ascii_lowercase().as_str(), "md" | "markdown" | "mdx")
+                }) {
+                    sky
+                } else {
+                    teal
+                };
+                div()
+                    .id(("added-file-card", index))
+                    .h(px(48.))
+                    .px(px(7.))
+                    .rounded(px(9.))
+                    .bg(t.input_bg.opacity(0.7))
+                    .border_1()
+                    .border_color(t.border_subtle)
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .cursor_pointer()
+                    .hover(|style| style.bg(t.surface_hover).border_color(t.border_strong))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.open_inline_file_preview(
+                            preview_path.clone(),
+                            Some(session_seq),
+                            gallery_for_card.clone(),
+                            cx,
+                        );
+                    }))
+                    .child(
+                        div()
+                            .w(px(34.))
+                            .h(px(34.))
+                            .flex_shrink_0()
+                            .rounded(px(6.))
+                            .overflow_hidden()
+                            .bg(t.surface)
+                            .border_1()
+                            .border_color(t.border_subtle)
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .when(item.is_image && path.exists(), |frame| {
+                                frame.child(
+                                    img(path.clone())
+                                        .size_full()
+                                        .object_fit(ObjectFit::Cover),
+                                )
+                            })
+                            .when(!item.is_image || !path.exists(), |frame| {
+                                frame.child(icon(
+                                    if item.is_image { Icon::Image } else { Icon::File },
+                                    17.,
+                                    file_tint,
+                                ))
+                            }),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .gap(px(2.))
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(4.))
+                                    .child(
+                                        div()
+                                            .px(px(4.5))
+                                            .py(px(0.5))
+                                            .rounded(px(4.))
+                                            .bg(sky.opacity(0.15))
+                                            .text_color(sky)
+                                            .font_family("Cascadia Mono")
+                                            .text_size(px(9.))
+                                            .child(format!("#{session_seq}")),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .overflow_hidden()
+                                            .whitespace_nowrap()
+                                            .text_size(px(11.))
+                                            .text_color(t.text)
+                                            .child(filename),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .overflow_hidden()
+                                    .whitespace_nowrap()
+                                    .text_size(px(9.5))
+                                    .font_family("Cascadia Mono")
+                                    .text_color(t.muted)
+                                    .child(size_label),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .flex()
+                            .items_center()
+                            .gap(px(1.))
+                            .child(
+                                icon_button(
+                                    format!("added-file-copy-{index}"),
+                                    Icon::Copy,
+                                    if is_image { "复制图片" } else { "复制路径" },
+                                    t,
+                                )
+                                .w(px(22.))
+                                .h(px(22.))
+                                .rounded(px(5.))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    if is_image {
+                                        let result = clipboard_media::copy_image_file_to_clipboard(&copy_path);
+                                        this.message(result.map(|()| "已复制图片到剪贴板".into()), cx);
+                                    } else {
+                                        cx.write_to_clipboard(gpui::ClipboardItem::new_string(copy_path.to_string_lossy().into_owned()));
+                                        this.message(Ok("已复制路径".into()), cx);
+                                    }
+                                })),
+                            )
+                            .child(
+                                icon_button(
+                                    format!("added-file-insert-{index}"),
+                                    Icon::Plus,
+                                    "重新插入当前终端",
+                                    t,
+                                )
+                                .w(px(22.))
+                                .h(px(22.))
+                                .rounded(px(5.))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.insert_path_into_active_terminal(&insert_path, is_image, cx);
+                                })),
+                            ),
+                    )
+            });
+            sections = sections.child(
+                div()
+                    .px(px(10.))
+                    .pt(px(8.))
+                    .pb(px(5.))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .border_b_1()
+                    .border_color(t.border_subtle)
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(5.))
+                            .text_size(px(10.5))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(t.text_secondary)
+                            .child(icon(Icon::Paperclip, 12., sky))
+                            .child("会话素材")
+                            .child(
+                                div()
+                                    .px(px(5.))
+                                    .py(px(1.))
+                                    .rounded_full()
+                                    .bg(sky.opacity(0.14))
+                                    .text_size(px(9.))
+                                    .font_family("Cascadia Mono")
+                                    .text_color(sky)
+                                    .child(added_count.to_string()),
+                            ),
+                    )
+                    .child(
+                        button("clear-added-files", "清空", ButtonStyle::Ghost, t)
+                            .h(px(21.))
+                            .px(px(6.))
+                            .text_size(px(10.))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                if let Some(entry) = this.workspace.tabs.get(&active_tab) {
+                                    entry.view.update(cx, |view, cx| {
+                                        view.added_files.clear();
+                                        cx.emit(TerminalEvent::Changed);
+                                    });
+                                }
+                                cx.notify();
+                            })),
+                    ),
+            );
+            sections = sections.child(
+                div()
+                    .id("added-files-list")
+                    .max_h(px(236.))
+                    .flex_shrink_0()
+                    .overflow_y_scroll()
+                    .px(px(10.))
+                    .pt(px(6.))
+                    .pb(px(8.))
+                    .border_b_1()
+                    .border_color(t.border_subtle)
+                    .flex()
+                    .flex_col()
+                    .gap(px(5.))
+                    .children(cards),
+            );
+        }
+
+        let root_copy = root.clone();
+        sections = sections.child(
+            div()
+                .id("file-drawer-cwd-bar")
+                .h(px(28.))
+                .flex_shrink_0()
+                .px(px(10.))
+                .bg(t.pane_header.opacity(0.45))
+                .border_b_1()
+                .border_color(t.border_subtle)
+                .flex()
+                .items_center()
+                .gap(px(5.))
+                .cursor_pointer()
+                .hover(|s| s.bg(t.surface_hover.opacity(0.6)))
+                .text_size(px(10.5))
+                .text_color(t.muted)
+                .child(icon(Icon::Folder, 11.5, default_folder_color(t.is_dark)))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .overflow_hidden()
+                        .whitespace_nowrap()
+                        .child(root.as_ref().map_or_else(
+                            || "当前目录未设置".to_owned(),
+                            |path| shorten_display_path(path),
+                        )),
+                )
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    if let Some(cwd) = &root_copy {
+                        cx.write_to_clipboard(gpui::ClipboardItem::new_string(
+                            cwd.to_string_lossy().into_owned(),
+                        ));
+                        this.message(Ok("已复制当前目录路径".into()), cx);
+                    }
+                })),
+        );
+
+        let tree_rows = entries.iter().enumerate().map(|(index, entry)| {
+            let path = entry.path.clone();
+            let copy_path = path.clone();
+            let insert_path = path.clone();
+            let kind = entry.kind;
+            let is_dir = entry.is_dir;
+            let expanded = entry.expanded;
+            let dimmed = entry.dimmed;
+            let depth = entry.depth;
+            let name = entry.name.clone();
+            let size_label = format_file_size(entry.size_bytes);
+            let tint = match kind {
+                ExplorerFileKind::Folder => default_folder_color(t.is_dark),
+                ExplorerFileKind::Markdown => sky,
+                ExplorerFileKind::Image => violet,
+                ExplorerFileKind::Code => teal,
+                ExplorerFileKind::Text | ExplorerFileKind::Binary => t.muted,
+            };
+            let mark = match kind {
+                ExplorerFileKind::Folder => if expanded { Icon::FolderOpen } else { Icon::Folder },
+                ExplorerFileKind::Markdown => Icon::FileText,
+                ExplorerFileKind::Image => Icon::Image,
+                ExplorerFileKind::Code => Icon::FileCode,
+                ExplorerFileKind::Text | ExplorerFileKind::Binary => Icon::File,
+            };
+            let preview_gallery = entries
+                .iter()
+                .filter(|sibling| {
+                    !sibling.is_dir
+                        && sibling.path.parent() == path.parent()
+                        && matches!(
+                            sibling.kind,
+                            ExplorerFileKind::Markdown
+                                | ExplorerFileKind::Image
+                                | ExplorerFileKind::Code
+                                | ExplorerFileKind::Text
+                        )
+                })
+                .map(|sibling| (None, sibling.path.clone()))
+                .collect::<Vec<_>>();
+            let row_group = format!("file-row-group-{index}");
+            div()
+                .id(("file-row", index))
+                .group(row_group.clone())
+                .h(px(27.))
+                .pl(px(6. + depth as f32 * 13.))
+                .pr(px(6.))
+                .rounded(px(6.))
+                .flex()
+                .items_center()
+                .gap(px(5.5))
+                .cursor_pointer()
+                .when(dimmed, |style| style.opacity(0.62))
+                .hover(|style| style.bg(t.surface_hover).opacity(1.))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    if is_dir {
+                        this.workspace.file_explorer.toggle_dir(&path);
+                        cx.notify();
+                    } else {
+                        this.open_inline_file_preview(path.clone(), None, preview_gallery.clone(), cx);
+                    }
+                }))
+                .child(if is_dir {
+                    icon(
+                        if expanded { Icon::ChevronDown } else { Icon::ChevronRight },
+                        10.,
+                        t.muted,
+                    )
+                } else {
+                    icon(Icon::ChevronRight, 10., gpui::transparent_black())
+                })
+                .child(icon(mark, 14., tint))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .overflow_hidden()
+                        .whitespace_nowrap()
+                        .text_size(px(11.5))
+                        .text_color(if is_dir { t.text } else { t.text_secondary })
+                        .child(name),
+                )
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .flex()
+                        .items_center()
+                        .gap(px(3.))
+                        .child(
+                            icon_button(
+                                format!("file-row-copy-{index}"),
+                                Icon::Copy,
+                                "复制路径",
+                                t,
+                            )
+                            .w(px(20.))
+                            .h(px(19.))
+                            .rounded(px(4.))
+                            .opacity(0.)
+                            .group_hover(row_group.clone(), |style| style.opacity(1.))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                cx.stop_propagation();
+                                cx.write_to_clipboard(gpui::ClipboardItem::new_string(
+                                    copy_path.to_string_lossy().into_owned(),
+                                ));
+                                this.message(Ok("已复制路径".into()), cx);
+                            })),
+                        )
+                        .child(
+                            div()
+                                .id(("file-row-at", index))
+                                .h(px(18.))
+                                .px(px(5.))
+                                .rounded(px(4.))
+                                .bg(t.surface)
+                                .border_1()
+                                .border_color(t.border)
+                                .flex()
+                                .items_center()
+                                .text_size(px(9.5))
+                                .font_family("Cascadia Mono")
+                                .text_color(t.accent)
+                                .opacity(0.)
+                                .group_hover(row_group.clone(), |style| style.opacity(1.))
+                                .hover(|style| {
+                                    style
+                                        .bg(t.accent.opacity(0.15))
+                                        .border_color(t.accent.opacity(0.45))
+                                })
+                                .cursor_pointer()
+                                .child("@")
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.insert_path_into_active_terminal(
+                                        &insert_path,
+                                        kind == ExplorerFileKind::Image,
+                                        cx,
+                                    );
+                                })),
+                        )
+                        .when(!is_dir, |right| {
+                            right.child(
+                                div()
+                                    .flex_shrink_0()
+                                    .text_size(px(9.5))
+                                    .font_family("Cascadia Mono")
+                                    .text_color(t.muted)
+                                    .group_hover(row_group, |style| {
+                                        style.w(px(0.)).overflow_hidden().opacity(0.)
+                                    })
+                                    .child(size_label),
+                            )
+                        }),
+                )
+        });
+        let mut tree = div()
+            .id("workspace-file-tree")
+            .flex_1()
+            .min_h_0()
+            .track_scroll(&self.workspace.file_tree_scroll)
+            .overflow_y_scroll()
+            .px(px(6.))
+            .py(px(6.))
+            .flex()
+            .flex_col()
+            .gap(px(1.))
+            .children(tree_rows);
+        if let Some(error) = last_error {
+            tree = tree.child(
+                div()
+                    .px(px(6.))
+                    .py(px(8.))
+                    .text_size(px(10.5))
+                    .line_height(relative(1.45))
+                    .text_color(t.danger)
+                    .child(error),
+            );
+        } else if entries.is_empty() {
+            tree = tree.child(
+                div()
+                    .px(px(8.))
+                    .py(px(10.))
+                    .text_size(px(10.5))
+                    .text_color(t.muted)
+                    .child(if root.is_some() { "此目录暂无文件" } else { "当前终端未设置工作目录" }),
+            );
+        }
+
+        Some(
+            div()
+                .id("file-drawer")
+                .w(px(drawer_w))
+                .h_full()
+                .flex_shrink_0()
+                .rounded(px(12.))
+                .bg(t.surface)
+                .border_1()
+                .border_color(t.border)
+                .overflow_hidden()
+                .flex()
+                .flex_col()
+                .child(
+                    div()
+                        .h(px(42.))
+                        .flex_shrink_0()
+                        .px(px(9.))
+                        .bg(linear_gradient(
+                            180.,
+                            linear_color_stop(header_top, 0.),
+                            linear_color_stop(t.pane_header, 1.),
+                        ))
+                        .border_b_1()
+                        .border_color(t.border_subtle.opacity(0.95))
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(5.))
+                        .child(tab_switcher)
+                        .child(header_actions),
+                )
+                .child(sections.child(tree))
+                .into_any_element(),
+        )
+    }
+
+    fn render_timeline_drawer(&self, drawer_w: f32, t: Theme, cx: &mut Context<Self>) -> Option<AnyElement> {
+        if self.workspace.right_drawer == Some(RightDrawerTab::Files) {
+            if self.workspace.inline_preview.is_some() {
+                return self.render_inline_preview_drawer(drawer_w, t, cx);
+            }
+            return self.render_files_drawer(drawer_w, t, cx);
+        }
+        if self.workspace.right_drawer != Some(RightDrawerTab::Timeline) {
             return None;
         }
         let active_tab = self.workspace.active()?;
@@ -3310,6 +4095,7 @@ impl AppView {
         let filter = self.workspace.timeline_filter;
         let all_events: Vec<TimelineEvent> = view.agent.timeline.clone();
         let total_count = all_events.len();
+        let added_count = view.added_files.len();
         let filtered: Vec<TimelineEvent> = all_events
             .into_iter()
             .filter(|ev| match filter {
@@ -3357,7 +4143,7 @@ impl AppView {
         Some(
             div()
                 .id("timeline-drawer")
-                .w(px(296.))
+                .w(px(drawer_w))
                 .h_full()
                 .flex_shrink_0()
                 .rounded(px(12.))
@@ -3385,29 +4171,35 @@ impl AppView {
                         .gap(px(6.))
                         .child(
                             div()
-                                .flex()
-                                .items_center()
-                                .gap(px(6.))
-                                .min_w_0()
-                                .child(icon(Icon::Timeline, 13.5, t.accent))
                                 .child(
                                     div()
-                                        .text_size(px(12.))
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(t.text)
-                                        .child("时间轴"),
-                                )
-                                .child(
-                                    div()
-                                        .px(px(5.5))
-                                        .py(px(1.))
-                                        .rounded_full()
-                                        .bg(t.surface)
+                                        .h(px(28.))
+                                        .p(px(2.))
+                                        .rounded(px(8.))
+                                        .bg(t.input_bg)
                                         .border_1()
                                         .border_color(t.border_subtle)
-                                        .text_size(px(9.5))
-                                        .text_color(t.muted)
-                                        .child(format!("{total_count}")),
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(2.))
+                                        .child(drawer_tab_segment(
+                                            "right-drawer-timeline-tab",
+                                            Icon::Timeline,
+                                            "时间轴",
+                                            total_count,
+                                            self.workspace.right_drawer == Some(RightDrawerTab::Timeline),
+                                            t,
+                                            cx.listener(|this, _, _, cx| this.set_right_drawer(Some(RightDrawerTab::Timeline), cx)),
+                                        ))
+                                        .child(drawer_tab_segment(
+                                            "right-drawer-files-tab",
+                                            Icon::Folder,
+                                            "文件",
+                                            added_count,
+                                            false,
+                                            t,
+                                            cx.listener(|this, _, _, cx| this.set_right_drawer(Some(RightDrawerTab::Files), cx)),
+                                        )),
                                 ),
                         )
                         .child(
@@ -3466,7 +4258,7 @@ impl AppView {
                                         })),
                                 )
                                 .child(
-                                    icon_button("close-timeline-drawer", Icon::X, "收起时间轴", t)
+                                    icon_button("close-timeline-drawer", Icon::X, "收起工作区面板", t)
                                         .w(px(22.))
                                         .h(px(22.))
                                         .rounded(px(6.))
@@ -4324,6 +5116,10 @@ impl AppView {
     pub fn render_workspace(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let vp = window.viewport_size();
         self.workspace.viewport_size = (f32::from(vp.width), f32::from(vp.height));
+        let drawer_w = self.effective_right_drawer_width(f32::from(vp.width));
+        if std::mem::take(&mut self.workspace.modal_focus_pending) {
+            window.focus(&self.focus);
+        }
         if std::mem::take(&mut self.workspace.find_pending) && self.modal.is_none() {
             self.open_terminal_find(window, cx);
         }
@@ -4451,14 +5247,13 @@ impl AppView {
                 )
                 .into_any_element()
         } else {
-            let timeline_w = if self.workspace.timeline_open {
-                276.
-            } else {
-                0.
-            };
             let width = f32::from(window.viewport_size().width)
                 - 16.
-                - timeline_w
+                - if self.workspace.right_drawer.is_some() {
+                    drawer_w + 8.0
+                } else {
+                    0.0
+                }
                 - if self.sidebar_hidden {
                     0.
                 } else {
@@ -4566,7 +5361,61 @@ impl AppView {
         let pane_menu = self.render_pane_menu(t, cx);
         let subagent_drawer = self.render_subagent_drawer(t, cx);
         let agents_popover = self.render_agents_popover(t, cx);
-        let timeline_drawer = self.render_timeline_drawer(t, cx);
+        let timeline_drawer = self.render_timeline_drawer(drawer_w, t, cx);
+        let resizing_right = self.right_resizing;
+        let resize_handle = self.workspace.right_drawer.is_some().then(|| {
+            div()
+                .id("right-drawer-resize")
+                .group("right-drawer-grab")
+                .w(px(8.))
+                .h_full()
+                .flex_shrink_0()
+                .cursor(CursorStyle::ResizeLeftRight)
+                .flex()
+                .items_center()
+                .justify_center()
+                .tooltip(move |_, cx| {
+                    cx.new(|_| crate::ui::components::Tip("左右拖动调整宽度 · 双击恢复默认", t))
+                        .into()
+                })
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, event: &gpui::MouseDownEvent, _, cx| {
+                        if event.click_count >= 2 {
+                            this.right_resizing = false;
+                            if this.is_right_inline_preview_active() {
+                                this.state.settings.right_preview_width = 468.0;
+                            } else {
+                                this.state.settings.right_drawer_width = 308.0;
+                            }
+                            if let Err(error) = this
+                                .state
+                                .settings
+                                .save(this.state.paths.settings_path())
+                                .map_err(|error| error.to_string())
+                            {
+                                this.message(Err(error), cx);
+                            }
+                        } else {
+                            this.right_resizing = true;
+                            this.right_resize_start_x = f32::from(event.position.x);
+                            this.right_resize_start_w = drawer_w;
+                        }
+                        cx.stop_propagation();
+                        cx.notify();
+                    }),
+                )
+                .child(
+                    div()
+                        .w(px(2.))
+                        .h(px(if resizing_right { 40. } else { 28. }))
+                        .rounded_full()
+                        .bg(if resizing_right { t.accent } else { t.border_subtle })
+                        .group_hover("right-drawer-grab", move |style| {
+                            style.h(px(40.)).bg(t.accent.opacity(0.85))
+                        }),
+                )
+        });
         let agents_open = self.workspace.agents_popover_open;
         let herdr_active_count = if self.workspace.herdr_server.running {
             self.workspace.herdr_terminals.len()
@@ -4611,8 +5460,8 @@ impl AppView {
                     .pt(px(4.))
                     .pb(px(5.))
                     .flex()
-                    .gap(px(8.))
                     .child(div().flex_1().min_w_0().h_full().child(content))
+                    .when_some(resize_handle, |s, handle| s.child(handle))
                     .when_some(timeline_drawer, |s, drawer| s.child(drawer)),
             )
             // Smart, unified interactive status bar (every chip shares exact 20px height & 6px micro-chip geometry)
@@ -5300,6 +6149,56 @@ fn display_tab_title(project_name: Option<&str>, request_title: &str) -> String 
     }
 }
 
+fn drawer_tab_segment(
+    id: &'static str,
+    mark: Icon,
+    label: &'static str,
+    count: usize,
+    active: bool,
+    t: Theme,
+    on_click: impl Fn(&gpui::ClickEvent, &mut Window, &mut gpui::App) + 'static,
+) -> gpui::Stateful<gpui::Div> {
+    div()
+        .id(id)
+        .h(px(22.))
+        .px(px(9.))
+        .rounded(px(6.))
+        .cursor_pointer()
+        .flex()
+        .items_center()
+        .gap(px(5.))
+        .bg(if active { t.surface } else { gpui::transparent_black() })
+        .when(active, |style| style.border_1().border_color(t.border.opacity(0.85)))
+        .text_color(if active { t.text } else { t.muted })
+        .text_size(px(11.))
+        .font_weight(if active {
+            FontWeight::MEDIUM
+        } else {
+            FontWeight::NORMAL
+        })
+        .hover(|style| style.text_color(t.text).bg(t.surface_hover))
+        .on_click(on_click)
+        .child(icon(mark, 12.5, if active { t.accent } else { t.muted }))
+        .child(label)
+        .when(count > 0, |element| {
+            let badge_color: Hsla = if mark == Icon::Folder {
+                rgb(0x38bdf8).into()
+            } else {
+                t.muted
+            };
+            element.child(
+                div()
+                    .px(px(4.5))
+                    .rounded_full()
+                    .bg(badge_color.opacity(0.14))
+                    .text_size(px(9.))
+                    .font_family("Cascadia Mono")
+                    .text_color(badge_color)
+                    .child(count.to_string()),
+            )
+        })
+}
+
 fn collect_visible_pane_tabs(node: &PaneNode, out: &mut Vec<(PaneId, Option<TabId>)>) {
     match node {
         PaneNode::Leaf {
@@ -5325,8 +6224,23 @@ fn find_pane(node: &PaneNode, pane: PaneId) -> Option<&PaneNode> {
 
 #[cfg(test)]
 mod tests {
-    use super::{TabDropZone, display_tab_title, resolve_drop_zone};
+    use super::{TabDropZone, display_tab_title, resolve_drop_zone, right_drawer_bounds};
     use gpui::{Bounds, point, px, size};
+
+    #[test]
+    fn right_drawer_bounds_preserves_center_terminal_space_across_viewports() {
+        let (min_tree, max_tree) = right_drawer_bounds(1600.0, 264.0, false);
+        assert_eq!(min_tree, 250.0);
+        assert_eq!(max_tree, 992.0);
+
+        let (min_prev, max_prev) = right_drawer_bounds(1200.0, 264.0, true);
+        assert_eq!(min_prev, 320.0);
+        assert_eq!(max_prev, 596.0);
+
+        let (narrow_min, narrow_max) = right_drawer_bounds(820.0, 264.0, true);
+        assert_eq!(narrow_min, 320.0);
+        assert_eq!(narrow_max, 320.0);
+    }
 
     #[test]
     fn tab_title_always_prefers_custom_project_name_over_session_title() {

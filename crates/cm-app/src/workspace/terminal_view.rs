@@ -2,6 +2,7 @@
 use super::{
     OpenEmbeddedTerminal,
     agent_monitor::{AgentStatus, HookPayload, TabAgentTelemetry},
+    file_explorer::{ExplorerFileKind, classify_path},
     clipboard_media::{
         self, ClipboardProbe, TerminalShellKind, detect_image_paste_style, detect_shell_kind,
         format_paths_for_terminal, is_image_path,
@@ -22,13 +23,14 @@ use gpui::{
     prelude::*, px, size,
 };
 use std::{
+    fs,
     ops::Range,
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
     },
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 #[derive(Clone, Debug)]
@@ -38,8 +40,28 @@ pub(super) enum TerminalEvent {
     Focused,
     Copied,
     LinkOpened(String),
+    PreviewFile { path: PathBuf, session_seq: Option<usize> },
     Notice(Result<String, String>),
     Command(&'static str),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct SessionAddedFile {
+    pub seq: usize,
+    pub path: PathBuf,
+    pub is_image: bool,
+    pub dimensions: Option<(u32, u32)>,
+    pub size_bytes: u64,
+    pub time_label: String,
+}
+
+fn current_time_label() -> String {
+    let seconds = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    let minutes = (seconds / 60) % (24 * 60);
+    format!("{:02}:{:02}", minutes / 60, minutes % 60)
 }
 
 #[derive(Clone, Debug, PartialEq, gpui::Action)]
@@ -194,6 +216,8 @@ pub(super) struct TerminalView {
     clipboard_dir: PathBuf,
     pub agent: TabAgentTelemetry,
     pub is_active_tab: bool,
+    pub added_files: Vec<SessionAddedFile>,
+    pub next_file_seq: usize,
     pub search_matches: Vec<(i32, usize, usize)>,
     pub search_index: usize,
     highlight_line: Option<(i32, Instant)>,
@@ -359,6 +383,8 @@ impl TerminalView {
             clipboard_dir,
             agent: TabAgentTelemetry::default(),
             is_active_tab: true,
+            added_files: Vec::new(),
+            next_file_seq: 1,
             search_matches: Vec::new(),
             search_index: 0,
             highlight_line: None,
@@ -551,7 +577,64 @@ impl TerminalView {
     fn detect_link_at(&self, cell: (i32, usize)) -> Option<(String, usize, usize)> {
         let session = self.session.as_ref()?;
         let line_cells = session.line_text_with_cols(cell.0);
+        if let Some((path, start, span)) = self.detect_added_file_at(&line_cells, cell.1) {
+            return Some((format!("__clideck_preview__{}", path.display()), start, span));
+        }
         detect_link_in_line(&line_cells, cell.1, self.request.spec.cwd.as_deref())
+    }
+
+    fn detect_added_file_at(
+        &self,
+        line_cells: &[(char, usize, usize)],
+        column: usize,
+    ) -> Option<(PathBuf, usize, usize)> {
+        detect_added_file_in_cells(line_cells, column, &self.added_files)
+    }
+
+    fn previewable_link_target(&self, target: &str) -> Option<PathBuf> {
+        let path = PathBuf::from(target);
+        let metadata = fs::metadata(&path).ok()?;
+        if metadata.len() > 5 * 1024 * 1024 {
+            return None;
+        }
+        matches!(
+            classify_path(&path, metadata.is_dir()),
+            ExplorerFileKind::Image
+                | ExplorerFileKind::Markdown
+                | ExplorerFileKind::Code
+                | ExplorerFileKind::Text
+        )
+        .then_some(path)
+    }
+
+    pub(crate) fn record_added_files(
+        &mut self,
+        paths: &[PathBuf],
+        known_dims: Option<(u32, u32)>,
+        cx: &mut Context<Self>,
+    ) {
+        for path in paths {
+            if self.added_files.iter().any(|item| item.path == *path) {
+                continue;
+            }
+            let is_image = is_image_path(path);
+            let dimensions = known_dims.or_else(|| is_image.then(|| image::image_dimensions(path).ok()).flatten());
+            let time_label = current_time_label();
+            self.added_files.push(SessionAddedFile {
+                seq: self.next_file_seq,
+                path: path.clone(),
+                is_image,
+                dimensions,
+                size_bytes: fs::metadata(path).map(|metadata| metadata.len()).unwrap_or(0),
+                time_label,
+            });
+            self.next_file_seq += 1;
+        }
+        if self.added_files.len() > 24 {
+            let excess = self.added_files.len() - 24;
+            self.added_files.drain(..excess);
+        }
+        cx.emit(TerminalEvent::Changed);
     }
 
     fn open_link_target(&self, target: &str) -> Result<String, String> {
@@ -716,6 +799,7 @@ impl TerminalView {
         match clipboard_media::probe_clipboard(false) {
             ClipboardProbe::Files(paths) => {
                 let all_images = paths.iter().all(|p| is_image_path(p));
+                self.record_added_files(&paths, None, cx);
                 self.paste_paths(&paths, all_images, cx);
                 return;
             }
@@ -737,6 +821,7 @@ impl TerminalView {
                 true
             }
             ClipboardProbe::Files(paths) if !paths.is_empty() => {
+                self.record_added_files(&paths, None, cx);
                 self.paste_paths(&paths, true, cx);
                 true
             }
@@ -768,11 +853,34 @@ impl TerminalView {
         self.paste_raw_text(&formatted, cx);
     }
 
+    pub(crate) fn insert_path(
+        &mut self,
+        path: &Path,
+        as_image_attachment: bool,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let formatted = format_paths_for_terminal(
+            &[path.to_path_buf()],
+            detect_shell_kind(&self.request.spec.exe),
+            detect_image_paste_style(&self.request.cli_tool, self.title.as_deref()),
+            as_image_attachment,
+        );
+        if formatted.is_empty() {
+            return false;
+        }
+        if !path.is_dir() {
+            self.record_added_files(&[path.to_path_buf()], None, cx);
+        }
+        self.paste_raw_text(&formatted, cx);
+        true
+    }
+
     fn paste_external_paths(&mut self, paths: &[PathBuf], cx: &mut Context<Self>) {
         if paths.is_empty() {
             return;
         }
         let all_images = paths.iter().all(|p| is_image_path(p));
+        self.record_added_files(paths, None, cx);
         self.paste_paths(paths, all_images, cx);
         let label = if paths.len() == 1 {
             let name = paths[0]
@@ -805,6 +913,7 @@ impl TerminalView {
             }
             let _ = this.update(cx, |view, cx| match result {
                 Ok(saved) => {
+                    view.record_added_files(std::slice::from_ref(&saved.path), Some((saved.width, saved.height)), cx);
                     view.paste_paths(&[saved.path], true, cx);
                     cx.emit(TerminalEvent::Notice(Ok(format!(
                         "已粘贴剪贴板图片 ({}×{})",
@@ -1601,7 +1710,19 @@ impl Render for TerminalView {
                         let cell = this.cell(event.position);
                         if event.modifiers.control {
                             if let Some((target, _, _)) = this.detect_link_at(cell) {
-                                if let Ok(msg) = this.open_link_target(&target) {
+                                if let Some(path) = target.strip_prefix("__clideck_preview__") {
+                                    cx.emit(TerminalEvent::PreviewFile {
+                                        path: PathBuf::from(path),
+                                        session_seq: this.added_files.iter().find(|entry| entry.path == Path::new(path)).map(|entry| entry.seq),
+                                    });
+                                } else if let Some(path) = this.previewable_link_target(&target) {
+                                    let session_seq = this
+                                        .added_files
+                                        .iter()
+                                        .find(|entry| entry.path == path)
+                                        .map(|entry| entry.seq);
+                                    cx.emit(TerminalEvent::PreviewFile { path, session_seq });
+                                } else if let Ok(msg) = this.open_link_target(&target) {
                                     cx.emit(TerminalEvent::LinkOpened(msg));
                                 }
                                 this.selecting = None;
@@ -1887,6 +2008,68 @@ impl Render for TerminalView {
             })
             .when_some(menu, |s, menu| s.child(menu))
     }
+
+}
+
+/// Match inline `[Image #1]` / `[#image1]` / `[image 1]` tokens on a terminal line back to `added_files`.
+fn detect_added_file_in_cells(
+    line_cells: &[(char, usize, usize)],
+    column: usize,
+    added_files: &[SessionAddedFile],
+) -> Option<(PathBuf, usize, usize)> {
+    if line_cells.is_empty() || added_files.is_empty() {
+        return None;
+    }
+    let lower: Vec<char> = line_cells
+        .iter()
+        .map(|(ch, _, _)| ch.to_ascii_lowercase())
+        .collect();
+    let selected_index = line_cells.iter().position(|(_, column_start, width)| {
+        column >= *column_start && column < *column_start + *width
+    })?;
+    let mut cursor = 0;
+    while let Some(offset) = lower[cursor..].iter().position(|ch| *ch == '[') {
+        let start = cursor + offset;
+        let Some(rel_close) = lower[start + 1..]
+            .iter()
+            .take_while(|ch| **ch != '[')
+            .position(|ch| *ch == ']')
+        else {
+            cursor = start + 1;
+            continue;
+        };
+        let close = start + 1 + rel_close;
+        let token: String = lower[start..=close].iter().collect();
+        let digits = token
+            .strip_prefix("[image #")
+            .or_else(|| token.strip_prefix("[#image "))
+            .or_else(|| token.strip_prefix("[#image"))
+            .or_else(|| token.strip_prefix("[image "))
+            .and_then(|value| value.strip_suffix(']'))
+            .map(str::trim);
+        if let Some(number) = digits.and_then(|value| value.parse::<usize>().ok())
+            && selected_index >= start
+            && selected_index <= close
+        {
+            let entry = added_files
+                .iter()
+                .find(|entry| entry.seq == number)
+                .or_else(|| {
+                    added_files
+                        .iter()
+                        .filter(|entry| entry.is_image)
+                        .nth(number.saturating_sub(1))
+                })?;
+            if entry.path.exists() {
+                let start_col = line_cells[start].1;
+                let end_cell = line_cells[close];
+                let span = end_cell.1.saturating_add(end_cell.2).saturating_sub(start_col);
+                return Some((entry.path.clone(), start_col, span));
+            }
+        }
+        cursor = close + 1;
+    }
+    None
 }
 
 /// Detect a clickable `http(s)://` URL or existing local file/directory path under `col`.
@@ -2043,5 +2226,45 @@ mod tests {
         );
 
         assert!(detect_link_in_line(&url_line, 1, Some(root)).is_none());
+    }
+
+    #[test]
+    fn detect_added_file_matches_codex_and_claude_image_tokens() {
+        let dir = tempfile::tempdir().unwrap();
+        let img1 = dir.path().join("clip-1.png");
+        let img2 = dir.path().join("clip-2.png");
+        std::fs::write(&img1, b"png1").unwrap();
+        std::fs::write(&img2, b"png2").unwrap();
+        let added = vec![
+            SessionAddedFile {
+                seq: 1,
+                path: img1.clone(),
+                is_image: true,
+                dimensions: Some((800, 600)),
+                size_bytes: 4,
+                time_label: "18:00:00".into(),
+            },
+            SessionAddedFile {
+                seq: 2,
+                path: img2.clone(),
+                is_image: true,
+                dimensions: Some((1024, 768)),
+                size_bytes: 4,
+                time_label: "18:01:00".into(),
+            },
+        ];
+        let to_cells = |s: &str| -> Vec<(char, usize, usize)> {
+            s.chars().enumerate().map(|(i, c)| (c, i, 1)).collect()
+        };
+        let line = to_cells("prefix [unclosed and [Image #1] plus [#image2] end");
+        let (matched1, start1, span1) = detect_added_file_in_cells(&line, 24, &added).unwrap();
+        assert_eq!(matched1, img1);
+        assert_eq!((start1, span1), (21, 10));
+
+        let (matched2, start2, span2) = detect_added_file_in_cells(&line, 40, &added).unwrap();
+        assert_eq!(matched2, img2);
+        assert_eq!((start2, span2), (37, 9));
+
+        assert!(detect_added_file_in_cells(&line, 8, &added).is_none());
     }
 }

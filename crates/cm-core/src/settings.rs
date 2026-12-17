@@ -47,6 +47,8 @@ pub struct AppSettings {
     pub close_action: String,
     pub ui_font_family: String,
     pub sidebar_width: f32,
+    pub right_drawer_width: f32,
+    pub right_preview_width: f32,
     pub show_git_branch: bool,
 }
 
@@ -77,6 +79,8 @@ impl Default for AppSettings {
             close_action: "ask".into(),
             ui_font_family: "Microsoft YaHei UI".into(),
             sidebar_width: 260.0,
+            right_drawer_width: 308.0,
+            right_preview_width: 468.0,
             show_git_branch: true,
         }
     }
@@ -237,6 +241,16 @@ impl AppSettings {
                 "sidebar_width must be finite and positive".into(),
             ));
         }
+        if !self.right_drawer_width.is_finite() || self.right_drawer_width <= 0.0 {
+            return Err(CoreError::InvalidInput(
+                "right_drawer_width must be finite and positive".into(),
+            ));
+        }
+        if !self.right_preview_width.is_finite() || self.right_preview_width <= 0.0 {
+            return Err(CoreError::InvalidInput(
+                "right_preview_width must be finite and positive".into(),
+            ));
+        }
         Ok(())
     }
 }
@@ -309,6 +323,22 @@ mod tests {
             Err(CoreError::InvalidInput(_))
         ));
         assert_eq!(fs::read(&path).unwrap(), before);
+    }
+
+    #[test]
+    fn legacy_settings_receive_drawer_width_defaults_and_round_trip() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("settings.toml");
+        fs::write(&path, "theme = 'dark'\nsidebar_width = 260.0\n").unwrap();
+
+        let mut settings = AppSettings::load(&path).unwrap();
+        assert_eq!(settings.right_drawer_width, 308.0);
+        assert_eq!(settings.right_preview_width, 468.0);
+
+        settings.right_drawer_width = 512.0;
+        settings.right_preview_width = 720.0;
+        settings.save(&path).unwrap();
+        assert_eq!(AppSettings::load(&path).unwrap(), settings);
     }
 }
 
