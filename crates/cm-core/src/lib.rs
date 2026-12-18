@@ -7,6 +7,7 @@ pub mod error;
 pub mod git_head;
 pub mod health;
 pub mod import_v1;
+pub mod linked_dirs;
 pub mod model;
 pub mod presets;
 pub mod settings;

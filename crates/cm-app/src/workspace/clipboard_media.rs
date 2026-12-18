@@ -31,7 +31,7 @@ pub(crate) enum TerminalShellKind {
 pub(crate) enum ImagePasteStyle {
     /// Plain path (Claude Code, Codex, Herdr, plain shell, default).
     Path,
-    /// `@<path>` attachment reference (Gemini CLI, OpenCode, Kimi, Qwen).
+    /// `@<path>` attachment reference (OpenCode, Kimi, Qwen, or a legacy Gemini title).
     AtPath,
     /// `/add <path>` command (Aider).
     AiderAdd,
@@ -80,7 +80,7 @@ pub(crate) fn detect_image_paste_style(
         }
         if let Some(preset) = find_preset(trimmed) {
             return match preset.id {
-                "gemini" | "opencode" | "kimi" | "qwen" => ImagePasteStyle::AtPath,
+                "opencode" | "kimi" | "qwen" => ImagePasteStyle::AtPath,
                 _ => ImagePasteStyle::Path,
             };
         }
@@ -945,10 +945,22 @@ mod tests {
             ),
             r"/add C:\Users\80470\.clideck\clipboard\clip-1.png"
         );
-        assert_eq!(detect_image_paste_style("gemini", None), ImagePasteStyle::AtPath);
-        assert_eq!(detect_image_paste_style("codex", None), ImagePasteStyle::Path);
-        assert_eq!(detect_image_paste_style("", Some("Claude Code")), ImagePasteStyle::Path);
-        assert_eq!(detect_image_paste_style("", Some("opencode")), ImagePasteStyle::AtPath);
+        assert_eq!(
+            detect_image_paste_style("opencode", None),
+            ImagePasteStyle::AtPath
+        );
+        assert_eq!(
+            detect_image_paste_style("codex", None),
+            ImagePasteStyle::Path
+        );
+        assert_eq!(
+            detect_image_paste_style("", Some("Claude Code")),
+            ImagePasteStyle::Path
+        );
+        assert_eq!(
+            detect_image_paste_style("", Some("opencode")),
+            ImagePasteStyle::AtPath
+        );
     }
 
     #[test]

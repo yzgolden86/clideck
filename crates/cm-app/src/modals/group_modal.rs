@@ -104,7 +104,7 @@ impl AppView {
                 div().flex().gap(px(7.)).child(f.path.clone()).child(
                     button("choose-group-path", "", ButtonStyle::Secondary, t)
                         .child(icon(Icon::FolderSearch, 13., t.muted))
-                        .child("选择目录")
+                        .child(crate::i18n::tr("选择目录"))
                         .flex_shrink_0()
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.choose_directory(path.clone(), None, cx)
@@ -116,7 +116,7 @@ impl AppView {
                 div()
                     .text_size(px(11.))
                     .text_color(t.muted)
-                    .child("子项目可继承此目录；未绑定时继续查找父级分组。"),
+                    .child(crate::i18n::tr("子项目可继承此目录；未绑定时继续查找父级分组。")),
             )
             .child(self.color_picker(&f.group.color, false, cx))
             .into_any_element()

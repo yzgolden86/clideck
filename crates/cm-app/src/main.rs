@@ -1,6 +1,7 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
 mod cli;
+mod i18n;
 mod modals;
 mod sidebar;
 mod state;
@@ -36,6 +37,7 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
+    i18n::set_locale(&state.settings.language);
 
     let smoke_test_ms = options.smoke_test_ms;
     let smoke_completed = Rc::new(Cell::new(false));

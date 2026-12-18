@@ -575,6 +575,7 @@ impl AppView {
         }
     }
     pub fn sync_theme(&mut self, cx: &mut Context<Self>) {
+        crate::i18n::set_locale(&self.active_settings().language);
         let t = self.t();
         self.search.update(cx, |input, cx| {
             input.theme = t;
@@ -601,8 +602,8 @@ impl AppView {
     }
     pub fn message(&mut self, result: Result<String, String>, cx: &mut Context<Self>) {
         let (text, error) = match result {
-            Ok(text) => (text, false),
-            Err(error) => (error, true),
+            Ok(text) => (crate::i18n::tr_cow(&text).into_owned(), false),
+            Err(error) => (crate::i18n::tr_cow(&error).into_owned(), true),
         };
         self.notice_seq = self.notice_seq.wrapping_add(1);
         let seq = self.notice_seq;
@@ -696,6 +697,7 @@ impl AppView {
         } else if self.dropdown.take().is_some()
             || self.menu.take().is_some()
             || self.workspace.herdr_menu.take().is_some()
+            || self.workspace.dismiss_close_confirm()
         {
             cx.notify();
         } else {
@@ -747,6 +749,10 @@ impl AppView {
         let Some(project) = self.state.project(id).cloned() else {
             return;
         };
+        if !external && let Some(tab) = self.running_project_tab(&project.id, cx) {
+            self.focus_terminal_tab(tab, cx);
+            return;
+        }
         let tab = match external_tab(&project, &self.state.groups, &self.state.settings) {
             Ok(tab) => tab,
             Err(e) => {
@@ -1042,7 +1048,7 @@ impl Render for AppView {
                                         .p(px(24.))
                                         .rounded_md()
                                         .bg(t.surface)
-                                        .child("正在处理数据，请稍候…"),
+                                        .child(crate::i18n::tr("正在处理数据，请稍候…")),
                                 ),
                         )
                     }),

@@ -76,6 +76,10 @@ pub struct Project {
     #[serde(default)]
     pub use_herdr: bool,
     #[serde(default)]
+    pub linked_dirs: Vec<String>,
+    #[serde(default)]
+    pub mount_linked_dirs: bool,
+    #[serde(default)]
     pub created_at: String,
     #[serde(default)]
     pub updated_at: String,
@@ -120,8 +124,52 @@ impl Project {
                 format!("{command} {arguments}")
             }
         };
-        Some(ensure_codex_no_daemon(raw))
+        let with_codex = ensure_codex_no_daemon(raw);
+        Some(append_add_dir_flags(with_codex, &self.linked_dirs))
     }
+}
+
+/// Automatically appends `--add-dir "<dir>"` for AI CLIs that natively support
+/// additional workspace directories (Claude Code, Codex CLI, Antigravity CLI).
+fn append_add_dir_flags(cmd: String, linked_dirs: &[String]) -> String {
+    if linked_dirs.is_empty() {
+        return cmd;
+    }
+    let trimmed = cmd.trim();
+    if trimmed.is_empty() {
+        return cmd;
+    }
+    let head_unquoted = if let Some(after_quote) = trimmed.strip_prefix('"') {
+        match after_quote.find('"') {
+            Some(close_idx) => &after_quote[..close_idx],
+            None => return cmd,
+        }
+    } else {
+        match trimmed.find(char::is_whitespace) {
+            Some(space_idx) => &trimmed[..space_idx],
+            None => trimmed,
+        }
+    };
+    let supports_add_dir = crate::presets::find_preset(head_unquoted)
+        .is_some_and(|p| matches!(p.id, "claude" | "codex" | "agy"));
+    if !supports_add_dir {
+        return cmd;
+    }
+    let mut out = cmd;
+    for dir in linked_dirs {
+        let cleaned = dir.trim();
+        if cleaned.is_empty() {
+            continue;
+        }
+        let quoted = if cleaned.contains(' ') || cleaned.contains('\t') {
+            format!("\"{}\"", cleaned.replace('"', "\\\""))
+        } else {
+            cleaned.to_owned()
+        };
+        out.push_str(" --add-dir ");
+        out.push_str(&quoted);
+    }
+    out
 }
 
 /// Automatically inserts `--no-daemon` for interactive Codex CLI launches so updated

@@ -111,6 +111,13 @@ impl PaneNode {
         }
     }
 
+    pub fn tab_count(&self) -> usize {
+        match self {
+            Self::Leaf { tabs, .. } => tabs.len(),
+            Self::Split { first, second, .. } => first.tab_count() + second.tab_count(),
+        }
+    }
+
     pub fn open_tab(&mut self, pane_id: PaneId, tab_id: TabId) -> Result<(), LayoutError> {
         if self.find_tab(tab_id).is_some() {
             return Err(LayoutError::DuplicateTab(tab_id));

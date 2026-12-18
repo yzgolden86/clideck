@@ -11,8 +11,8 @@ use crate::ui::{
 };
 use cm_core::settings::{AppSettings, OpenMode};
 use gpui::{
-    AnyElement, Context, FontWeight, ObjectFit, PathPromptOptions, Window, div, img, prelude::*,
-    px, rgb, rgba,
+    AnyElement, Context, FontWeight, ObjectFit, PathPromptOptions, Window, div, img,
+    linear_color_stop, linear_gradient, prelude::*, px, rgb, rgba,
 };
 use std::path::Path;
 
@@ -59,10 +59,10 @@ fn settings_section(title: &str, body: impl IntoElement, t: Theme) -> gpui::Div 
         .child(
             div()
                 .px(px(2.))
-                .text_size(px(11.5))
+                .text_size(px(12.))
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(t.muted)
-                .child(title.to_owned()),
+                .child(crate::i18n::tr_cow(title).into_owned()),
         )
         .child(
             div()
@@ -83,7 +83,7 @@ fn settings_row(
     t: Theme,
 ) -> gpui::Div {
     div()
-        .py(px(10.))
+        .py(px(11.))
         .when(!first, |s| s.border_t_1().border_color(t.border_subtle))
         .flex()
         .items_center()
@@ -95,20 +95,20 @@ fn settings_row(
                 .min_w_0()
                 .flex()
                 .flex_col()
-                .gap(px(2.))
+                .gap(px(3.))
                 .child(
                     div()
-                        .text_size(px(12.5))
+                        .text_size(px(13.))
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(t.text)
-                        .child(title.to_owned()),
+                        .child(crate::i18n::tr_cow(title).into_owned()),
                 )
                 .when(!description.is_empty(), |s| {
                     s.child(
                         div()
-                            .text_size(px(11.))
+                            .text_size(px(11.5))
                             .text_color(t.muted)
-                            .child(description.to_owned()),
+                            .child(crate::i18n::tr_cow(description).into_owned()),
                     )
                 }),
         )
@@ -141,11 +141,12 @@ impl AppView {
 
     pub fn ui_font_options(&self, current: &str) -> Vec<(String, String)> {
         let recommended: &[(&str, &str)] = &[
-            ("Microsoft YaHei UI", "微软雅黑 UI（推荐）"),
+            ("HarmonyOS Sans", "鸿蒙黑体 HarmonyOS Sans（中文锐利推荐）"),
+            ("Noto Sans SC", "思源黑体 Noto Sans SC（高清推荐）"),
+            ("MiSans", "小米兰亭 MiSans"),
+            ("Microsoft YaHei UI", "微软雅黑 UI"),
             ("Segoe UI", "Segoe UI（系统默认）"),
             ("PingFang SC", "苹方 PingFang SC"),
-            ("HarmonyOS Sans SC", "鸿蒙黑体 HarmonyOS Sans"),
-            ("Noto Sans SC", "思源黑体 Noto Sans SC"),
             ("Inter", "Inter"),
             ("Microsoft YaHei", "微软雅黑 Microsoft YaHei"),
         ];
@@ -155,10 +156,11 @@ impl AppView {
     pub fn terminal_font_options(&self, current: &str) -> Vec<(String, String)> {
         let recommended: &[(&str, &str)] = &[
             ("Cascadia Mono", "Cascadia Mono（推荐）"),
+            ("JetBrains Mono", "JetBrains Mono（编程推荐）"),
             ("Cascadia Code", "Cascadia Code"),
-            ("JetBrains Mono", "JetBrains Mono"),
-            ("Fira Code", "Fira Code"),
+            ("Maple Mono NF CN", "Maple Mono NF CN（中英等宽）"),
             ("Sarasa Mono SC", "更纱黑体 Sarasa Mono SC"),
+            ("Fira Code", "Fira Code"),
             ("Source Code Pro", "Source Code Pro"),
             ("Hack", "Hack"),
             ("Iosevka", "Iosevka"),
@@ -283,21 +285,21 @@ impl AppView {
                             .child(
                                 div()
                                     .min_w_0()
-                                    .text_size(px(11.5))
+                                    .text_size(px(12.))
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(if active { t.accent } else { t.text })
                                     .overflow_hidden()
                                     .whitespace_nowrap()
-                                    .child(spec.label),
+                                    .child(crate::i18n::tr(spec.label)),
                             )
                             .child(
                                 div()
                                     .min_w_0()
-                                    .text_size(px(9.5))
+                                    .text_size(px(11.))
                                     .text_color(t.muted)
                                     .overflow_hidden()
                                     .whitespace_nowrap()
-                                    .child(spec.description),
+                                    .child(crate::i18n::tr(spec.description)),
                             ),
                     )
                     .when(active, |s| {
@@ -378,7 +380,7 @@ impl AppView {
                         .text_size(px(10.5))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(t.muted)
-                        .child(group)
+                        .child(crate::i18n::tr(group))
                         .into_any_element(),
                 );
                 last_group = group;
@@ -396,7 +398,18 @@ impl AppView {
                     .items_center()
                     .gap(px(9.))
                     .cursor_pointer()
-                    .when(active, |s| s.bg(t.surface_hover))
+                    .when(active, |s| {
+                        s.bg(linear_gradient(
+                            90.,
+                            linear_color_stop(
+                                t.accent.opacity(if t.is_dark { 0.16 } else { 0.12 }),
+                                0.,
+                            ),
+                            linear_color_stop(t.surface_hover.opacity(0.35), 1.),
+                        ))
+                        .border_1()
+                        .border_color(t.accent.opacity(0.24))
+                    })
                     .hover(|s| s.bg(t.surface_hover))
                     .when(active, |s| {
                         s.child(
@@ -426,10 +439,14 @@ impl AppView {
                     )
                     .child(
                         div()
+                            .flex_1()
+                            .min_w_0()
+                            .overflow_hidden()
+                            .whitespace_nowrap()
                             .text_size(px(12.5))
                             .when(active, |s| s.font_weight(FontWeight::MEDIUM))
                             .text_color(if active { t.text } else { t.text_secondary })
-                            .child(label),
+                            .child(crate::i18n::tr(label)),
                     )
                     .on_click(cx.listener(move |this, _, _, cx| {
                         if let Some(Modal::Settings(form)) = &mut this.modal {
@@ -472,7 +489,7 @@ impl AppView {
                     // Left Navigation Rail
                     .child(
                         div()
-                            .w(px(208.))
+                            .w(px(232.))
                             .h_full()
                             .flex_shrink_0()
                             .bg(t.settings_nav)
@@ -496,7 +513,7 @@ impl AppView {
                                             .text_size(px(14.))
                                             .font_weight(FontWeight::SEMIBOLD)
                                             .text_color(t.text)
-                                            .child("设置"),
+                                            .child(crate::i18n::tr("设置")),
                                     ),
                             )
                             .children(nav_rows),
@@ -532,13 +549,13 @@ impl AppView {
                                                     .text_size(px(16.5))
                                                     .font_weight(FontWeight::SEMIBOLD)
                                                     .text_color(t.text)
-                                                    .child(page_title),
+                                                    .child(crate::i18n::tr(page_title)),
                                             )
                                             .child(
                                                 div()
                                                     .text_size(px(11.5))
                                                     .text_color(t.muted)
-                                                    .child(page_desc),
+                                                    .child(crate::i18n::tr(page_desc)),
                                             ),
                                     )
                                     .child(
@@ -644,6 +661,15 @@ impl AppView {
             .unwrap_or_else(|| f.settings.ui_font_family.clone());
         let current_ui_font = f.settings.ui_font_family.clone();
 
+        let lang_options: Vec<(String, String)> = crate::i18n::Locale::ALL
+            .iter()
+            .map(|loc| (loc.code().to_owned(), loc.native_label().to_owned()))
+            .collect();
+        let current_lang = f.settings.language.clone();
+        let lang_label = crate::i18n::Locale::from_code(&current_lang)
+            .native_label()
+            .to_owned();
+
         div()
             .flex()
             .flex_col()
@@ -653,6 +679,21 @@ impl AppView {
                 div()
                     .flex()
                     .flex_col()
+                    .child(settings_row(
+                        "界面语言",
+                        "切换界面显示语言（支持简体中文、English、繁體中文、日本語，即时生效）",
+                        div().w(px(190.)).child(self.select_trigger(
+                            "settings-language",
+                            SelectTarget::SettingsLanguage,
+                            lang_label,
+                            Some(icon(Icon::Globe, 13.5, t.accent).into_any_element()),
+                            lang_options,
+                            current_lang,
+                            cx,
+                        )),
+                        true,
+                        t,
+                    ))
                     .child(settings_row(
                         "外观模式",
                         "切换深色（10 套）或浅色（6 套）整体界面风格",
@@ -677,7 +718,7 @@ impl AppView {
                                         12.,
                                         if !is_light { t.accent } else { t.muted },
                                     ))
-                                    .child("深色")
+                                    .child(crate::i18n::tr("深色"))
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         if let Some(Modal::Settings(form)) = &mut this.modal {
                                             switch_theme_mode(&mut form.settings, false);
@@ -698,7 +739,7 @@ impl AppView {
                                         12.,
                                         if is_light { t.accent } else { t.muted },
                                     ))
-                                    .child("浅色")
+                                    .child(crate::i18n::tr("浅色"))
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         if let Some(Modal::Settings(form)) = &mut this.modal {
                                             switch_theme_mode(&mut form.settings, true);
@@ -706,7 +747,7 @@ impl AppView {
                                         this.sync_theme(cx);
                                     })),
                             ),
-                        true,
+                        false,
                         t,
                     ))
                     .child(
@@ -727,17 +768,17 @@ impl AppView {
                                             .text_size(px(12.5))
                                             .font_weight(FontWeight::MEDIUM)
                                             .text_color(t.text)
-                                            .child(if is_light {
+                                            .child(crate::i18n::tr(if is_light {
                                                 "浅色精选配色（6 套）"
                                             } else {
                                                 "深色精选配色（10 套）"
-                                            }),
+                                            })),
                                     )
                                     .child(
                                         div()
                                             .text_size(px(10.5))
                                             .text_color(t.muted)
-                                            .child("点击卡片即可全局实时预览"),
+                                            .child(crate::i18n::tr("点击卡片即可全局实时预览")),
                                     ),
                             )
                             .child(
@@ -991,6 +1032,52 @@ impl AppView {
                                 }),
                             ),
                         true,
+                        t,
+                    ))
+                    .child(settings_row(
+                        "点击定位输入光标",
+                        "在当前输入行轻点即可移动光标（拖动仍正常框选复制，点击上方输出区不触发）",
+                        div()
+                            .flex()
+                            .p(px(2.))
+                            .gap(px(2.))
+                            .rounded(px(8.))
+                            .bg(t.input_bg)
+                            .border_1()
+                            .border_color(t.border_subtle)
+                            .children(
+                                [
+                                    ("click", "左键点击"),
+                                    ("alt-click", "Alt + 左键"),
+                                    ("off", "禁用"),
+                                ]
+                                .into_iter()
+                                .map(|(val, label)| {
+                                    let active = f.settings.click_move_cursor == val;
+                                    button(
+                                        format!("click-cursor-{val}"),
+                                        label,
+                                        ButtonStyle::Ghost,
+                                        t,
+                                    )
+                                    .h(px(26.))
+                                    .px(px(10.))
+                                    .rounded(px(6.))
+                                    .text_size(px(11.5))
+                                    .when(active, |s| {
+                                        s.bg(t.surface)
+                                            .border_color(t.border)
+                                            .text_color(t.text)
+                                    })
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        if let Some(Modal::Settings(form)) = &mut this.modal {
+                                            form.settings.click_move_cursor = val.into();
+                                        }
+                                        cx.notify();
+                                    }))
+                                }),
+                            ),
+                        false,
                         t,
                     ))
                     .child(settings_row(
@@ -1270,7 +1357,7 @@ impl AppView {
                                                     .child(
                                                         div()
                                                             .text_color(preview_colors.ansi[6])
-                                                            .child("中文等宽 0123456789"),
+                                                            .child(crate::i18n::tr("中文等宽 0123456789")),
                                                     )
                                                     .child(
                                                         div()
@@ -1356,7 +1443,7 @@ impl AppView {
                             button("pick-wallpaper", "", ButtonStyle::Secondary, t)
                                 .h(px(30.))
                                 .child(icon(Icon::Image, 13., t.accent))
-                                .child("选择图片…")
+                                .child(crate::i18n::tr("选择图片…"))
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.pick_wallpaper_image(cx)
                                 })),
@@ -1367,7 +1454,7 @@ impl AppView {
                                     .h(px(30.))
                                     .text_color(t.danger)
                                     .child(icon(Icon::Trash, 12.5, t.danger))
-                                    .child("移除")
+                                    .child(crate::i18n::tr("移除"))
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         if let Some(Modal::Settings(form)) = &mut this.modal {
                                             form.settings.bg_image_path.clear();
@@ -1381,7 +1468,81 @@ impl AppView {
                     t,
                 ))
                 .when(enabled, |s| {
-                    s.child(settings_row(
+                    let preview_path = self.resolve_wallpaper_path(&f.settings);
+                    let preview_opacity = f.settings.bg_opacity.clamp(0.05, 1.0);
+                    let preview_darken = f.settings.bg_darken.clamp(0.0, 0.95);
+                    s.when_some(preview_path, |s, path| {
+                        s.child(
+                            div()
+                                .py(px(8.))
+                                .border_t_1()
+                                .border_color(t.border_subtle)
+                                .child(
+                                    div()
+                                        .relative()
+                                        .w_full()
+                                        .h(px(108.))
+                                        .rounded(px(9.))
+                                        .overflow_hidden()
+                                        .border_1()
+                                        .border_color(t.border)
+                                        .bg(t.pane)
+                                        .child(
+                                            img(path)
+                                                .absolute()
+                                                .inset_0()
+                                                .size_full()
+                                                .object_fit(if bg_fit == "contain" {
+                                                    ObjectFit::Contain
+                                                } else {
+                                                    ObjectFit::Cover
+                                                })
+                                                .opacity(preview_opacity),
+                                        )
+                                        .child(
+                                            div()
+                                                .absolute()
+                                                .inset_0()
+                                                .bg(t.pane.opacity(preview_darken)),
+                                        )
+                                        .child(
+                                            div()
+                                                .relative()
+                                                .size_full()
+                                                .p(px(12.))
+                                                .flex()
+                                                .flex_col()
+                                                .justify_between()
+                                                .child(
+                                                    div()
+                                                        .flex()
+                                                        .items_center()
+                                                        .gap(px(5.))
+                                                        .child(
+                                                            div()
+                                                                .px(px(6.))
+                                                                .py(px(1.5))
+                                                                .rounded_full()
+                                                                .bg(t.surface.opacity(0.85))
+                                                                .border_1()
+                                                                .border_color(t.border_subtle)
+                                                                .text_size(px(9.5))
+                                                                .text_color(t.text_secondary)
+                                                                .child(crate::i18n::tr("壁纸实时预览")),
+                                                        ),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .font_family("Cascadia Mono")
+                                                        .text_size(px(11.))
+                                                        .text_color(t.text)
+                                                        .child("PS E:\\Dev\\clideck> claude --resume"),
+                                                ),
+                                        ),
+                                ),
+                        )
+                    })
+                    .child(settings_row(
                         "铺满整个右侧工作区",
                         "开启后壁纸覆盖整个工作区底板；关闭时仅应用于终端窗格内部",
                         div()
@@ -1758,14 +1919,14 @@ impl AppView {
                                 button("json-export", "", ButtonStyle::Secondary, t)
                                     .h(px(30.))
                                     .child(icon(Icon::Copy, 13., t.muted))
-                                    .child("导出备份")
+                                    .child(crate::i18n::tr("导出备份"))
                                     .on_click(cx.listener(|this, _, _, cx| this.export_backup(cx))),
                             )
                             .child(
                                 button("json-import", "", ButtonStyle::Secondary, t)
                                     .h(px(30.))
                                     .child(icon(Icon::RotateCw, 13., t.muted))
-                                    .child("恢复备份…")
+                                    .child(crate::i18n::tr("恢复备份…"))
                                     .on_click(cx.listener(|this, _, _, cx| this.pick_backup_json(cx))),
                             ),
                         true,
@@ -1777,7 +1938,7 @@ impl AppView {
                         button("open-data-dir", "", ButtonStyle::Secondary, t)
                             .h(px(30.))
                             .child(icon(Icon::FolderSearch, 13., t.muted))
-                            .child("打开目录")
+                            .child(crate::i18n::tr("打开目录"))
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 let _ = std::fs::create_dir_all(&data_dir);
                                 let result = cm_pty::external::open_in_explorer(&data_dir);
@@ -1830,7 +1991,7 @@ impl AppView {
                                 div()
                                     .text_size(px(11.5))
                                     .text_color(t.muted)
-                                    .child("轻量原生 GPU 多项目与 AI CLI 终端工作台 · Pure Rust + GPUI + ConPTY"),
+                                    .child(crate::i18n::tr("轻量原生 GPU 多项目与 AI CLI 终端工作台 · Pure Rust + GPUI + ConPTY")),
                             ),
                     ),
                 t,

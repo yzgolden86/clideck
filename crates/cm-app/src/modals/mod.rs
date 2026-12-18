@@ -1,5 +1,6 @@
 mod group_modal;
 mod file_preview_modal;
+mod linked_dirs_modal;
 mod palette_modal;
 mod project_modal;
 mod settings_modal;
@@ -10,7 +11,7 @@ use crate::{
     ui::{
         AppView,
         components::{ButtonStyle, button, icon_button},
-        icons::{Icon, cli_brand_logo, cli_brand_style, default_folder_color, icon},
+        icons::{Icon, cli_brand_style, default_folder_color, icon},
     },
 };
 use gpui::{
@@ -19,6 +20,7 @@ use gpui::{
 };
 pub(crate) use group_modal::GroupForm;
 pub(crate) use file_preview_modal::FilePreviewState;
+pub(crate) use linked_dirs_modal::LinkedDirsState;
 pub(crate) use project_modal::ProjectForm;
 pub(crate) use settings_modal::SettingsForm;
 pub(crate) use snippets_modal::SnippetsModalState;
@@ -66,16 +68,17 @@ pub(crate) enum Modal {
     Update,
     FilePreview(Box<FilePreviewState>),
     Snippets(Box<SnippetsModalState>),
+    LinkedDirs(Box<LinkedDirsState>),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum SelectTarget {
     ProjectGroup,
-    ProjectCli,
     ProjectShell,
     GroupParent,
     SettingsShell,
     SettingsExternal,
+    SettingsLanguage,
     SettingsUiFont,
     SettingsTermFont,
     SettingsTermFontSize,
@@ -164,7 +167,7 @@ impl AppView {
                             .text_left()
                             .overflow_hidden()
                             .whitespace_nowrap()
-                            .child(label.into()),
+                            .child(crate::i18n::tr_shared(label.into())),
                     ),
             )
             .child(icon(
@@ -198,12 +201,6 @@ impl AppView {
             (Some(Modal::Project(form)), SelectTarget::ProjectGroup) => {
                 form.project.group_id = (!value.is_empty()).then(|| value.to_owned())
             }
-            (Some(Modal::Project(form)), SelectTarget::ProjectCli) => {
-                form.custom_cli = value == "__custom";
-                if !form.custom_cli {
-                    form.cli.update(cx, |input, cx| input.set(value, cx));
-                }
-            }
             (Some(Modal::Project(form)), SelectTarget::ProjectShell) => {
                 form.project.shell = value.into()
             }
@@ -215,6 +212,10 @@ impl AppView {
             }
             (Some(Modal::Settings(form)), SelectTarget::SettingsExternal) => {
                 form.settings.external_terminal = value.into()
+            }
+            (Some(Modal::Settings(form)), SelectTarget::SettingsLanguage) => {
+                form.settings.language = value.into();
+                self.sync_theme(cx);
             }
             (Some(Modal::Settings(form)), SelectTarget::SettingsUiFont) => {
                 form.settings.ui_font_family = value.into()
@@ -263,9 +264,8 @@ impl AppView {
         let dropdown = self.dropdown.as_ref()?;
         let target = dropdown.target;
         let t = self.t();
-        let is_cli = matches!(target, SelectTarget::ProjectCli);
-        let row_h = if is_cli { 38.0_f32 } else { 32.0_f32 };
-        let max_h = if is_cli { 320.0_f32 } else { 280.0_f32 };
+        let row_h = 32.0_f32;
+        let max_h = 280.0_f32;
         let est_h = (dropdown.options.len() as f32 * row_h + 12.0).min(max_h);
         let viewport = window.viewport_size();
         let popup_w = dropdown
@@ -336,54 +336,41 @@ impl AppView {
                                 |(index, (value, label))| {
                                     let value = value.clone();
                                     let active = index == dropdown.index;
-                                    let leading = if is_cli {
-                                        div()
-                                            .w(px(22.))
-                                            .h(px(22.))
-                                            .flex_shrink_0()
-                                            .flex()
-                                            .items_center()
-                                            .justify_center()
-                                            .child(cli_brand_logo(&value, 18., t))
-                                            .into_any_element()
-                                    } else {
-                                        let (mark, tint) = match target {
-                                            SelectTarget::ProjectGroup
-                                            | SelectTarget::GroupParent => (
-                                                Icon::Folder,
-                                                if value.is_empty() {
-                                                    t.muted
-                                                } else {
-                                                    folder_tint
-                                                },
-                                            ),
-                                            SelectTarget::SettingsExternal => {
-                                                (Icon::ExternalLink, if active { t.accent } else { sky })
-                                            }
-                                            SelectTarget::SettingsUiFont
-                                            | SelectTarget::SettingsTermFont
-                                            | SelectTarget::SettingsTermFontSize
-                                            | SelectTarget::SettingsLineHeight
-                                            | SelectTarget::SettingsBgOpacity
-                                            | SelectTarget::SettingsBgDarken => {
-                                                (Icon::Sliders, if active { t.accent } else { t.muted })
-                                            }
-                                            SelectTarget::SettingsTermScheme => (
-                                                Icon::Palette,
-                                                if active { t.accent } else { sky },
-                                            ),
-                                            SelectTarget::SettingsSidebarWidth => (
-                                                Icon::PanelLeftOpen,
-                                                if active { t.accent } else { t.muted },
-                                            ),
-                                            _ => (Icon::Terminal, shell_tint),
-                                        };
-                                        icon(mark, 14., tint).into_any_element()
+                                    let (mark, tint) = match target {
+                                        SelectTarget::ProjectGroup | SelectTarget::GroupParent => (
+                                            Icon::Folder,
+                                            if value.is_empty() {
+                                                t.muted
+                                            } else {
+                                                folder_tint
+                                            },
+                                        ),
+                                        SelectTarget::SettingsExternal => {
+                                            (Icon::ExternalLink, if active { t.accent } else { sky })
+                                        }
+                                        SelectTarget::SettingsLanguage => (
+                                            Icon::Globe,
+                                            if active { t.accent } else { sky },
+                                        ),
+                                        SelectTarget::SettingsUiFont
+                                        | SelectTarget::SettingsTermFont
+                                        | SelectTarget::SettingsTermFontSize
+                                        | SelectTarget::SettingsLineHeight
+                                        | SelectTarget::SettingsBgOpacity
+                                        | SelectTarget::SettingsBgDarken => {
+                                            (Icon::Sliders, if active { t.accent } else { t.muted })
+                                        }
+                                        SelectTarget::SettingsTermScheme => (
+                                            Icon::Palette,
+                                            if active { t.accent } else { sky },
+                                        ),
+                                        SelectTarget::SettingsSidebarWidth => (
+                                            Icon::PanelLeftOpen,
+                                            if active { t.accent } else { t.muted },
+                                        ),
+                                        _ => (Icon::Terminal, shell_tint),
                                     };
-                                    let cmd_hint = (is_cli
-                                        && !value.is_empty()
-                                        && value != "__custom")
-                                        .then(|| value.clone());
+                                    let leading = icon(mark, 14., tint).into_any_element();
                                     button(
                                         format!("option-{index}"),
                                         "",
@@ -407,21 +394,8 @@ impl AppView {
                                             .min_w_0()
                                             .overflow_hidden()
                                             .whitespace_nowrap()
-                                            .child(label.clone()),
+                                            .child(crate::i18n::tr_cow(label).into_owned()),
                                     )
-                                    .when_some(cmd_hint, |s, cmd| {
-                                        s.child(
-                                            div()
-                                                .px(px(6.))
-                                                .py(px(1.5))
-                                                .rounded(px(4.))
-                                                .bg(t.pane_header)
-                                                .font_family("Cascadia Mono")
-                                                .text_size(px(10.))
-                                                .text_color(t.muted)
-                                                .child(cmd),
-                                        )
-                                    })
                                     .when(active, |s| s.child(icon(Icon::Check, 13., t.accent)))
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         this.select_value(target, &value, cx)
@@ -453,6 +427,9 @@ impl AppView {
         if let Modal::Snippets(state) = modal {
             return Some(self.render_snippets_shell(state, window, cx));
         }
+        if let Modal::LinkedDirs(state) = modal {
+            return Some(self.render_linked_dirs_shell(state, window, cx));
+        }
         let (title, subtitle, content, confirm, width) = match modal {
             Modal::Project(form) => (
                 if form.editing {
@@ -478,7 +455,9 @@ impl AppView {
                 Some("保存分组"),
                 540.,
             ),
-            Modal::Settings(_) | Modal::Palette | Modal::Snippets(_) => unreachable!(),
+            Modal::Settings(_) | Modal::Palette | Modal::Snippets(_) | Modal::LinkedDirs(_) => {
+                unreachable!()
+            }
             Modal::FilePreview(_) => unreachable!(),
             Modal::Delete(item) => {
                 let (name, message) = match item {
@@ -1084,14 +1063,14 @@ impl AppView {
                                             div()
                                                 .text_size(px(16.))
                                                 .font_weight(gpui::FontWeight::SEMIBOLD)
-                                                .child(title),
+                                                .child(crate::i18n::tr(title)),
                                         )
                                         .when(!subtitle.is_empty(), |s| {
                                             s.child(
                                                 div()
                                                     .text_size(px(11.5))
                                                     .text_color(t.muted)
-                                                    .child(subtitle),
+                                                    .child(crate::i18n::tr(subtitle)),
                                             )
                                         }),
                                 )
@@ -1230,7 +1209,7 @@ impl AppView {
                     div()
                         .text_size(px(12.5))
                         .text_color(if active { t.text } else { t.text_secondary })
-                        .child(label),
+                        .child(crate::i18n::tr(label)),
                 )
         };
 
@@ -1404,6 +1383,7 @@ impl AppView {
             Some(Modal::Project(_)) => self.save_project_form(window, cx),
             Some(Modal::Group(_)) => self.save_group_form(window, cx),
             Some(Modal::Settings(_)) => self.save_settings_form(window, cx),
+            Some(Modal::LinkedDirs(_)) => self.save_linked_dirs_modal(window, cx),
             Some(Modal::Palette) => self.execute_palette(external, window, cx),
             Some(Modal::Delete(item)) => {
                 let item = item.clone();

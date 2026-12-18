@@ -26,7 +26,7 @@ pub(crate) fn button(
         ButtonStyle::Ghost => (gpui::transparent_black(), t.muted),
         ButtonStyle::Danger => (gpui::transparent_black(), t.danger),
     };
-    let label: SharedString = label.into();
+    let label: SharedString = crate::i18n::tr_shared(label.into());
     let has_label = !label.is_empty();
     let mut el = div()
         .id(id.into())
@@ -116,7 +116,7 @@ pub(crate) fn toggle_switch(
             div()
                 .text_size(px(12.5))
                 .text_color(t.text_secondary)
-                .child(label.to_owned()),
+                .child(crate::i18n::tr_cow(label).into_owned()),
         )
         .child(switch_knob(enabled, t))
 }
@@ -153,7 +153,7 @@ impl gpui::Render for Tip {
             .border_color(self.1.border_strong)
             .text_color(self.1.text)
             .text_size(px(11.))
-            .child(self.0)
+            .child(crate::i18n::tr(self.0))
     }
 }
 
@@ -167,7 +167,7 @@ pub(crate) fn field(label: &str, element: impl IntoElement, t: Theme) -> Div {
             div()
                 .text_size(px(11.5))
                 .text_color(t.muted)
-                .child(label.to_owned()),
+                .child(crate::i18n::tr_cow(label).into_owned()),
         )
         .child(element)
 }

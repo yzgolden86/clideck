@@ -404,8 +404,19 @@ fn model_serialization_preserves_path_mode_and_all_project_fields() {
 #[test]
 fn presets_resolve_all_requested_tools_without_external_assets() {
     for command in [
-        "", "claude", "codex", "gemini", "agy", "opencode", "kimi", "qwen", "pi", "copilot",
-        "grok", "dsh-tui",
+        "",
+        "claude",
+        "codex",
+        "agy",
+        "codebuddy",
+        "hermes",
+        "opencode",
+        "kimi",
+        "qwen",
+        "pi",
+        "copilot",
+        "grok",
+        "dsh-tui",
     ] {
         let preset = find_preset(command).unwrap_or_else(|| panic!("missing preset {command}"));
         assert_eq!(preset.command, command);
@@ -432,6 +443,18 @@ fn preset_matching_accepts_windows_shims_paths_and_legacy_deepseek_id() {
         find_preset("deepseek-harness").map(|preset| preset.command),
         Some("dsh-tui")
     );
+    for alias in ["codebuddy-code", "workbuddy", "workbuddy-code"] {
+        assert_eq!(
+            find_preset(alias).map(|preset| preset.id),
+            Some("codebuddy")
+        );
+    }
+    assert_eq!(
+        find_preset("hermes-agent").map(|preset| preset.id),
+        Some("hermes")
+    );
+    assert!(find_preset("gemini").is_none());
+    assert!(find_preset("gemini-cli").is_none());
     assert!(find_preset("not-codex.cmd").is_none());
     assert!(find_preset("custom-tool").is_none());
 }
@@ -452,4 +475,31 @@ fn path_health_retains_input_order_and_rejects_empty_paths() {
             .into_owned(),
     ];
     assert_eq!(check_paths_exist(&paths), [true, false, true, false]);
+}
+
+#[test]
+fn linked_dirs_append_add_dir_for_supported_clis_only() {
+    let mut claude = Project::new("Paper", "E:/Dev/paper");
+    claude.cli_tool = "claude".into();
+    claude.linked_dirs = vec!["E:/Refs/data".into(), "E:/My Docs/notes".into()];
+    assert_eq!(
+        claude.build_effective_startup_cmd().as_deref(),
+        Some("claude --add-dir E:/Refs/data --add-dir \"E:/My Docs/notes\"")
+    );
+
+    let mut codex = Project::new("Code", "E:/Dev/app");
+    codex.cli_tool = "codex".into();
+    codex.linked_dirs = vec!["E:/Shared".into()];
+    assert_eq!(
+        codex.build_effective_startup_cmd().as_deref(),
+        Some("codex --no-daemon --add-dir E:/Shared")
+    );
+
+    let mut opencode = Project::new("Open", "E:/Dev/app");
+    opencode.cli_tool = "opencode".into();
+    opencode.linked_dirs = vec!["E:/Shared".into()];
+    assert_eq!(
+        opencode.build_effective_startup_cmd().as_deref(),
+        Some("opencode")
+    );
 }

@@ -1,4 +1,8 @@
-use std::{fs::{self, OpenOptions}, io::{ErrorKind, Write}, path::Path};
+use std::{
+    fs::{self, OpenOptions},
+    io::{ErrorKind, Write},
+    path::Path,
+};
 
 use serde::{Deserialize, Serialize};
 
@@ -72,38 +76,78 @@ impl SavedPaneNode {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SavedWorkspaceTab {
+    pub root: SavedPaneNode,
+    #[serde(default)]
+    pub focused_pane_index: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct WorkspaceSessionSnapshot {
     pub version: u32,
-    pub root: SavedPaneNode,
+    #[serde(default)]
+    pub workspaces: Vec<SavedWorkspaceTab>,
+    #[serde(default)]
+    pub active_workspace_index: usize,
     pub saved_at: String,
     #[serde(default)]
     pub sidebar_hidden: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub root: Option<SavedPaneNode>,
     #[serde(default)]
     pub focused_pane_index: usize,
 }
 
 impl WorkspaceSessionSnapshot {
     pub fn new(root: SavedPaneNode) -> Self {
+        Self::new_v2(
+            vec![SavedWorkspaceTab {
+                root,
+                focused_pane_index: 0,
+            }],
+            0,
+            false,
+        )
+    }
+
+    pub fn new_v2(
+        workspaces: Vec<SavedWorkspaceTab>,
+        active_workspace_index: usize,
+        sidebar_hidden: bool,
+    ) -> Self {
         Self {
-            version: 1,
-            root,
+            version: 2,
+            workspaces,
+            active_workspace_index,
             saved_at: crate::model::timestamp(),
-            sidebar_hidden: false,
+            sidebar_hidden,
+            root: None,
             focused_pane_index: 0,
         }
     }
 
     pub fn tab_count(&self) -> usize {
-        self.root.tab_count()
+        self.workspaces
+            .iter()
+            .map(|workspace| workspace.root.tab_count())
+            .sum()
     }
 
     pub fn pane_count(&self) -> usize {
-        self.root.pane_count()
+        self.workspaces
+            .iter()
+            .map(|workspace| workspace.root.pane_count())
+            .sum()
     }
 
     pub fn summary_titles(&self, max: usize) -> Vec<String> {
         let mut titles = Vec::with_capacity(max.min(self.tab_count()));
-        self.root.collect_titles(max, &mut titles);
+        for workspace in &self.workspaces {
+            workspace.root.collect_titles(max, &mut titles);
+            if titles.len() >= max {
+                break;
+            }
+        }
         titles
     }
 
@@ -113,8 +157,27 @@ impl WorkspaceSessionSnapshot {
             Err(error) if error.kind() == ErrorKind::NotFound => return None,
             Err(_) => return None,
         };
-        let snapshot: Self = serde_json::from_str(&contents).ok()?;
-        (snapshot.version == 1 && snapshot.tab_count() > 0).then_some(snapshot)
+        let mut snapshot: Self = serde_json::from_str(&contents).ok()?;
+        match snapshot.version {
+            1 => {
+                let root = snapshot.root.take()?;
+                snapshot.workspaces = vec![SavedWorkspaceTab {
+                    root,
+                    focused_pane_index: snapshot.focused_pane_index,
+                }];
+                snapshot.version = 2;
+                snapshot.active_workspace_index = 0;
+                snapshot.focused_pane_index = 0;
+                (snapshot.tab_count() > 0).then_some(snapshot)
+            }
+            2 if !snapshot.workspaces.is_empty() && snapshot.tab_count() > 0 => {
+                snapshot.active_workspace_index = snapshot
+                    .active_workspace_index
+                    .min(snapshot.workspaces.len() - 1);
+                Some(snapshot)
+            }
+            _ => None,
+        }
     }
 
     pub fn save(&self, path: impl AsRef<Path>) -> Result<()> {
@@ -126,7 +189,10 @@ impl WorkspaceSessionSnapshot {
             .unwrap_or(Path::new("."));
         fs::create_dir_all(directory)?;
         let temporary = directory.join(format!(".workspace-session-{}.tmp", uuid::Uuid::new_v4()));
-        let mut file = OpenOptions::new().create_new(true).write(true).open(&temporary)?;
+        let mut file = OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .open(&temporary)?;
         let written = file.write_all(&contents).and_then(|()| file.sync_all());
         drop(file);
         let result = written.and_then(|()| fs::rename(&temporary, path));
@@ -150,60 +216,102 @@ impl WorkspaceSessionSnapshot {
 mod tests {
     use super::*;
 
-    fn sample() -> WorkspaceSessionSnapshot {
-        WorkspaceSessionSnapshot {
-            version: 1,
-            saved_at: "now".into(),
-            sidebar_hidden: true,
-            focused_pane_index: 1,
-            root: SavedPaneNode::Split {
-                axis: SavedSplitAxis::Horizontal,
-                ratio: 0.62,
+    fn sample_root() -> SavedPaneNode {
+        SavedPaneNode::Split {
+            axis: SavedSplitAxis::Horizontal,
+            ratio: 0.62,
+            first: Box::new(SavedPaneNode::Leaf {
+                tabs: vec![
+                    SavedTab {
+                        project_id: Some("a".into()),
+                        cwd: Some("C:/a".into()),
+                        title: "A".into(),
+                        shell_only: false,
+                    },
+                    SavedTab {
+                        project_id: None,
+                        cwd: None,
+                        title: "Shell".into(),
+                        shell_only: true,
+                    },
+                ],
+                active_index: 1,
+            }),
+            second: Box::new(SavedPaneNode::Split {
+                axis: SavedSplitAxis::Vertical,
+                ratio: 0.4,
                 first: Box::new(SavedPaneNode::Leaf {
-                    tabs: vec![
-                        SavedTab {
-                            project_id: Some("a".into()),
-                            cwd: Some("C:/a".into()),
-                            title: "A".into(),
-                            shell_only: false,
-                        },
-                        SavedTab {
-                            project_id: None,
-                            cwd: None,
-                            title: "Shell".into(),
-                            shell_only: true,
-                        },
-                    ],
-                    active_index: 1,
+                    tabs: vec![SavedTab {
+                        project_id: None,
+                        cwd: Some("C:/b".into()),
+                        title: "B".into(),
+                        shell_only: true,
+                    }],
+                    active_index: 0,
                 }),
-                second: Box::new(SavedPaneNode::Split {
-                    axis: SavedSplitAxis::Vertical,
-                    ratio: 0.4,
-                    first: Box::new(SavedPaneNode::Leaf {
-                        tabs: vec![SavedTab {
-                            project_id: None,
-                            cwd: Some("C:/b".into()),
-                            title: "B".into(),
-                            shell_only: true,
-                        }],
-                        active_index: 0,
-                    }),
-                    second: Box::new(SavedPaneNode::Leaf { tabs: Vec::new(), active_index: 0 }),
+                second: Box::new(SavedPaneNode::Leaf {
+                    tabs: Vec::new(),
+                    active_index: 0,
                 }),
-            },
+            }),
         }
     }
 
     #[test]
-    fn nested_split_snapshot_round_trips_and_summarizes() {
+    fn v2_multi_workspace_snapshot_round_trips_and_summarizes() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("workspace_session.json");
-        let snapshot = sample();
-        assert_eq!(snapshot.tab_count(), 3);
-        assert_eq!(snapshot.pane_count(), 3);
-        assert_eq!(snapshot.summary_titles(2), ["A", "Shell"]);
+        let snapshot = WorkspaceSessionSnapshot::new_v2(
+            vec![
+                SavedWorkspaceTab {
+                    root: sample_root(),
+                    focused_pane_index: 1,
+                },
+                SavedWorkspaceTab {
+                    root: SavedPaneNode::Leaf {
+                        tabs: vec![SavedTab {
+                            project_id: Some("c".into()),
+                            cwd: Some("C:/c".into()),
+                            title: "C".into(),
+                            shell_only: false,
+                        }],
+                        active_index: 0,
+                    },
+                    focused_pane_index: 0,
+                },
+            ],
+            1,
+            true,
+        );
+        assert_eq!(snapshot.tab_count(), 4);
+        assert_eq!(snapshot.pane_count(), 4);
+        assert_eq!(snapshot.summary_titles(4), ["A", "Shell", "B", "C"]);
         snapshot.save(&path).unwrap();
         assert_eq!(WorkspaceSessionSnapshot::load(&path), Some(snapshot));
+    }
+
+    #[test]
+    fn v1_snapshot_migrates_root_and_focus_into_a_single_workspace() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("workspace_session.json");
+        let legacy = serde_json::json!({
+            "version": 1,
+            "root": sample_root(),
+            "saved_at": "then",
+            "sidebar_hidden": true,
+            "focused_pane_index": 1
+        });
+        fs::write(&path, serde_json::to_vec(&legacy).unwrap()).unwrap();
+
+        let loaded = WorkspaceSessionSnapshot::load(&path).unwrap();
+        assert_eq!(loaded.version, 2);
+        assert_eq!(loaded.workspaces.len(), 1);
+        assert_eq!(loaded.workspaces[0].focused_pane_index, 1);
+        assert_eq!(loaded.tab_count(), 3);
+        assert_eq!(loaded.pane_count(), 3);
+        assert!(loaded.root.is_none());
+        loaded.save(&path).unwrap();
+        assert_eq!(WorkspaceSessionSnapshot::load(&path), Some(loaded));
     }
 
     #[test]
@@ -213,8 +321,17 @@ mod tests {
         assert!(WorkspaceSessionSnapshot::load(&path).is_none());
         fs::write(&path, "not json").unwrap();
         assert!(WorkspaceSessionSnapshot::load(&path).is_none());
-        let mut empty = sample();
-        empty.root = SavedPaneNode::Leaf { tabs: Vec::new(), active_index: 0 };
+        let empty = WorkspaceSessionSnapshot::new_v2(
+            vec![SavedWorkspaceTab {
+                root: SavedPaneNode::Leaf {
+                    tabs: Vec::new(),
+                    active_index: 0,
+                },
+                focused_pane_index: 0,
+            }],
+            0,
+            false,
+        );
         empty.save(&path).unwrap();
         assert!(WorkspaceSessionSnapshot::load(&path).is_none());
     }

@@ -248,7 +248,7 @@ impl AppView {
                             .text_size(px(13.))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(t.text)
-                            .child("快捷 Prompt 片段库"),
+                            .child(crate::i18n::tr("快捷 Prompt 片段库")),
                     )
                     .child(
                         div()
@@ -273,7 +273,7 @@ impl AppView {
                         .gap(px(4.))
                         .text_size(px(10.5))
                         .child(icon(Icon::Plus, 12., t.accent_fg))
-                        .child("新建片段")
+                        .child(crate::i18n::tr("新建片段"))
                         .on_click(cx.listener(|this, _, window, cx| {
                             let draft = this.new_snippet_draft(None, cx);
                             if let Some(Modal::Snippets(state)) = &mut this.modal {
@@ -368,7 +368,7 @@ impl AppView {
                     .when(active, |style| style.border_1().border_color(t.border))
                     .hover(|style| style.bg(t.surface_hover))
                     .on_click(cx.listener(move |this, _, _, cx| this.set_snippet_category(next_category.clone(), cx)))
-                    .child(label)
+                    .child(crate::i18n::tr_cow(&label).into_owned())
             }));
         let filtered = self
             .state
@@ -445,7 +445,7 @@ impl AppView {
                                         .bg(t.accent.opacity(0.12))
                                         .text_size(px(9.5))
                                         .text_color(t.accent)
-                                        .child(snippet.category),
+                                        .child(crate::i18n::tr_cow(&snippet.category).into_owned()),
                                 ),
                         )
                         .child(
@@ -472,7 +472,7 @@ impl AppView {
                                             .gap(px(4.))
                                             .text_size(px(10.))
                                             .child(icon(Icon::SplitHorizontal, 11.5, t.muted))
-                                            .child("群发分屏")
+                                            .child(crate::i18n::tr("群发分屏"))
                                             .on_click(cx.listener(move |this, _, window, cx| {
                                                 this.paste_snippet_to_visible_panes(&content, window, cx)
                                             })),
@@ -581,7 +581,7 @@ impl AppView {
                                     div()
                                         .text_size(px(12.))
                                         .text_color(t.muted)
-                                        .child("未找到匹配的 Prompt 片段"),
+                                        .child(crate::i18n::tr("未找到匹配的 Prompt 片段")),
                                 ),
                         )
                     })
@@ -628,7 +628,7 @@ impl AppView {
                 cx.notify();
             }))
             .child(crate::ui::components::switch_knob(draft.pinned, t))
-            .child(div().text_size(px(11.)).text_color(t.text_secondary).child("置顶显示"));
+            .child(div().text_size(px(11.)).text_color(t.text_secondary).child(crate::i18n::tr("置顶显示")));
         let footer = div()
             .h(px(48.))
             .flex_shrink_0()
@@ -684,11 +684,11 @@ impl AppView {
                                         this.finish_snippet_edit(window, cx);
                                     })),
                             )
-                            .child(div().text_size(px(13.)).font_weight(FontWeight::SEMIBOLD).child(title)),
+                            .child(div().text_size(px(13.)).font_weight(FontWeight::SEMIBOLD).child(crate::i18n::tr(title))),
                     )
                     .child(fields)
                     .child(div().flex().gap(px(5.)).children(quick_categories))
-                    .child(div().text_size(px(10.5)).text_color(t.muted).child("Prompt 内容"))
+                    .child(div().text_size(px(10.5)).text_color(t.muted).child(crate::i18n::tr("Prompt 内容")))
                     .child(div().flex_shrink_0().child(draft.content.clone())),
             )
             .child(footer)
@@ -698,6 +698,6 @@ impl AppView {
 fn snippet_field(label: &'static str, input: gpui::Entity<TextInput>, t: Theme) -> gpui::Div {
     div()
         .flex_1().min_w_0().flex().flex_col().gap(px(5.))
-        .child(div().text_size(px(10.5)).text_color(t.muted).child(label))
+        .child(div().text_size(px(10.5)).text_color(t.muted).child(crate::i18n::tr(label)))
         .child(input)
 }

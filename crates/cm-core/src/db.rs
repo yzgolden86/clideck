@@ -18,7 +18,7 @@ use crate::{
 
 const GROUP_COLUMNS: &str =
     "id,name,parent_id,sort_order,icon,color,bound_path,collapsed,created_at";
-const PROJECT_COLUMNS: &str = "id,name,path,path_mode,group_id,sort_order,cli_tool,cli_args,startup_cmd,shell,env_vars,icon,color,pinned,created_at,updated_at,use_herdr";
+const PROJECT_COLUMNS: &str = "id,name,path,path_mode,group_id,sort_order,cli_tool,cli_args,startup_cmd,shell,env_vars,icon,color,pinned,created_at,updated_at,use_herdr,linked_dirs,mount_linked_dirs";
 const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS groups (
     id TEXT PRIMARY KEY,
@@ -48,7 +48,9 @@ CREATE TABLE IF NOT EXISTS projects (
     pinned INTEGER NOT NULL DEFAULT 0,
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL,
-    use_herdr INTEGER NOT NULL DEFAULT 0
+    use_herdr INTEGER NOT NULL DEFAULT 0,
+    linked_dirs TEXT NOT NULL DEFAULT '[]',
+    mount_linked_dirs INTEGER NOT NULL DEFAULT 0
 );";
 
 pub struct Database {
@@ -186,9 +188,11 @@ impl Database {
         if let Some(group_id) = project.group_id.as_deref() {
             require_group(&transaction, group_id)?;
         }
+        let linked_dirs_json = serde_json::to_string(&project.linked_dirs)
+            .map_err(|e| CoreError::InvalidInput(e.to_string()))?;
         transaction.execute(
-            "UPDATE projects SET name=?2,path=?3,path_mode=?4,group_id=?5,sort_order=?6,cli_tool=?7,cli_args=?8,startup_cmd=?9,shell=?10,env_vars=?11,icon=?12,color=?13,pinned=?14,created_at=?15,updated_at=?16,use_herdr=?17 WHERE id=?1",
-            params![project.id,project.name,project.path,path_mode_name(project.path_mode),project.group_id,project.sort_order,project.cli_tool,project.cli_args,project.startup_cmd,project.shell,project.env_vars,project.icon,project.color,project.pinned,project.created_at,project.updated_at,project.use_herdr],
+            "UPDATE projects SET name=?2,path=?3,path_mode=?4,group_id=?5,sort_order=?6,cli_tool=?7,cli_args=?8,startup_cmd=?9,shell=?10,env_vars=?11,icon=?12,color=?13,pinned=?14,created_at=?15,updated_at=?16,use_herdr=?17,linked_dirs=?18,mount_linked_dirs=?19 WHERE id=?1",
+            params![project.id,project.name,project.path,path_mode_name(project.path_mode),project.group_id,project.sort_order,project.cli_tool,project.cli_args,project.startup_cmd,project.shell,project.env_vars,project.icon,project.color,project.pinned,project.created_at,project.updated_at,project.use_herdr,linked_dirs_json,project.mount_linked_dirs],
         )?;
         transaction.commit()?;
         Ok(())
@@ -557,9 +561,11 @@ fn insert_group(connection: &Connection, group: &Group) -> Result<()> {
 }
 
 pub(crate) fn insert_project(connection: &Connection, project: &Project) -> Result<()> {
+    let linked_dirs_json = serde_json::to_string(&project.linked_dirs)
+        .map_err(|e| CoreError::InvalidInput(e.to_string()))?;
     connection.execute(
-        &format!("INSERT INTO projects ({PROJECT_COLUMNS}) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17)"),
-        params![project.id,project.name,project.path,path_mode_name(project.path_mode),project.group_id,project.sort_order,project.cli_tool,project.cli_args,project.startup_cmd,project.shell,project.env_vars,project.icon,project.color,project.pinned,project.created_at,project.updated_at,project.use_herdr],
+        &format!("INSERT INTO projects ({PROJECT_COLUMNS}) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19)"),
+        params![project.id,project.name,project.path,path_mode_name(project.path_mode),project.group_id,project.sort_order,project.cli_tool,project.cli_args,project.startup_cmd,project.shell,project.env_vars,project.icon,project.color,project.pinned,project.created_at,project.updated_at,project.use_herdr,linked_dirs_json,project.mount_linked_dirs],
     )?;
     Ok(())
 }
@@ -572,6 +578,18 @@ fn ensure_project_columns(connection: &Connection) -> Result<()> {
     if !columns.contains("use_herdr") {
         connection.execute(
             "ALTER TABLE projects ADD COLUMN use_herdr INTEGER NOT NULL DEFAULT 0",
+            [],
+        )?;
+    }
+    if !columns.contains("linked_dirs") {
+        connection.execute(
+            "ALTER TABLE projects ADD COLUMN linked_dirs TEXT NOT NULL DEFAULT '[]'",
+            [],
+        )?;
+    }
+    if !columns.contains("mount_linked_dirs") {
+        connection.execute(
+            "ALTER TABLE projects ADD COLUMN mount_linked_dirs INTEGER NOT NULL DEFAULT 0",
             [],
         )?;
     }
@@ -632,6 +650,12 @@ pub(crate) fn project_from_row(row: &Row<'_>) -> rusqlite::Result<Project> {
         created_at: row.get(14)?,
         updated_at: row.get(15)?,
         use_herdr: row.get(16)?,
+        linked_dirs: row
+            .get::<_, String>(17)
+            .ok()
+            .and_then(|json| serde_json::from_str::<Vec<String>>(&json).ok())
+            .unwrap_or_default(),
+        mount_linked_dirs: row.get(18).unwrap_or(false),
     })
 }
 

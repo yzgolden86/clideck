@@ -14,7 +14,7 @@ use cm_core::{
 };
 use gpui::{
     AnyElement, Context, CursorStyle, FontWeight, IntoElement, MouseButton, Render, Window,
-    anchored, deferred, div, prelude::*, px,
+    anchored, deferred, div, linear_color_stop, linear_gradient, prelude::*, px,
 };
 
 #[derive(Clone)]
@@ -50,7 +50,7 @@ impl Render for Tooltip {
             .border_color(self.1.border_strong)
             .text_color(self.1.text)
             .text_size(px(11.))
-            .child(self.0.clone())
+            .child(crate::i18n::tr_cow(&self.0).into_owned())
     }
 }
 
@@ -130,23 +130,9 @@ impl AppView {
                                             .text_size(px(14.))
                                             .font_weight(FontWeight::SEMIBOLD)
                                             .text_color(t.accent)
-                                            .child("Projects"),
+                                            .child(crate::i18n::tr("项目")),
                                     )
                                     .child(div().flex_1())
-                                    .child(
-                                        icon_button(
-                                            "collapse-sidebar",
-                                            Icon::PanelLeftClose,
-                                            "收起侧边栏 (Ctrl+B)",
-                                            t,
-                                        )
-                                        .rounded(px(7.))
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.sidebar_hidden = true;
-                                            this.save_workspace_session(cx);
-                                            cx.notify();
-                                        })),
-                                    )
                                     .child(
                                         icon_button(
                                             "new-group",
@@ -253,7 +239,7 @@ impl AppView {
                                                     .border_color(t.border.opacity(0.75))
                                                     .text_color(t.text)
                                             })
-                                            .child(label)
+                                            .child(crate::i18n::tr(label))
                                             .child(
                                                 div()
                                                     .text_size(px(9.5))
@@ -286,11 +272,11 @@ impl AppView {
                                         .p(px(18.))
                                         .text_size(px(11.5))
                                         .text_color(t.muted)
-                                        .child(if self.state.projects.is_empty() {
+                                        .child(crate::i18n::tr(if self.state.projects.is_empty() {
                                             "点击上方“+”添加第一个项目。"
                                         } else {
                                             "没有匹配的项目"
-                                        }),
+                                        })),
                                 )
                             })
                             .child(
@@ -314,7 +300,7 @@ impl AppView {
                                         let result = this.state.move_item(&drag.item, None, None);
                                         this.changed(result, cx);
                                     }))
-                                    .child("拖放到根级"),
+                                    .child(crate::i18n::tr("拖放到根级")),
                             ),
                     )
                     // Collapsible & vertically resizable live Herdr Core sessions section
@@ -466,7 +452,7 @@ impl AppView {
                                                         .text_size(px(11.))
                                                         .font_weight(FontWeight::MEDIUM)
                                                         .text_color(t.text_secondary)
-                                                        .child("Herdr 活跃会话"),
+                                                        .child(crate::i18n::tr("Herdr 活跃会话")),
                                                 )
                                                 .child(
                                                     div()
@@ -871,8 +857,13 @@ impl AppView {
                             })
                             .child(
                                 div()
+                                    .px(px(5.))
+                                    .py(px(0.5))
+                                    .rounded_full()
+                                    .bg(t.input_bg)
+                                    .font_family("Cascadia Mono")
                                     .text_color(t.muted)
-                                    .text_size(px(10.5))
+                                    .text_size(px(9.5))
                                     .child(project_count.to_string()),
                             )
                             .into_any_element(),
@@ -921,9 +912,20 @@ impl AppView {
                             .rounded(px(8.))
                             .cursor_pointer()
                             .hover(|s| s.bg(t.surface_hover.opacity(0.72)))
-                            .when(selected, |s| s.bg(t.accent.opacity(0.11)))
                             .when(selected, |s| {
-                                // Upstream project-tree.css restraint: 2.5px left accent bar + soft tint, no loud border box.
+                                s.bg(linear_gradient(
+                                    90.,
+                                    linear_color_stop(
+                                        accent.opacity(if t.is_dark { 0.16 } else { 0.12 }),
+                                        0.,
+                                    ),
+                                    linear_color_stop(accent.opacity(0.02), 1.),
+                                ))
+                                .border_1()
+                                .border_color(accent.opacity(0.20))
+                            })
+                            .when(selected, |s| {
+                                // Refined soft-glow selection bar inspired by modern desktop IDEs.
                                 s.child(
                                     div()
                                         .absolute()
@@ -944,6 +946,8 @@ impl AppView {
                                     this.state.selected = Some(id.clone());
                                     if event.click_count() == 2 {
                                         this.launch(&id, false, cx);
+                                    } else {
+                                        this.focus_project_terminal(&id, window, cx);
                                     }
                                     cx.notify();
                                 },
@@ -1163,6 +1167,12 @@ impl AppView {
             ItemId::Project(id) => {
                 let teal: gpui::Hsla = gpui::rgb(0x14b8a6).into();
                 let mut list = vec![("embedded", "在内置终端启动", Icon::Play, t.green)];
+                list.push((
+                    "split-right-project",
+                    "在右侧分屏中打开",
+                    Icon::SplitHorizontal,
+                    t.accent,
+                ));
                 if self.workspace.herdr_bin.is_some() {
                     list.push(("herdr", "以 Herdr 编排模式启动", Icon::Zap, teal));
                 }
@@ -1180,6 +1190,7 @@ impl AppView {
                         t.accent,
                     ),
                     ("edit", "编辑项目", Icon::Edit, blue),
+                    ("linked-dirs", "关联文件夹…", Icon::Link, cyan),
                     ("clone", "克隆项目", Icon::Copy, cyan),
                     ("move", "移动到分组…", Icon::Move, violet),
                     ("up", "上移", Icon::ArrowUp, t.muted),
@@ -1256,7 +1267,7 @@ impl AppView {
                                         t.text_secondary
                                     })
                                     .child(icon(mark, 13.5, tint))
-                                    .child(label)
+                                    .child(crate::i18n::tr(label))
                                     .on_click(cx.listener(move |this, _, window, cx| {
                                         this.menu = None;
                                         this.menu_action(action, item.clone(), window, cx);
@@ -1289,6 +1300,7 @@ impl AppView {
             "open" => self.launch(&id, false, cx),
             "external" => self.launch(&id, true, cx),
             "embedded" => self.launch_embedded(&id, cx),
+            "split-right-project" => self.launch_project_in_split(&id, cx),
             "herdr" => self.launch_in_herdr(&id, cx),
             "explorer" => {
                 if let Some(p) = self.state.project(&id) {
@@ -1306,6 +1318,7 @@ impl AppView {
                 ItemId::Project(_) => self.open_project(Some(&id), None, false, window, cx),
                 ItemId::Group(_) => self.open_group(Some(&id), None, window, cx),
             },
+            "linked-dirs" => self.open_linked_dirs(&id, cx),
             "clone" => self.open_project(Some(&id), None, true, window, cx),
             "new-project" => self.open_project(None, Some(&id), false, window, cx),
             "new-group" => self.open_group(None, Some(&id), window, cx),

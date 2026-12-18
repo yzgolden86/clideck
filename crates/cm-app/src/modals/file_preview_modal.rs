@@ -403,7 +403,7 @@ impl AppView {
                         .gap(px(4.))
                         .text_size(px(10.5))
                         .child(crate::ui::icons::icon(crate::ui::icons::Icon::Copy, 12., t.accent))
-                        .child("复制图片")
+                        .child(crate::i18n::tr("复制图片"))
                         .on_click(cx.listener(move |this, _, _, cx| {
                             let result = clipboard_media::copy_image_file_to_clipboard(&copy_image_path);
                             this.message(result.map(|()| "已复制图片到剪贴板".into()), cx);
@@ -416,7 +416,7 @@ impl AppView {
                         .gap(px(4.))
                         .text_size(px(10.5))
                         .child(crate::ui::icons::icon(crate::ui::icons::Icon::Link, 12., t.muted))
-                        .child("复制路径")
+                        .child(crate::i18n::tr("复制路径"))
                         .on_click(cx.listener(move |this, _, _, cx| {
                             cx.write_to_clipboard(gpui::ClipboardItem::new_string(
                                 copy_raw_path.to_string_lossy().into_owned(),
@@ -431,7 +431,7 @@ impl AppView {
                         .gap(px(4.))
                         .text_size(px(10.5))
                         .child(crate::ui::icons::icon(crate::ui::icons::Icon::Terminal, 12., t.muted))
-                        .child("插入终端")
+                        .child(crate::i18n::tr("插入终端"))
                         .on_click(cx.listener(move |this, _, window, cx| {
                             this.insert_path_into_active_terminal(&insert_image_path, true, cx);
                             this.close_modal(window, cx);
@@ -444,7 +444,7 @@ impl AppView {
                         .gap(px(4.))
                         .text_size(px(10.5))
                         .child(crate::ui::icons::icon(crate::ui::icons::Icon::FolderSearch, 12., t.muted))
-                        .child("打开位置")
+                        .child(crate::i18n::tr("打开位置"))
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.open_explorer(image_parent.clone(), cx);
                         })),
@@ -482,7 +482,7 @@ impl AppView {
                             .gap(px(4.))
                             .text_size(px(10.5))
                             .child(crate::ui::icons::icon(crate::ui::icons::Icon::Copy, 12., t.muted))
-                            .child("复制全文")
+                            .child(crate::i18n::tr("复制全文"))
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 cx.write_to_clipboard(gpui::ClipboardItem::new_string(raw.clone()));
                                 this.message(Ok("已复制全文".into()), cx);
@@ -506,7 +506,7 @@ impl AppView {
                             .gap(px(4.))
                             .text_size(px(10.5))
                             .child(crate::ui::icons::icon(crate::ui::icons::Icon::Copy, 12., t.muted))
-                            .child("复制全文")
+                            .child(crate::i18n::tr("复制全文"))
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 cx.write_to_clipboard(gpui::ClipboardItem::new_string(raw.clone()));
                                 this.message(Ok("已复制全文".into()), cx);
@@ -751,7 +751,7 @@ impl AppView {
                             .text_size(px(11.))
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(t.text_secondary)
-                            .child("返回"),
+                            .child(crate::i18n::tr("返回")),
                     )
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.workspace.inline_preview = None;
@@ -869,7 +869,7 @@ impl AppView {
                             .gap(px(4.))
                             .text_size(px(10.))
                             .child(icon(Icon::Copy, 11., t.accent))
-                            .child("复制图片")
+                            .child(crate::i18n::tr("复制图片"))
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 let result =
                                     clipboard_media::copy_image_file_to_clipboard(&copy_img_path);
@@ -952,7 +952,7 @@ impl AppView {
                             .gap(px(3.5))
                             .text_size(px(10.))
                             .child(icon(Icon::Copy, 11., t.muted))
-                            .child("复制")
+                            .child(crate::i18n::tr("复制"))
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 cx.write_to_clipboard(gpui::ClipboardItem::new_string(raw.clone()));
                                 this.message(Ok("已复制全文".into()), cx);
@@ -965,7 +965,7 @@ impl AppView {
                             .gap(px(3.5))
                             .text_size(px(10.))
                             .child(icon(Icon::Terminal, 11., t.accent))
-                            .child("@插入")
+                            .child(crate::i18n::tr("@插入"))
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.insert_active_preview_path(window, cx);
                             })),
@@ -997,7 +997,7 @@ impl AppView {
                             .gap(px(3.5))
                             .text_size(px(10.))
                             .child(icon(Icon::Copy, 11., t.muted))
-                            .child("复制")
+                            .child(crate::i18n::tr("复制"))
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 cx.write_to_clipboard(gpui::ClipboardItem::new_string(raw.clone()));
                                 this.message(Ok("已复制全文".into()), cx);
@@ -1010,7 +1010,7 @@ impl AppView {
                             .gap(px(3.5))
                             .text_size(px(10.))
                             .child(icon(Icon::Terminal, 11., t.accent))
-                            .child("@插入")
+                            .child(crate::i18n::tr("@插入"))
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.insert_active_preview_path(window, cx);
                             })),
@@ -1433,7 +1433,7 @@ impl AppView {
                                         .gap(px(4.))
                                         .text_size(px(10.))
                                         .child(crate::ui::icons::icon(crate::ui::icons::Icon::Copy, 11., t.muted))
-                                        .child("复制")
+                                        .child(crate::i18n::tr("复制"))
                                         .on_click(cx.listener(move |this, _, _, cx| {
                                             cx.write_to_clipboard(gpui::ClipboardItem::new_string(code_copy.clone()));
                                             this.message(Ok("已复制代码".into()), cx);
@@ -1752,7 +1752,7 @@ fn segment(
         .when(active, |element| element.border_1().border_color(t.border.opacity(0.8)))
         .text_color(if active { t.text } else { t.muted })
         .on_click(listener)
-        .child(label)
+        .child(crate::i18n::tr(label))
 }
 
 fn path_insert_button(
@@ -1769,7 +1769,7 @@ fn path_insert_button(
         .gap(px(4.))
         .text_size(px(10.5))
         .child(crate::ui::icons::icon(crate::ui::icons::Icon::Terminal, 12., t.muted))
-        .child("插入终端")
+        .child(crate::i18n::tr("插入终端"))
         .on_click(cx.listener(move |this, _, window, cx| {
             this.insert_path_into_active_terminal(&path, image_attachment, cx);
             this.close_modal(window, cx);
@@ -1790,7 +1790,7 @@ fn external_open_button(
         .gap(px(4.))
         .text_size(px(10.5))
         .child(crate::ui::icons::icon(crate::ui::icons::Icon::ExternalLink, 12., t.muted))
-        .child(label)
+        .child(crate::i18n::tr(label))
         .on_click(cx.listener(move |this, _, _, cx| {
             let result = open_with_default_app(&path);
             this.message(result.map(|()| "已使用系统默认程序打开".into()), cx);
@@ -1813,7 +1813,7 @@ fn open_location_button(
         .gap(px(4.))
         .text_size(px(10.5))
         .child(crate::ui::icons::icon(crate::ui::icons::Icon::FolderSearch, 12., t.muted))
-        .child("打开位置")
+        .child(crate::i18n::tr("打开位置"))
         .on_click(cx.listener(move |this, _, _, cx| {
             this.open_explorer(folder.clone(), cx);
         }))
@@ -1859,7 +1859,7 @@ fn info_card(title: &str, detail: &str, t: crate::ui::theme::Theme) -> AnyElemen
                 .text_size(px(13.))
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(t.text)
-                .child(title.to_owned()),
+                .child(crate::i18n::tr_cow(title).into_owned()),
         )
         .child(
             div()
@@ -1882,6 +1882,6 @@ fn truncation_notice(t: crate::ui::theme::Theme) -> AnyElement {
         .border_color(t.warning.opacity(0.25))
         .text_size(px(10.5))
         .text_color(t.warning)
-        .child("文件超过 512 KiB，当前仅显示开头部分")
+        .child(crate::i18n::tr("文件超过 512 KiB，当前仅显示开头部分"))
         .into_any_element()
 }

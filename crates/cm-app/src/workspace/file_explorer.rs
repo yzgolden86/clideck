@@ -82,6 +82,7 @@ pub(crate) struct ExplorerEntry {
 #[derive(Default)]
 pub(crate) struct FileExplorerState {
     root: Option<PathBuf>,
+    linked_roots: Vec<PathBuf>,
     expanded: HashSet<PathBuf>,
     entries: Vec<ExplorerEntry>,
     last_error: Option<String>,
@@ -129,8 +130,16 @@ impl FileExplorerState {
         }
     }
 
+    pub fn set_linked_roots(&mut self, roots: Vec<PathBuf>) {
+        if self.linked_roots != roots {
+            self.linked_roots = roots;
+            self.refresh();
+        }
+    }
+
     pub fn clear(&mut self) {
         self.root = None;
+        self.linked_roots.clear();
         self.expanded.clear();
         self.expanded.shrink_to_fit();
         self.entries.clear();
@@ -143,6 +152,32 @@ impl FileExplorerState {
         self.last_error = None;
         if let Some(root) = self.root.clone() {
             self.read_dir(&root, 0);
+        }
+        let linked = self.linked_roots.clone();
+        for dir in linked {
+            if !dir.is_dir() {
+                continue;
+            }
+            let name = dir
+                .file_name()
+                .and_then(|n| n.to_str())
+                .filter(|s| !s.is_empty())
+                .map(|s| format!("🔗 {s}"))
+                .unwrap_or_else(|| dir.to_string_lossy().into_owned());
+            let expanded = self.expanded.contains(&dir);
+            self.entries.push(ExplorerEntry {
+                name,
+                path: dir.clone(),
+                is_dir: true,
+                kind: ExplorerFileKind::Folder,
+                size_bytes: 0,
+                depth: 0,
+                expanded,
+                dimmed: false,
+            });
+            if expanded {
+                self.read_dir(&dir, 1);
+            }
         }
     }
 

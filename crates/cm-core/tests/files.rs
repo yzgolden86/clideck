@@ -129,16 +129,19 @@ fn missing_settings_load_defaults_without_creating_user_files() {
     let path = directory.path().join("settings.toml");
     let settings = AppSettings::load(&path).unwrap();
     assert_eq!(settings.theme, "dark");
+    assert_eq!(settings.language, "zh-CN");
     assert_eq!(settings.default_shell, "");
     assert_eq!(settings.default_open_mode, OpenMode::Embedded);
     assert_eq!(settings.external_terminal, "wt");
     assert_eq!(settings.terminal_font_family, "Cascadia Mono");
-    assert_eq!(settings.terminal_font_size, 13.5);
+    assert_eq!(settings.terminal_font_size, 14.0);
+    assert_eq!(settings.terminal_line_height, 1.28);
     assert_eq!(settings.ui_font_family, "Microsoft YaHei UI");
     assert_eq!(settings.sidebar_width, 260.0);
     assert!(settings.show_git_branch);
     assert!(settings.taskbar_flash_on_notify);
     assert_eq!(settings.terminal_history_mode, "session");
+    assert_eq!(settings.click_move_cursor, "click");
     assert!(!path.exists());
 }
 
@@ -148,6 +151,7 @@ fn settings_round_trip_all_fields_and_replace_existing_files() {
     let path = directory.path().join("nested/settings.toml");
     let mut settings = AppSettings {
         theme: "light".into(),
+        language: "en".into(),
         palette: "emerald-mist".into(),
         default_shell: "pwsh".into(),
         default_open_mode: OpenMode::External,
@@ -167,6 +171,7 @@ fn settings_round_trip_all_fields_and_replace_existing_files() {
         taskbar_flash_on_notify: false,
         copy_on_select: false,
         right_click_action: "smart".into(),
+        click_move_cursor: "alt-click".into(),
         terminal_history_mode: "project".into(),
         close_action: "minimize".into(),
         ui_font_family: "Segoe UI".into(),
@@ -174,6 +179,7 @@ fn settings_round_trip_all_fields_and_replace_existing_files() {
         right_drawer_width: 340.0,
         right_preview_width: 520.0,
         auto_restore_workspace: true,
+        cli_preset_order: vec!["codex".into(), "claude".into()],
         show_git_branch: false,
     };
     settings.save(&path).unwrap();
@@ -196,6 +202,7 @@ fn partial_older_settings_receive_new_field_defaults() {
     assert_eq!(settings.default_open_mode, OpenMode::Embedded);
     assert!(settings.taskbar_flash_on_notify);
     assert_eq!(settings.terminal_history_mode, "session");
+    assert_eq!(settings.click_move_cursor, "click");
 }
 
 #[test]

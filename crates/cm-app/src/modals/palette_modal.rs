@@ -104,7 +104,7 @@ impl AppView {
                         .text_size(px(10.5))
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(t.muted)
-                        .child(if action { "快捷操作" } else { "项目" })
+                        .child(crate::i18n::tr(if action { "快捷操作" } else { "项目" }))
                         .into_any_element(),
                 );
                 previous_section = Some(action);
@@ -154,7 +154,11 @@ impl AppView {
                             .whitespace_nowrap()
                             .text_size(px(12.5))
                             .when(selected, |s| s.font_weight(FontWeight::MEDIUM))
-                            .child(entry.title),
+                            .child(if action {
+                                crate::i18n::tr_cow(&entry.title).into_owned()
+                            } else {
+                                entry.title
+                            }),
                     )
                     .when(!entry.group.is_empty(), |s| {
                         s.child(
@@ -239,7 +243,7 @@ impl AppView {
                                         .text_center()
                                         .text_color(t.muted)
                                         .text_size(px(12.))
-                                        .child("没有匹配的项目或动作"),
+                                        .child(crate::i18n::tr("没有匹配的项目或动作")),
                                 )
                             }),
                     )
@@ -258,11 +262,11 @@ impl AppView {
                             .text_color(t.muted)
                             .child(icon(Icon::ArrowUp, 10., t.muted))
                             .child(icon(Icon::ArrowDown, 10., t.muted))
-                            .child("选择")
+                            .child(crate::i18n::tr("选择"))
                             .child(kbd("Enter", t))
-                            .child("打开")
+                            .child(crate::i18n::tr("打开"))
                             .child(kbd("Shift+Enter", t))
-                            .child("外部终端"),
+                            .child(crate::i18n::tr("外部终端")),
                     ),
             )
             .into_any_element()

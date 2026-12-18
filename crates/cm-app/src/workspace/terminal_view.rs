@@ -213,6 +213,7 @@ pub(super) struct TerminalView {
     pub transparent_bg: bool,
     pub copy_on_select: bool,
     pub right_click_action: String,
+    pub click_move_cursor: String,
     clipboard_dir: PathBuf,
     pub agent: TabAgentTelemetry,
     pub is_active_tab: bool,
@@ -230,6 +231,7 @@ pub(super) struct TerminalView {
     synced_size: Option<(u16, u16)>,
     display_offset: usize,
     selecting: Option<(i32, usize)>,
+    pending_click_cursor: Option<(i32, usize)>,
     menu: Option<Point<Pixels>>,
     wheel_remainder: f32,
     pub frames: u64,
@@ -272,6 +274,7 @@ impl TerminalView {
         transparent_bg: bool,
         copy_on_select: bool,
         right_click_action: String,
+        click_move_cursor: String,
         clipboard_dir: PathBuf,
         initial_cols: u16,
         initial_rows: u16,
@@ -401,6 +404,7 @@ impl TerminalView {
             transparent_bg,
             copy_on_select,
             right_click_action,
+            click_move_cursor,
             clipboard_dir,
             agent: TabAgentTelemetry::default(),
             is_active_tab: true,
@@ -423,6 +427,7 @@ impl TerminalView {
             synced_size: None,
             display_offset: 0,
             selecting: None,
+            pending_click_cursor: None,
             menu: None,
             wheel_remainder: 0.,
             frames: 0,
@@ -593,6 +598,49 @@ impl TerminalView {
             self.display_offset = 0;
             cx.notify();
         }
+    }
+
+    /// Move shell/CLI input cursor horizontally to the clicked column on the active cursor line
+    /// using `Alt + Left Click` (industry standard in iTerm2/WezTerm/VS Code), accurately counting
+    /// CJK double-width characters as a single arrow step.
+    fn move_cursor_to_click(&mut self, cell: (i32, usize), cx: &mut Context<Self>) -> bool {
+        if self.display_offset != 0 {
+            return false;
+        }
+        let Some(session) = &self.session else {
+            return false;
+        };
+        let Ok(snapshot) = session.snapshot() else {
+            return false;
+        };
+        let cursor = snapshot.cursor;
+        if !cursor.visible || cell.0 != cursor.line {
+            return false;
+        }
+        let line_cells = session.line_text_with_cols(cursor.line);
+        let delta = count_cursor_steps(&line_cells, cursor.column, cell.1);
+        if delta == 0 {
+            return true;
+        }
+        let modes = session.modes();
+        let seq: &[u8] = if delta > 0 {
+            if modes.app_cursor {
+                b"\x1bOC"
+            } else {
+                b"\x1b[C"
+            }
+        } else if modes.app_cursor {
+            b"\x1bOD"
+        } else {
+            b"\x1b[D"
+        };
+        let steps = delta.unsigned_abs().min(256);
+        let mut buf = Vec::with_capacity(seq.len() * steps);
+        for _ in 0..steps {
+            buf.extend_from_slice(seq);
+        }
+        self.write(&buf, cx);
+        true
     }
 
     fn detect_link_at(&self, cell: (i32, usize)) -> Option<(String, usize, usize)> {
@@ -972,7 +1020,11 @@ impl TerminalView {
         Font {
             fallbacks: Some(FontFallbacks::from_fonts(vec![
                 "Cascadia Mono".into(),
+                "JetBrains Mono".into(),
                 "Consolas".into(),
+                "HarmonyOS Sans".into(),
+                "Noto Sans SC".into(),
+                "MiSans".into(),
                 "Microsoft YaHei UI".into(),
                 "Segoe UI Emoji".into(),
             ])),
@@ -982,19 +1034,20 @@ impl TerminalView {
     }
     fn paint_grid(&mut self, bounds: Bounds<Pixels>, window: &mut Window, cx: &mut Context<Self>) {
         let font = self.terminal_font();
-        let font_size = px(self.font_size);
+        let font_size = px(self.font_size.round().max(9.));
         let ts = window.text_system();
         let font_id = ts.resolve_font(&font);
         let width = ts
             .advance(font_id, font_size, 'M')
-            .map(|s| f32::from(s.width))
-            .unwrap_or(self.font_size * 0.6);
+            .map(|s| f32::from(s.width).round())
+            .unwrap_or((f32::from(font_size) * 0.6).round())
+            .max(5.);
         let raw_line_height =
             f32::from(ts.ascent(font_id, font_size) + ts.descent(font_id, font_size))
-                .max(self.font_size);
+                .max(f32::from(font_size));
         let height = (raw_line_height * self.line_height.clamp(1.0, 2.2))
             .ceil()
-            .max(self.font_size + 2.);
+            .max(f32::from(font_size) + 3.);
         let metrics = GridMetrics::new(
             f32::from(bounds.size.width) - 24.,
             f32::from(bounds.size.height) - 18.,
@@ -1600,7 +1653,7 @@ impl Render for TerminalView {
                         .items_center()
                         .gap(px(9.))
                         .child(icon(mark, 13.5, tint))
-                        .child(label),
+                        .child(crate::i18n::tr(label)),
                 )
                 .when(!shortcut.is_empty(), |s| {
                     s.child(
@@ -1713,8 +1766,21 @@ impl Render for TerminalView {
                     window.focus(&this.focus);
                     cx.emit(TerminalEvent::Focused);
                     this.menu = None;
+                    this.pending_click_cursor = None;
                     if !this.mouse(event.position, 0, false, event.modifiers) {
                         let cell = this.cell(event.position);
+                        if this.click_move_cursor != "off"
+                            && event.modifiers.alt
+                            && !event.modifiers.control
+                            && !event.modifiers.shift
+                            && event.click_count == 1
+                            && this.move_cursor_to_click(cell, cx)
+                        {
+                            this.selecting = None;
+                            cx.stop_propagation();
+                            cx.notify();
+                            return;
+                        }
                         if event.modifiers.control {
                             if let Some((target, _, _)) = this.detect_link_at(cell) {
                                 if let Some(path) = target.strip_prefix("__clideck_preview__") {
@@ -1764,6 +1830,13 @@ impl Render for TerminalView {
                             } else {
                                 let _ = session.clear_selection();
                                 this.selecting = Some(cell);
+                                if this.click_move_cursor == "click"
+                                    && !event.modifiers.control
+                                    && !event.modifiers.shift
+                                    && !event.modifiers.alt
+                                {
+                                    this.pending_click_cursor = Some(cell);
+                                }
                             }
                         }
                     }
@@ -1799,6 +1872,9 @@ impl Render for TerminalView {
                 }
                 if let Some(start) = this.selecting {
                     let end = this.cell(event.position);
+                    if end != start {
+                        this.pending_click_cursor = None;
+                    }
                     if let Some(session) = &this.session {
                         let _ = session.select_cells(start, end);
                     }
@@ -1808,18 +1884,27 @@ impl Render for TerminalView {
             .on_mouse_up(
                 MouseButton::Left,
                 cx.listener(|this, event: &gpui::MouseUpEvent, _, cx| {
-                    this.mouse(event.position, 0, true, event.modifiers);
+                    let mouse_handled = this.mouse(event.position, 0, true, event.modifiers);
                     let was_selecting = this.selecting.take().is_some();
-                    if was_selecting && this.copy_on_select {
-                        if let Some(text) = this
-                            .session
-                            .as_ref()
-                            .and_then(|s| s.selected_text())
-                            .filter(|s| !s.is_empty())
+                    let pending_click = this.pending_click_cursor.take();
+                    let selected_text = this
+                        .session
+                        .as_ref()
+                        .and_then(|s| s.selected_text())
+                        .filter(|s| !s.is_empty());
+                    if was_selecting && selected_text.is_some() {
+                        if this.copy_on_select
+                            && let Some(text) = selected_text
                         {
                             cx.write_to_clipboard(ClipboardItem::new_string(text));
                             cx.emit(TerminalEvent::Copied);
                         }
+                    } else if !mouse_handled
+                        && this.click_move_cursor == "click"
+                        && let Some(click_cell) = pending_click
+                        && this.cell(event.position) == click_cell
+                    {
+                        this.move_cursor_to_click(click_cell, cx);
                     }
                     cx.notify();
                 }),
@@ -1827,6 +1912,7 @@ impl Render for TerminalView {
             .on_mouse_up_out(
                 MouseButton::Left,
                 cx.listener(|this, _, _, cx| {
+                    this.pending_click_cursor = None;
                     let was_selecting = this.selecting.take().is_some();
                     if was_selecting && this.copy_on_select {
                         if let Some(text) = this
@@ -2274,4 +2360,54 @@ mod tests {
 
         assert!(detect_added_file_in_cells(&line, 8, &added).is_none());
     }
+
+    #[test]
+    fn alt_click_cursor_steps_count_cjk_wide_chars_as_single_step() {
+        // "> 你好ab" -> '>'@0(1), ' '@1(1), '你'@2(2), '好'@4(2), 'a'@6(1), 'b'@7(1)
+        let cells = vec![
+            ('>', 0, 1),
+            (' ', 1, 1),
+            ('你', 2, 2),
+            ('好', 4, 2),
+            ('a', 6, 1),
+            ('b', 7, 1),
+        ];
+        // Cursor at col 8 (after 'b'), click at col 2 ('你'): 4 chars ('你','好','a','b') -> -4 steps
+        assert_eq!(count_cursor_steps(&cells, 8, 2), -4);
+        // Cursor at col 2 ('你'), click at col 6 ('a'): 2 CJK chars -> +2 steps
+        assert_eq!(count_cursor_steps(&cells, 2, 6), 2);
+        // Click right half of '你' (col 3) from col 8 -> snaps cleanly to '你' (col 2) -> -4 steps
+        assert_eq!(count_cursor_steps(&cells, 8, 3), -4);
+        assert_eq!(count_cursor_steps(&cells, 6, 6), 0);
+    }
+}
+
+fn count_cursor_steps(cells: &[(char, usize, usize)], from_col: usize, to_col: usize) -> isize {
+    if from_col == to_col {
+        return 0;
+    }
+    let snap = |col: usize| -> usize {
+        for &(_, start, span) in cells {
+            if span > 1 && col > start && col < start + span {
+                return start;
+            }
+        }
+        col
+    };
+    let from = snap(from_col);
+    let to = snap(to_col);
+    if from == to {
+        return 0;
+    }
+    let (lo, hi, sign) = if to > from {
+        (from, to, 1_isize)
+    } else {
+        (to, from, -1_isize)
+    };
+    let count = cells
+        .iter()
+        .filter(|&&(_, start, _)| start >= lo && start < hi)
+        .count();
+    let steps = if count > 0 { count } else { hi - lo };
+    sign * (steps as isize)
 }

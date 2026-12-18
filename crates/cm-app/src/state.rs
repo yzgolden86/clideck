@@ -349,8 +349,17 @@ pub(crate) fn external_tab(
     if path.trim().is_empty() || !Path::new(&path).is_dir() {
         return Err(format!("项目目录不存在或不是文件夹：{path}"));
     }
-    let env: HashMap<String, String> =
+    let mut env: HashMap<String, String> =
         serde_json::from_str(&normalize_env(&project.env_vars)?).map_err(|e| e.to_string())?;
+    if !project.linked_dirs.is_empty() {
+        let sep = if cfg!(windows) { ";" } else { ":" };
+        env.insert("CLIDECK_LINKED_DIRS".into(), project.linked_dirs.join(sep));
+    }
+    let _ = cm_core::linked_dirs::sync_linked_junctions(
+        Path::new(&path),
+        &project.linked_dirs,
+        project.mount_linked_dirs,
+    );
     let shell = if project.shell.is_empty() {
         if settings.default_shell.is_empty() {
             match settings.external_terminal.as_str() {

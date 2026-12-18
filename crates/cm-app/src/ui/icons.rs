@@ -12,10 +12,6 @@ const BRAND_LOGO_PNG: &[u8] = include_bytes!("../../../../assets/clideck-128.png
 /// Monochrome brands render via pure vector SVG (`svg()`) directly at target device pixels.
 const BRAND_PNG_ASSETS: &[(&str, &[u8])] = &[
     (
-        "brands/gemini.png",
-        include_bytes!("../../../../assets/brands/gemini.png"),
-    ),
-    (
         "brands/antigravity.png",
         include_bytes!("../../../../assets/brands/antigravity.png"),
     ),
@@ -81,6 +77,7 @@ define_icons! {
     PanelLeftClose, "24", r##"<rect x="3" y="4" width="18" height="16" rx="3" fill="#000000" fill-opacity="0.08"/><rect x="4.8" y="5.8" width="4.4" height="12.4" rx="1.2" fill="#000000" fill-opacity="0.26" stroke="none"/><path d="M10.5 4v16m5.2-11-3 3 3 3"/>"##;
     PanelLeftOpen, "24", r##"<rect x="3" y="4" width="18" height="16" rx="3" fill="#000000" fill-opacity="0.08"/><rect x="4.8" y="5.8" width="4.4" height="12.4" rx="1.2" fill="#000000" fill-opacity="0.26" stroke="none"/><path d="M10.5 4v16m3-11 3 3-3 3"/>"##;
     Link, "24", r#"<path d="m10 13 4-4m-7 6-1 1a4 4 0 0 0 6 6l4-4a4 4 0 0 0 0-6m1-3 1-1a4 4 0 0 0-6-6L8 6a4 4 0 0 0 0 6"/>"#;
+    Globe, "24", r##"<circle cx="12" cy="12" r="9" fill="#000000" fill-opacity="0.08"/><ellipse cx="12" cy="12" rx="4" ry="9"/><path d="M3.5 9h17M3.5 15h17"/>"##;
     Paperclip, "24", r#"<path d="m14.8 7.2-5.9 5.9a2.1 2.1 0 1 0 3 3l6.4-6.4a4.2 4.2 0 1 0-6-6l-6.6 6.6a6.3 6.3 0 1 0 8.9 8.9l5.4-5.4"/>"#;
     Eye, "24", r##"<path d="M2.5 12s3.5-6.25 9.5-6.25S21.5 12 21.5 12s-3.5 6.25-9.5 6.25S2.5 12 2.5 12Z" fill="#000000" fill-opacity="0.08"/><circle cx="12" cy="12" r="2.75"/>"##;
     Check, "24", r#"<path d="m5.25 12.5 4.1 4.1L18.75 7.2" stroke-width="1.6"/>"#;
@@ -113,8 +110,9 @@ define_icons! {
     // Authentic MIT-licensed AI agent brand marks (from @lobehub/icons), inset to 20/24 safe area for visual parity.
     CliClaude, "24", r##"<g transform="translate(1.5 1.5) scale(0.875)" fill="#000000" fill-rule="evenodd" stroke="none"><path d="M4.709 15.955l4.72-2.647.08-.23-.08-.128H9.2l-.79-.048-2.698-.073-2.339-.097-2.266-.122-.571-.121L0 11.784l.055-.352.48-.321.686.06 1.52.103 2.278.158 1.652.097 2.449.255h.389l.055-.157-.134-.098-.103-.097-2.358-1.596-2.552-1.688-1.336-.972-.724-.491-.364-.462-.158-1.008.656-.722.881.06.225.061.893.686 1.908 1.476 2.491 1.833.365.304.145-.103.019-.073-.164-.274-1.355-2.446-1.446-2.49-.644-1.032-.17-.619a2.97 2.97 0 01-.104-.729L6.283.134 6.696 0l.996.134.42.364.62 1.414 1.002 2.229 1.555 3.03.456.898.243.832.091.255h.158V9.01l.128-1.706.237-2.095.23-2.695.08-.76.376-.91.747-.492.584.28.48.685-.067.444-.286 1.851-.559 2.903-.364 1.942h.212l.243-.242.985-1.306 1.652-2.064.73-.82.85-.904.547-.431h1.033l.76 1.129-.34 1.166-1.064 1.347-.881 1.142-1.264 1.7-.79 1.36.073.11.188-.02 2.856-.606 1.543-.28 1.841-.315.833.388.091.395-.328.807-1.969.486-2.309.462-3.439.813-.042.03.049.061 1.549.146.662.036h1.622l3.02.225.79.522.474.638-.079.485-1.215.62-1.64-.389-3.829-.91-1.312-.329h-.182v.11l1.093 1.068 2.006 1.81 2.509 2.33.127.578-.322.455-.34-.049-2.205-1.657-.851-.747-1.926-1.62h-.128v.17l.444.649 2.345 3.521.122 1.08-.17.353-.608.213-.668-.122-1.374-1.925-1.415-2.167-1.143-1.943-.14.08-.674 7.254-.316.37-.729.28-.607-.461-.322-.747.322-1.476.389-1.924.315-1.53.286-1.9.17-.632-.012-.042-.14.018-1.434 1.967-2.18 2.945-1.726 1.845-.414.164-.717-.37.067-.662.401-.589 2.388-3.036 1.44-1.882.93-1.086-.006-.158h-.055L4.132 18.56l-1.13.146-.487-.456.061-.746.231-.243 1.908-1.312-.006.006z"/></g>"##;
     CliCodex, "24", r##"<g transform="translate(1.5 1.5) scale(0.875)" fill="#000000" fill-rule="evenodd" stroke="none"><path d="M9.205 8.658v-2.26c0-.19.072-.333.238-.428l4.543-2.616c.619-.357 1.356-.523 2.117-.523 2.854 0 4.662 2.212 4.662 4.566 0 .167 0 .357-.024.547l-4.71-2.759a.797.797 0 00-.856 0l-5.97 3.473zm10.609 8.8V12.06c0-.333-.143-.57-.429-.737l-5.97-3.473 1.95-1.118a.433.433 0 01.476 0l4.543 2.617c1.309.76 2.189 2.378 2.189 3.948 0 1.808-1.07 3.473-2.76 4.163zM7.802 12.703l-1.95-1.142c-.167-.095-.239-.238-.239-.428V5.899c0-2.545 1.95-4.472 4.591-4.472 1 0 1.927.333 2.712.928L8.23 5.067c-.285.166-.428.404-.428.737v6.898zM12 15.128l-2.795-1.57v-3.33L12 8.658l2.795 1.57v3.33L12 15.128zm1.796 7.23c-1 0-1.927-.332-2.712-.927l4.686-2.712c.285-.166.428-.404.428-.737v-6.898l1.974 1.142c.167.095.238.238.238.428v5.233c0 2.545-1.974 4.472-4.614 4.472zm-5.637-5.303l-4.544-2.617c-1.308-.761-2.188-2.378-2.188-3.948A4.482 4.482 0 014.21 6.327v5.423c0 .333.143.571.428.738l5.947 3.449-1.95 1.118a.432.432 0 01-.476 0zm-.262 3.9c-2.688 0-4.662-2.021-4.662-4.519 0-.19.024-.38.047-.57l4.686 2.71c.286.167.571.167.856 0l5.97-3.448v2.26c0 .19-.07.333-.237.428l-4.543 2.616c-.619.357-1.356.523-2.117.523zm5.899 2.83a5.947 5.947 0 005.827-4.756C22.287 18.339 24 15.84 24 13.296c0-1.665-.713-3.282-1.998-4.448.119-.5.19-.999.19-1.498 0-3.401-2.759-5.947-5.946-5.947-.642 0-1.26.095-1.88.31A5.962 5.962 0 0010.205 0a5.947 5.947 0 00-5.827 4.757C1.713 5.447 0 7.945 0 10.49c0 1.666.713 3.283 1.998 4.448-.119.5-.19 1-.19 1.499 0 3.401 2.759 5.946 5.946 5.946.642 0 1.26-.095 1.88-.309a5.96 5.96 0 004.162 1.713z"/></g>"##;
-    CliGemini, "24", r##"<g transform="translate(1.5 1.5) scale(0.875)" fill="#000000" fill-rule="evenodd" stroke="none"><path d="M20.616 10.835a14.147 14.147 0 01-4.45-3.001 14.111 14.111 0 01-3.678-6.452.503.503 0 00-.975 0 14.134 14.134 0 01-3.679 6.452 14.155 14.155 0 01-4.45 3.001c-.65.28-1.318.505-2.002.678a.502.502 0 000 .975c.684.172 1.35.397 2.002.677a14.147 14.147 0 014.45 3.001 14.112 14.112 0 013.679 6.453.502.502 0 00.975 0c.172-.685.397-1.351.677-2.003a14.145 14.145 0 013.001-4.45 14.113 14.113 0 016.453-3.678.503.503 0 000-.975 13.245 13.245 0 01-2.003-.678z"/></g>"##;
     CliAgy, "24", r##"<g transform="translate(1.5 1.5) scale(0.875)" fill="#000000" fill-rule="evenodd" stroke="none"><path d="M21.751 22.607c1.34 1.005 3.35.335 1.508-1.508C17.73 15.74 18.904 1 12.037 1 5.17 1 6.342 15.74.815 21.1c-2.01 2.009.167 2.511 1.507 1.506 5.192-3.517 4.857-9.714 9.715-9.714 4.857 0 4.522 6.197 9.714 9.715z"/></g>"##;
+    CliWorkbuddy, "24", r##"<g fill="#000000" stroke="none"><path d="M5.2 4.5A2.7 2.7 0 0 0 2.5 7.2v9.6a2.7 2.7 0 0 0 2.7 2.7h13.6a2.7 2.7 0 0 0 2.7-2.7V7.2a2.7 2.7 0 0 0-2.7-2.7H5.2Zm1.9 4.3 2.5 6.4h1.6l1.3-3.5 1.3 3.5h1.6l2.5-6.4h-1.8l-1.5 4.2-1.3-3.5h-1.6l-1.3 3.5-1.5-4.2H7.1Z"/></g>"##;
+    CliHermes, "24", r##"<g fill="#000000" stroke="none"><path d="M20.8 4.2c-4.4.4-8.1 2.2-10.7 5.2L6.6 5.9 5 7.5l3.6 3.6c-.9 1.6-1.5 3.4-1.8 5.4l-2.6 2.6 1.5 1.5 2.7-2.7c1.9-.3 3.7-.9 5.3-1.8l3.5 3.5 1.6-1.6-3.4-3.4c2.9-2.6 4.7-6.2 5.4-10.4Zm-6.6 8.3c-1.5 1.5-3.4 2.4-5.4 2.8.4-2 1.3-3.9 2.8-5.4 1.8-1.8 4.1-2.9 6.7-3.4-.5 2.6-1.6 4.9-4.1 6Z"/></g>"##;
     CliOpencode, "24", r##"<g transform="translate(2 2) scale(0.8333)" fill="#000000" fill-rule="evenodd" stroke="none"><path d="M16 6H8v12h8V6zm4 16H4V2h16v20z"/></g>"##;
     CliKimi, "24", r##"<g transform="translate(1.8 2) scale(0.85)" fill="#000000" fill-rule="evenodd" stroke="none"><path d="M21.846 0a1.923 1.923 0 110 3.846H20.15a.226.226 0 01-.227-.226V1.923C19.923.861 20.784 0 21.846 0z"/><path d="M11.065 11.199l7.257-7.2c.137-.136.06-.41-.116-.41H14.3a.164.164 0 00-.117.051l-7.82 7.756c-.122.12-.302.013-.302-.179V3.82c0-.127-.083-.23-.185-.23H3.186c-.103 0-.186.103-.186.23V19.77c0 .128.083.23.186.23h2.69c.103 0 .186-.102.186-.23v-3.25c0-.069.025-.135.069-.178l2.424-2.406a.158.158 0 01.205-.023l6.484 4.772a7.677 7.677 0 003.453 1.283c.108.012.2-.095.2-.23v-3.06c0-.117-.07-.212-.164-.227a5.028 5.028 0 01-2.027-.807l-5.613-4.064c-.117-.078-.132-.279-.028-.381z"/></g>"##;
     CliQwen, "24", r##"<g transform="translate(1.5 1.5) scale(0.875)" fill="#000000" fill-rule="evenodd" stroke="none"><path d="M19.713 2.825h-5.907c0-.251-.066-.503-.196-.728L12.819.728A1.46 1.46 0 0 0 11.559 0h-1.58c-.52 0-1 .275-1.26.728l-2.42 4.19a1.45 1.45 0 0 0 0 1.453l.791 1.37c.26.448.74.727 1.26.727h11.36c.52 0 1-.275 1.26-.728l.79-1.37a1.45 1.45 0 0 0 0-1.451l-.79-1.37a1.46 1.46 0 0 0-1.26-.728zM.195 9.905l2.951 5.115a1.46 1.46 0 0 0-.531.531l-.791 1.37a1.45 1.45 0 0 0 0 1.452l.79 1.37c.26.448.74.727 1.26.727h4.84c.52 0 1-.275 1.26-.728l.79-1.37a1.45 1.45 0 0 0 0-1.451L5.086 7.083a1.46 1.46 0 0 0-1.26-.728h-1.58c-.52 0-1 .276-1.26.728l-.79 1.37a1.45 1.45 0 0 0 0 1.452m15.888 13.367 2.951-5.115c.217.125.469.196.728.196h1.582c.52 0 1-.275 1.26-.728l.79-1.37a1.45 1.45 0 0 0 0-1.451l-2.42-4.191a1.46 1.46 0 0 0-1.259-.728h-1.582c-.52 0-1 .276-1.259.728l-5.678 9.838a1.45 1.45 0 0 0 0 1.452l.79 1.37c.26.448.74.727 1.26.727h1.582c.52 0 1-.275 1.26-.728z"/></g>"##;
@@ -177,8 +175,9 @@ pub(crate) fn cli_icon_for(cli_tool: &str) -> Icon {
     match find_preset(cli_tool).map(|p| p.id) {
         Some("claude") => Icon::CliClaude,
         Some("codex") => Icon::CliCodex,
-        Some("gemini") => Icon::CliGemini,
         Some("agy") => Icon::CliAgy,
+        Some("codebuddy") => Icon::CliWorkbuddy,
+        Some("hermes") => Icon::CliHermes,
         Some("opencode") => Icon::CliOpencode,
         Some("kimi") => Icon::CliKimi,
         Some("qwen") => Icon::CliQwen,
@@ -210,18 +209,84 @@ pub(crate) fn cli_brand_style(cli_tool: &str, is_dark: bool) -> CliBrandStyle {
     }
     let icon_mark = cli_icon_for(cli_tool);
     let accent: Hsla = match icon_mark {
-        Icon::CliClaude => if is_dark { rgb(0xe8835e) } else { rgb(0xc85c37) }.into(),
-        Icon::CliCodex => if is_dark { rgb(0xf8fafc) } else { rgb(0x0f172a) }.into(),
-        Icon::CliGemini => if is_dark { rgb(0x73adff) } else { rgb(0x2563eb) }.into(),
-        Icon::CliAgy => if is_dark { rgb(0x60a5fa) } else { rgb(0x2563eb) }.into(),
-        Icon::CliOpencode => if is_dark { rgb(0xf1f5f9) } else { rgb(0x1e293b) }.into(),
-        Icon::CliKimi => if is_dark { rgb(0x60a5fa) } else { rgb(0x1d4ed8) }.into(),
-        Icon::CliQwen => if is_dark { rgb(0x7c6cff) } else { rgb(0x615ced) }.into(),
-        Icon::CliPi => if is_dark { rgb(0xfbbf24) } else { rgb(0xb45309) }.into(),
-        Icon::CliCopilot => if is_dark { rgb(0xe2e8f0) } else { rgb(0x1e293b) }.into(),
-        Icon::CliGrok => if is_dark { rgb(0xf8fafc) } else { rgb(0x0f172a) }.into(),
-        Icon::CliDeepseek => if is_dark { rgb(0x5b7cff) } else { rgb(0x3b5bff) }.into(),
-        _ => if is_dark { rgb(0x7cc4fa) } else { rgb(0x0284c7) }.into(),
+        Icon::CliClaude => if is_dark {
+            rgb(0xe8835e)
+        } else {
+            rgb(0xc85c37)
+        }
+        .into(),
+        Icon::CliCodex => if is_dark {
+            rgb(0xf8fafc)
+        } else {
+            rgb(0x0f172a)
+        }
+        .into(),
+        Icon::CliAgy => if is_dark {
+            rgb(0x60a5fa)
+        } else {
+            rgb(0x2563eb)
+        }
+        .into(),
+        Icon::CliWorkbuddy => if is_dark {
+            rgb(0x00d2a0)
+        } else {
+            rgb(0x059669)
+        }
+        .into(),
+        Icon::CliHermes => if is_dark {
+            rgb(0xf5a623)
+        } else {
+            rgb(0xd97706)
+        }
+        .into(),
+        Icon::CliOpencode => if is_dark {
+            rgb(0xf1f5f9)
+        } else {
+            rgb(0x1e293b)
+        }
+        .into(),
+        Icon::CliKimi => if is_dark {
+            rgb(0x60a5fa)
+        } else {
+            rgb(0x1d4ed8)
+        }
+        .into(),
+        Icon::CliQwen => if is_dark {
+            rgb(0x7c6cff)
+        } else {
+            rgb(0x615ced)
+        }
+        .into(),
+        Icon::CliPi => if is_dark {
+            rgb(0xfbbf24)
+        } else {
+            rgb(0xb45309)
+        }
+        .into(),
+        Icon::CliCopilot => if is_dark {
+            rgb(0xe2e8f0)
+        } else {
+            rgb(0x1e293b)
+        }
+        .into(),
+        Icon::CliGrok => if is_dark {
+            rgb(0xf8fafc)
+        } else {
+            rgb(0x0f172a)
+        }
+        .into(),
+        Icon::CliDeepseek => if is_dark {
+            rgb(0x5b7cff)
+        } else {
+            rgb(0x3b5bff)
+        }
+        .into(),
+        _ => if is_dark {
+            rgb(0x7cc4fa)
+        } else {
+            rgb(0x0284c7)
+        }
+        .into(),
     };
     CliBrandStyle {
         icon: icon_mark,
@@ -243,7 +308,6 @@ fn brand_png_path(cli_tool: &str, is_dark: bool) -> Option<&'static str> {
         return None;
     }
     match cli_icon_for(cli_tool) {
-        Icon::CliGemini => Some("brands/gemini.png"),
         Icon::CliAgy => Some("brands/antigravity.png"),
         Icon::CliKimi => Some(if is_dark {
             "brands/kimi-dark.png"
@@ -310,7 +374,9 @@ mod tests {
         assert_eq!(cli_icon_for("deepseek-harness"), Icon::CliDeepseek);
         assert_eq!(cli_icon_for("antigravity"), Icon::CliAgy);
         assert_eq!(cli_icon_for("claude-code"), Icon::CliClaude);
-        assert_eq!(cli_icon_for("gemini-cli"), Icon::CliGemini);
+        assert_eq!(cli_icon_for("workbuddy-code"), Icon::CliWorkbuddy);
+        assert_eq!(cli_icon_for("codebuddy"), Icon::CliWorkbuddy);
+        assert_eq!(cli_icon_for("hermes-agent"), Icon::CliHermes);
         assert_eq!(cli_icon_for("unknown-tool"), Icon::CliShell);
     }
 }

@@ -24,6 +24,7 @@ pub enum OpenMode {
 #[serde(default)]
 pub struct AppSettings {
     pub theme: String,
+    pub language: String,
     pub palette: String,
     pub default_shell: String,
     pub default_open_mode: OpenMode,
@@ -43,6 +44,7 @@ pub struct AppSettings {
     pub taskbar_flash_on_notify: bool,
     pub copy_on_select: bool,
     pub right_click_action: String,
+    pub click_move_cursor: String,
     pub terminal_history_mode: String,
     pub close_action: String,
     pub ui_font_family: String,
@@ -50,6 +52,7 @@ pub struct AppSettings {
     pub right_drawer_width: f32,
     pub right_preview_width: f32,
     pub auto_restore_workspace: bool,
+    pub cli_preset_order: Vec<String>,
     pub show_git_branch: bool,
 }
 
@@ -57,13 +60,14 @@ impl Default for AppSettings {
     fn default() -> Self {
         Self {
             theme: "dark".into(),
+            language: "zh-CN".into(),
             palette: "terminal-emerald".into(),
             default_shell: String::new(),
             default_open_mode: OpenMode::Embedded,
             external_terminal: "wt".into(),
             terminal_font_family: "Cascadia Mono".into(),
-            terminal_font_size: 13.5,
-            terminal_line_height: 1.22,
+            terminal_font_size: 14.0,
+            terminal_line_height: 1.28,
             terminal_cursor_style: "block".into(),
             terminal_color_scheme: "follow".into(),
             bg_enabled: false,
@@ -76,6 +80,7 @@ impl Default for AppSettings {
             taskbar_flash_on_notify: true,
             copy_on_select: true,
             right_click_action: "menu".into(),
+            click_move_cursor: "click".into(),
             terminal_history_mode: "session".into(),
             close_action: "ask".into(),
             ui_font_family: "Microsoft YaHei UI".into(),
@@ -83,6 +88,7 @@ impl Default for AppSettings {
             right_drawer_width: 308.0,
             right_preview_width: 468.0,
             auto_restore_workspace: false,
+            cli_preset_order: Vec::new(),
             show_git_branch: true,
         }
     }
@@ -152,6 +158,11 @@ impl AppSettings {
                 "theme must be dark or light".into(),
             ));
         }
+        if !matches!(self.language.as_str(), "zh-CN" | "en" | "zh-TW" | "ja") {
+            return Err(CoreError::InvalidInput(
+                "language must be zh-CN, en, zh-TW, or ja".into(),
+            ));
+        }
         if !matches!(
             self.palette.as_str(),
             "terminal-emerald"
@@ -193,6 +204,14 @@ impl AppSettings {
         ) {
             return Err(CoreError::InvalidInput(
                 "right_click_action must be menu, smart, or paste".into(),
+            ));
+        }
+        if !matches!(
+            self.click_move_cursor.as_str(),
+            "click" | "alt-click" | "off"
+        ) {
+            return Err(CoreError::InvalidInput(
+                "click_move_cursor must be click, alt-click, or off".into(),
             ));
         }
         if !matches!(

@@ -32,18 +32,25 @@ pub const CLI_PRESETS: &[CliPreset] = &[
         accent_hex: "#F8FAFC",
     },
     CliPreset {
-        id: "gemini",
-        command: "gemini",
-        label: "Gemini CLI",
-        badge: "GM",
-        accent_hex: "#589BFF",
-    },
-    CliPreset {
         id: "agy",
         command: "agy",
         label: "Antigravity CLI",
         badge: "AG",
         accent_hex: "#38BDF8",
+    },
+    CliPreset {
+        id: "codebuddy",
+        command: "codebuddy",
+        label: "WorkBuddy Code",
+        badge: "WB",
+        accent_hex: "#00D2A0",
+    },
+    CliPreset {
+        id: "hermes",
+        command: "hermes",
+        label: "Hermes",
+        badge: "HM",
+        accent_hex: "#F5A623",
     },
     CliPreset {
         id: "opencode",
@@ -121,7 +128,8 @@ pub fn find_preset(cli_tool: &str) -> Option<&'static CliPreset> {
         "antigravity" | "antigravity-cli" => "agy",
         "claude-code" => "claude",
         "codex-cli" => "codex",
-        "gemini-cli" => "gemini",
+        "codebuddy-code" | "workbuddy" | "workbuddy-code" => "codebuddy",
+        "hermes-agent" => "hermes",
         "github-copilot" | "copilot-cli" => "copilot",
         other => other,
     };

@@ -32,13 +32,13 @@ pub(crate) enum AgentStatus {
 
 impl AgentStatus {
     pub fn label(self) -> &'static str {
-        match self {
+        crate::i18n::tr(match self {
             Self::Idle => "空闲",
             Self::Running => "运行中",
             Self::Attention => "待确认",
             Self::Done => "已完成",
             Self::Failed => "异常",
-        }
+        })
     }
 
     pub fn color_hex(self) -> u32 {

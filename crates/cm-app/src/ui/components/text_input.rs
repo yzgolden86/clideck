@@ -481,7 +481,7 @@ impl Element for InputElement {
         let style = window.text_style();
         let empty = editor.text.is_empty();
         let text = if empty {
-            input.placeholder.to_string()
+            crate::i18n::tr_cow(input.placeholder.as_ref()).into_owned()
         } else {
             editor.text.clone()
         };

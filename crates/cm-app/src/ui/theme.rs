@@ -594,8 +594,11 @@ impl Theme {
 pub(crate) fn ui_font(family: &str) -> Font {
     Font {
         fallbacks: Some(FontFallbacks::from_fonts(vec![
-            "Microsoft YaHei UI".into(),
             "Segoe UI".into(),
+            "Microsoft YaHei UI".into(),
+            "HarmonyOS Sans".into(),
+            "Noto Sans SC".into(),
+            "MiSans".into(),
             "Microsoft YaHei".into(),
         ])),
         ..font(family.to_owned())
