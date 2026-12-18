@@ -239,6 +239,27 @@ pub(super) struct TerminalView {
 impl EventEmitter<TerminalEvent> for TerminalView {}
 
 impl TerminalView {
+    pub(crate) fn paste_raw_text(&mut self, text: &str, cx: &mut Context<Self>) -> bool {
+        if text.is_empty() {
+            return false;
+        }
+        let Some(session) = &self.session else {
+            return false;
+        };
+        let _ = session.clear_selection();
+        let _ = session.scroll_to_bottom();
+        let inserted = match session.paste_text(text) {
+            Ok(()) => true,
+            Err(error) => {
+                self.error = Some(error.clone());
+                cx.emit(TerminalEvent::Notice(Err(error)));
+                false
+            }
+        };
+        cx.notify();
+        inserted
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         request: OpenEmbeddedTerminal,
@@ -479,7 +500,7 @@ impl TerminalView {
             }
         };
         if next != previous {
-            self.agent.status = next;
+            self.agent.transition_to(next, Instant::now());
             if matches!(
                 next,
                 AgentStatus::Done | AgentStatus::Attention | AgentStatus::Failed
@@ -827,20 +848,6 @@ impl TerminalView {
             }
             _ => false,
         }
-    }
-
-    fn paste_raw_text(&mut self, text: &str, cx: &mut Context<Self>) {
-        if text.is_empty() {
-            return;
-        }
-        if let Some(session) = &self.session {
-            let _ = session.clear_selection();
-            let _ = session.scroll_to_bottom();
-            if let Err(error) = session.paste_text(text) {
-                self.error = Some(error);
-            }
-        }
-        cx.notify();
     }
 
     fn paste_paths(&mut self, paths: &[PathBuf], as_image_attachment: bool, cx: &mut Context<Self>) {

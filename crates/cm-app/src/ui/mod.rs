@@ -31,6 +31,7 @@ actions!(
     app,
     [
         OpenPalette,
+        OpenSnippets,
         NewProject,
         NewGroup,
         OpenSettings,
@@ -50,6 +51,7 @@ pub(crate) fn bind_keys(cx: &mut App) {
     crate::workspace::bind_keys(cx);
     cx.bind_keys([
         KeyBinding::new("ctrl-p", OpenPalette, None),
+        KeyBinding::new("ctrl-shift-p", OpenSnippets, None),
         KeyBinding::new("ctrl-n", NewProject, None),
         KeyBinding::new("ctrl-shift-n", NewGroup, None),
         KeyBinding::new("ctrl-,", OpenSettings, None),
@@ -207,6 +209,9 @@ impl AppView {
             allow_close
         });
         let system_fonts = window.text_system().all_font_names();
+        let saved_session = cm_core::workspace_session::WorkspaceSessionSnapshot::load(
+            state.paths.session_path(),
+        );
         let mut view = Self {
             state,
             focus,
@@ -243,6 +248,7 @@ impl AppView {
             is_smoke_test: smoke_test_ms.is_some(),
             smoke_completed,
         };
+        view.workspace.saved_session = saved_session;
         view.start_agent_hook_server(cx);
         view.init_herdr(cx);
         let cleanup_clipboard_dir = view.state.paths.clipboard_dir();
@@ -276,6 +282,13 @@ impl AppView {
         })
         .detach();
         if smoke_test_ms.is_none() {
+            if view.state.settings.auto_restore_workspace && view.workspace.saved_session.is_some() {
+                cx.spawn(async move |this, cx| {
+                    cx.background_executor().timer(Duration::from_millis(120)).await;
+                    let _ = this.update(cx, |this, cx| this.restore_saved_workspace(cx));
+                })
+                .detach();
+            }
             cx.spawn(async move |this, cx| {
                 cx.background_executor().timer(Duration::from_secs(3)).await;
                 let _ = this.update(cx, |this, cx| {
@@ -662,6 +675,9 @@ impl AppView {
         self.restore_terminal_focus(cx);
         cx.notify();
     }
+    pub(crate) fn open_snippets(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_snippets_action(&OpenSnippets, window, cx);
+    }
     pub fn open_palette(&mut self, _: &OpenPalette, window: &mut Window, cx: &mut Context<Self>) {
         if self.busy {
             return;
@@ -903,6 +919,7 @@ impl Render for AppView {
             .font(ui_font(self.active_ui_font()))
             .text_size(px(13.))
             .on_action(cx.listener(Self::open_palette))
+            .on_action(cx.listener(Self::open_snippets_action))
             .on_action(cx.listener(Self::new_project_action))
             .on_action(cx.listener(Self::new_group_action))
             .on_action(cx.listener(Self::settings_action))
@@ -965,7 +982,7 @@ impl Render for AppView {
             .on_mouse_up(
                 gpui::MouseButton::Left,
                 cx.listener(|this, _, _, cx| {
-                    this.finish_workspace_drag();
+                    this.finish_workspace_drag(cx);
                     if this.herdr_resizing {
                         this.herdr_resizing = false;
                         cx.notify();

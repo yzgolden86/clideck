@@ -145,6 +145,7 @@ pub(crate) struct TextInput {
     placeholder: SharedString,
     pub theme: Theme,
     multiline: bool,
+    multiline_height: f32,
     borderless: bool,
     layouts: Vec<(ShapedLine, usize, usize)>,
     bounds: Option<Bounds<Pixels>>,
@@ -165,6 +166,7 @@ impl TextInput {
             placeholder: placeholder.to_owned().into(),
             theme: t,
             multiline: false,
+            multiline_height: 90.,
             borderless: false,
             layouts: Vec::new(),
             bounds: None,
@@ -176,6 +178,17 @@ impl TextInput {
     pub fn new_multiline(value: &str, placeholder: &str, t: Theme, cx: &mut Context<Self>) -> Self {
         let mut input = Self::new(value, placeholder, t, cx);
         input.multiline = true;
+        input
+    }
+    pub fn new_multiline_with_height(
+        value: &str,
+        placeholder: &str,
+        height: f32,
+        t: Theme,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let mut input = Self::new_multiline(value, placeholder, t, cx);
+        input.multiline_height = height.max(90.);
         input
     }
     pub fn new_borderless(
@@ -711,7 +724,7 @@ impl Render for TextInput {
             .w_full()
             .min_w_0()
             .h(px(if self.multiline {
-                90.
+                self.multiline_height
             } else if self.borderless {
                 26.
             } else {

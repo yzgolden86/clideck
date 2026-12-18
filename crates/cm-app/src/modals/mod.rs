@@ -3,6 +3,7 @@ mod file_preview_modal;
 mod palette_modal;
 mod project_modal;
 mod settings_modal;
+mod snippets_modal;
 
 use crate::{
     state::ItemId,
@@ -20,6 +21,7 @@ pub(crate) use group_modal::GroupForm;
 pub(crate) use file_preview_modal::FilePreviewState;
 pub(crate) use project_modal::ProjectForm;
 pub(crate) use settings_modal::SettingsForm;
+pub(crate) use snippets_modal::SnippetsModalState;
 use std::path::PathBuf;
 
 pub(super) struct ColorTip(&'static str, crate::ui::theme::Theme);
@@ -63,6 +65,7 @@ pub(crate) enum Modal {
     ConfirmClose(CloseConfirmState),
     Update,
     FilePreview(Box<FilePreviewState>),
+    Snippets(Box<SnippetsModalState>),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -447,6 +450,9 @@ impl AppView {
         if let Modal::FilePreview(state) = modal {
             return Some(self.render_file_preview_shell(state, window, cx));
         }
+        if let Modal::Snippets(state) = modal {
+            return Some(self.render_snippets_shell(state, window, cx));
+        }
         let (title, subtitle, content, confirm, width) = match modal {
             Modal::Project(form) => (
                 if form.editing {
@@ -472,7 +478,7 @@ impl AppView {
                 Some("保存分组"),
                 540.,
             ),
-            Modal::Settings(_) | Modal::Palette => unreachable!(),
+            Modal::Settings(_) | Modal::Palette | Modal::Snippets(_) => unreachable!(),
             Modal::FilePreview(_) => unreachable!(),
             Modal::Delete(item) => {
                 let (name, message) = match item {
@@ -1457,6 +1463,7 @@ impl AppView {
             },
             Some(Modal::Move(_)) => {}
             Some(Modal::FilePreview(_)) => {}
+            Some(Modal::Snippets(_)) => {}
             None => {
                 if let Some(id) = self.state.selected.clone() {
                     self.launch(&id, external, cx);
@@ -1473,6 +1480,11 @@ impl AppView {
                     .iter()
                     .any(|e| e.read(cx).composing()),
                 Some(Modal::Group(f)) => [&f.name, &f.path].iter().any(|e| e.read(cx).composing()),
+                Some(Modal::Snippets(form)) => form.editing.as_ref().is_some_and(|draft| {
+                    [&draft.title, &draft.category, &draft.content]
+                        .iter()
+                        .any(|input| input.read(cx).composing())
+                }),
                 _ => false,
             }
     }

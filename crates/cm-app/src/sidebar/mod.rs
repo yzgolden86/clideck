@@ -143,6 +143,7 @@ impl AppView {
                                         .rounded(px(7.))
                                         .on_click(cx.listener(|this, _, _, cx| {
                                             this.sidebar_hidden = true;
+                                            this.save_workspace_session(cx);
                                             cx.notify();
                                         })),
                                     )
@@ -697,7 +698,21 @@ impl AppView {
                                         .on_click(cx.listener(|this, _, _, cx| {
                                             this.toggle_dark_light(cx)
                                         })),
-                                    ),
+                                    )
+                                    .child(
+                                        icon_button(
+                                            "snippets-button",
+                                            Icon::Bookmark,
+                                            "常用指令与 Prompt 片段库 (Ctrl+Shift+P)",
+                                            t,
+                                        )
+                                        .w(px(30.))
+                                        .h(px(28.))
+                                        .rounded(px(7.))
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.open_snippets(window, cx)
+                                        })),
+                                    )
                             )
                             .child(
                                 icon_button("settings-button", Icon::Settings, "设置 (Ctrl+,)", t)

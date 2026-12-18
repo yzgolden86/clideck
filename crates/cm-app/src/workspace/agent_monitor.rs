@@ -52,6 +52,17 @@ impl AgentStatus {
     }
 }
 
+pub(crate) fn format_elapsed_duration(duration: Duration) -> String {
+    let secs = duration.as_secs();
+    if secs < 60 {
+        format!("{secs}s")
+    } else if secs < 3600 {
+        format!("{}m{:02}s", secs / 60, secs % 60)
+    } else {
+        format!("{}h{:02}m", secs / 3600, (secs % 3600) / 60)
+    }
+}
+
 #[cfg(windows)]
 #[repr(C)]
 struct FlashWindowInfo {
@@ -277,9 +288,44 @@ pub(crate) struct TabAgentTelemetry {
     pub last_bell_count: u64,
     pub last_output_bytes: u64,
     pub last_output_seen_at: Option<Instant>,
+    pub run_started_at: Option<Instant>,
+    pub last_run_duration: Option<Duration>,
 }
 
 impl TabAgentTelemetry {
+    pub fn transition_to(&mut self, status: AgentStatus, now: Instant) {
+        match (self.status, status) {
+            (current, AgentStatus::Running) if current != AgentStatus::Running => {
+                if self.run_started_at.is_none() {
+                    self.run_started_at = Some(now);
+                    self.last_run_duration = None;
+                }
+            }
+            (AgentStatus::Running, next) if next != AgentStatus::Running => {
+                if let Some(started) = self.run_started_at.take() {
+                    self.last_run_duration = Some(now.saturating_duration_since(started));
+                }
+            }
+            _ => {}
+        }
+        self.status = status;
+    }
+
+    pub fn duration_label(&self, now: Instant) -> Option<String> {
+        let duration = if self.status == AgentStatus::Running {
+            self.run_started_at
+                .map(|started| now.saturating_duration_since(started))
+        } else if matches!(
+            self.status,
+            AgentStatus::Done | AgentStatus::Attention | AgentStatus::Failed
+        ) {
+            self.last_run_duration
+        } else {
+            None
+        }?;
+        (duration.as_secs() >= 1).then(|| format_elapsed_duration(duration))
+    }
+
     pub fn push_timeline(
         &mut self,
         kind: TimelineKind,
@@ -345,23 +391,24 @@ impl TabAgentTelemetry {
 
     pub fn mark_focused(&mut self) {
         if self.status == AgentStatus::Done {
-            self.status = AgentStatus::Idle;
+            self.transition_to(AgentStatus::Idle, Instant::now());
             self.status_detail = None;
         }
     }
 
     pub fn apply_hook(&mut self, event: &HookPayload, tab_focused: bool, abs_line: Option<i64>) {
+        let now = Instant::now();
         if !self.hook_controlled {
             self.subagents.retain(|s| s.from_hook);
             self.hook_controlled = true;
         }
         match event.event.as_str() {
             "SessionStart" => {
-                self.status = AgentStatus::Idle;
+                self.transition_to(AgentStatus::Idle, now);
                 self.status_detail = event.source.clone();
             }
             "UserPromptSubmit" | "PreInvocation" => {
-                self.status = AgentStatus::Running;
+                self.transition_to(AgentStatus::Running, now);
                 self.seen_running = true;
                 self.status_detail = Some("思考中".into());
                 if event.event == "UserPromptSubmit" {
@@ -374,7 +421,7 @@ impl TabAgentTelemetry {
                 }
             }
             "ToolStart" | "AgentToolStart" => {
-                self.status = AgentStatus::Running;
+                self.transition_to(AgentStatus::Running, now);
                 self.seen_running = true;
                 let tool = event
                     .tool_name
@@ -395,7 +442,7 @@ impl TabAgentTelemetry {
                 }
             }
             "SubagentStart" => {
-                self.status = AgentStatus::Running;
+                self.transition_to(AgentStatus::Running, now);
                 self.seen_running = true;
                 let id = event
                     .agent_id
@@ -459,7 +506,7 @@ impl TabAgentTelemetry {
                 }
             }
             "PermissionRequest" | "Notification" => {
-                self.status = AgentStatus::Attention;
+                self.transition_to(AgentStatus::Attention, now);
                 let detail = event
                     .message
                     .clone()
@@ -470,7 +517,7 @@ impl TabAgentTelemetry {
                 self.status_detail = Some(detail);
             }
             "PermissionResult" => {
-                self.status = AgentStatus::Running;
+                self.transition_to(AgentStatus::Running, now);
                 self.seen_running = true;
                 self.status_detail = Some("已继续执行".into());
             }
@@ -481,11 +528,11 @@ impl TabAgentTelemetry {
                         entry.detail = "已结束".into();
                     }
                 }
-                self.status = if tab_focused {
+                self.transition_to(if tab_focused {
                     AgentStatus::Idle
                 } else {
                     AgentStatus::Done
-                };
+                }, now);
                 self.push_timeline(
                     TimelineKind::Done,
                     "回合完成",
@@ -502,11 +549,11 @@ impl TabAgentTelemetry {
                 for entry in &mut self.subagents {
                     entry.active = false;
                 }
-                self.status = if event.event == "StopFailure" {
+                self.transition_to(if event.event == "StopFailure" {
                     AgentStatus::Failed
                 } else {
                     AgentStatus::Idle
-                };
+                }, now);
                 if event.event == "StopFailure" {
                     self.push_timeline(
                         TimelineKind::Error,
@@ -537,10 +584,10 @@ impl TabAgentTelemetry {
                 entry.active = false;
             }
             self.screen_subagent_count = 0;
-            self.status = match code {
+            self.transition_to(match code {
                 Some(0) | None => AgentStatus::Idle,
                 Some(_) => AgentStatus::Failed,
-            };
+            }, now);
             self.status_detail = code.filter(|c| *c != 0).map(|c| format!("退出码 {c}"));
             return;
         }
@@ -589,10 +636,10 @@ impl TabAgentTelemetry {
             .is_some_and(|t| now.duration_since(t) >= Duration::from_secs(2));
 
         if screen_attention || (new_bell && !tab_focused) {
-            self.status = AgentStatus::Attention;
+            self.transition_to(AgentStatus::Attention, now);
             self.status_detail = Some("等待确认".into());
         } else if title_spinning || screen_working || (detected_count > 0 && recent_output) {
-            self.status = AgentStatus::Running;
+            self.transition_to(AgentStatus::Running, now);
             self.seen_running = true;
             self.status_detail = if detected_count > 0 {
                 Some(format!("{detected_count} 个子代理"))
@@ -600,16 +647,16 @@ impl TabAgentTelemetry {
                 Some("运行中".into())
             };
         } else if self.seen_running && !tab_focused && quiet_long_enough && screen_prompt {
-            self.status = AgentStatus::Done;
+            self.transition_to(AgentStatus::Done, now);
             self.seen_running = false;
             self.status_detail = Some("本轮已完成".into());
         } else if !recent_output && self.status == AgentStatus::Running {
             if !tab_focused && self.seen_running {
-                self.status = AgentStatus::Done;
+                self.transition_to(AgentStatus::Done, now);
                 self.seen_running = false;
                 self.status_detail = Some("本轮已完成".into());
             } else {
-                self.status = AgentStatus::Idle;
+                self.transition_to(AgentStatus::Idle, now);
                 self.status_detail = None;
             }
         }
@@ -998,6 +1045,21 @@ mod tests {
         assert_eq!(t.active_subagents(), 0);
         t.mark_focused();
         assert_eq!(t.status, AgentStatus::Idle);
+    }
+
+    #[test]
+    fn elapsed_duration_formats_and_tracks_running_to_done() {
+        assert_eq!(format_elapsed_duration(Duration::from_secs(18)), "18s");
+        assert_eq!(format_elapsed_duration(Duration::from_secs(188)), "3m08s");
+        assert_eq!(format_elapsed_duration(Duration::from_secs(4330)), "1h12m");
+
+        let started = Instant::now();
+        let mut telemetry = TabAgentTelemetry::default();
+        telemetry.transition_to(AgentStatus::Running, started);
+        assert_eq!(telemetry.duration_label(started + Duration::from_secs(68)).as_deref(), Some("1m08s"));
+        telemetry.transition_to(AgentStatus::Done, started + Duration::from_secs(252));
+        assert_eq!(telemetry.duration_label(started + Duration::from_secs(300)).as_deref(), Some("4m12s"));
+        assert!(telemetry.run_started_at.is_none());
     }
 
     #[test]

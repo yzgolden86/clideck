@@ -30,6 +30,10 @@ use cm_pty::{
     shell::{PtySpawnSpec, ShellHistoryMode, apply_shell_history_isolation, build_shell_launch},
 };
 use cm_terminal::{DropEdge, LayoutManager, PaneId, PaneNode, SplitAxis, SplitId, TabId};
+use cm_core::{
+    model::Project,
+    workspace_session::{SavedPaneNode, SavedSplitAxis, SavedTab, WorkspaceSessionSnapshot},
+};
 use gpui::{
     AnyElement, App, Bounds, BoxShadow, Context, CursorStyle, Entity, EventEmitter, FontWeight,
     Hsla, KeyBinding, MouseButton, ObjectFit, Pixels, Point, Subscription, Window, actions,
@@ -149,6 +153,7 @@ struct TabTooltip {
     title: String,
     cwd: Option<String>,
     status: Option<AgentStatus>,
+    duration: Option<String>,
     herdr_address: Option<String>,
     theme: Theme,
 }
@@ -197,7 +202,11 @@ impl gpui::Render for TabTooltip {
                     div()
                         .text_size(px(10.))
                         .text_color(color)
-                        .child(format!("状态：{}", status.label())),
+                        .child(format!(
+                            "{}{}",
+                            if status == AgentStatus::Done { "已完成" } else { status.label() },
+                            self.duration.as_ref().map_or_else(String::new, |duration| format!(" · {duration}")),
+                        )),
                 )
             })
     }
@@ -295,6 +304,9 @@ pub(crate) struct WorkspaceHost {
     pub file_explorer: FileExplorerState,
     pub(crate) inline_preview: Option<crate::modals::FilePreviewState>,
     pub(crate) file_tree_scroll: gpui::ScrollHandle,
+    pub saved_session: Option<WorkspaceSessionSnapshot>,
+    pending_restore_tabs: HashMap<TabId, SavedTab>,
+    restore_in_progress: bool,
     timeline_filter: Option<TimelineKind>,
     history_timeline: HistoryTimelineState,
     process_memory_bytes: Option<u64>,
@@ -336,6 +348,9 @@ impl Default for WorkspaceHost {
             file_explorer: FileExplorerState::default(),
             inline_preview: None,
             file_tree_scroll: gpui::ScrollHandle::new(),
+            saved_session: None,
+            pending_restore_tabs: HashMap::new(),
+            restore_in_progress: false,
             timeline_filter: None,
             history_timeline: HistoryTimelineState::Idle,
             process_memory_bytes: current_process_memory_bytes(),
@@ -475,11 +490,174 @@ impl AppView {
     }
 
     pub fn shutdown_terminals(&mut self, cx: &mut Context<Self>) {
+        self.save_workspace_session(cx);
         self.workspace.hook_server = None;
         for entry in self.workspace.tabs.values() {
             entry.view.update(cx, |view, _| view.shutdown());
         }
         self.workspace.tabs.clear();
+    }
+
+    pub fn save_workspace_session(&mut self, cx: &Context<Self>) {
+        let focused_pane = self.workspace.layout.focused_pane();
+        let mut leaf_index = 0usize;
+        let mut focused_pane_index = 0usize;
+        let Some(root) = save_pane_node(
+            self.workspace.layout.root(),
+            focused_pane,
+            &mut leaf_index,
+            &mut focused_pane_index,
+            &mut |tab| {
+                if let Some(saved) = self.workspace.pending_restore_tabs.get(&tab) {
+                    return Some(saved.clone());
+                }
+                let entry = self.workspace.tabs.get(&tab)?;
+                let view = entry.view.read(cx);
+                let project = (!view.request.project_id.is_empty())
+                    .then(|| self.state.project(&view.request.project_id))
+                    .flatten();
+                let custom_name = project.map(|p| p.name.as_str());
+                let shell_only = project.is_none()
+                    || (view.request.cli_tool.trim().is_empty()
+                        && project.is_some_and(|p| p.build_effective_startup_cmd().is_some()));
+                Some(SavedTab {
+                    project_id: (!shell_only && !view.request.project_id.is_empty())
+                        .then(|| view.request.project_id.clone()),
+                    cwd: view
+                        .request
+                        .spec
+                        .cwd
+                        .as_ref()
+                        .map(|cwd| cwd.to_string_lossy().into_owned()),
+                    title: display_tab_title(custom_name, &view.request.title),
+                    shell_only,
+                })
+            },
+        ) else {
+            // Preserve the last useful workspace when the final live tab closes.
+            return;
+        };
+        let mut snapshot = WorkspaceSessionSnapshot::new(root);
+        snapshot.sidebar_hidden = self.sidebar_hidden;
+        snapshot.focused_pane_index = focused_pane_index;
+        if snapshot.tab_count() == 0 {
+            return;
+        }
+        if snapshot.save(self.state.paths.session_path()).is_ok() {
+            self.workspace.saved_session = Some(snapshot);
+        }
+    }
+
+    pub fn restore_saved_workspace(&mut self, cx: &mut Context<Self>) {
+        let Some(snapshot) = self.workspace.saved_session.clone() else {
+            return;
+        };
+        if !self.workspace.tabs.is_empty() || self.workspace.restore_in_progress || snapshot.tab_count() == 0 {
+            return;
+        }
+        let (layout, launches) = restore_pane_layout(
+            &snapshot.root,
+            snapshot.focused_pane_index,
+            &mut self.workspace.next_id,
+        );
+        self.sidebar_hidden = snapshot.sidebar_hidden;
+        self.workspace.layout = layout;
+        self.workspace.maximized = None;
+        self.workspace.restore_in_progress = true;
+        self.workspace.pending_restore_tabs = launches.iter().map(|(_, tab, saved)| (*tab, saved.clone())).collect();
+        for (pane, tab_id, saved) in launches {
+                let project = (!saved.shell_only)
+                    .then(|| {
+                        saved
+                            .project_id
+                            .as_deref()
+                            .and_then(|id| self.state.project(id).cloned())
+                    })
+                    .flatten();
+                if let Some(project) = project.as_ref().filter(|project| project.use_herdr) {
+                    self.launch_in_herdr_for_restore(&project.id, pane, tab_id, cx);
+                    continue;
+                }
+                let request = if let Some(project) = project {
+                    self.project_terminal_request(&project)
+                } else {
+                    self.saved_shell_request(&saved)
+                };
+                match request {
+                    Ok(request) => self.open_embedded_with_id_in_pane(tab_id, request, pane, false, cx),
+                    Err(error) => {
+                        self.fail_restored_tab(tab_id, error, cx);
+                    }
+                }
+        }
+        self.finish_workspace_restore(cx);
+        cx.notify();
+    }
+
+    fn finish_workspace_restore(&mut self, cx: &mut Context<Self>) {
+        if !self.workspace.restore_in_progress || !self.workspace.pending_restore_tabs.is_empty() {
+            return;
+        }
+        self.workspace.restore_in_progress = false;
+        let count = self.workspace.tabs.len();
+        if count > 0 {
+            self.message(Ok(format!("已恢复上次工作台（{count} 个标签）")), cx);
+            self.restore_terminal_focus(cx);
+            self.save_workspace_session(cx);
+        }
+        cx.notify();
+    }
+
+    fn fail_restored_tab(&mut self, tab: TabId, error: String, cx: &mut Context<Self>) {
+        if self.workspace.pending_restore_tabs.remove(&tab).is_some() {
+            let _ = self.workspace.layout.close_tab(tab);
+            self.finish_workspace_restore(cx);
+        }
+        self.message(Err(error), cx);
+    }
+
+    fn project_terminal_request(&self, project: &Project) -> Result<OpenEmbeddedTerminal, String> {
+        let tab = crate::state::external_tab(project, &self.state.groups, &self.state.settings)?;
+        let mut spec = build_shell_launch(
+            &tab.shell,
+            tab.cwd.as_deref(),
+            tab.startup_cmd.as_deref(),
+            &tab.env_vars,
+        )?;
+        let history_mode = self.shell_history_mode(Some(&project.id));
+        apply_shell_history_isolation(&mut spec, &tab.shell, &history_mode);
+        Ok(OpenEmbeddedTerminal {
+            project_id: project.id.clone(),
+            title: project.name.clone(),
+            cli_tool: project.cli_tool.clone(),
+            spec,
+            herdr_address: None,
+        })
+    }
+
+    fn saved_shell_request(&self, saved: &SavedTab) -> Result<OpenEmbeddedTerminal, String> {
+        let shell = if self.state.settings.default_shell.is_empty() {
+            "powershell"
+        } else {
+            &self.state.settings.default_shell
+        };
+        let cwd = saved
+            .cwd
+            .as_deref()
+            .map(Path::new)
+            .filter(|path| path.is_dir())
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| self.default_terminal_cwd());
+        let mut spec = build_shell_launch(shell, Some(&cwd), None, &HashMap::new())?;
+        let history_mode = self.shell_history_mode(None);
+        apply_shell_history_isolation(&mut spec, shell, &history_mode);
+        Ok(OpenEmbeddedTerminal {
+            project_id: String::new(),
+            title: if saved.title.trim().is_empty() { "Shell".into() } else { saved.title.clone() },
+            cli_tool: String::new(),
+            spec,
+            herdr_address: None,
+        })
     }
 
     pub fn resolve_wallpaper_path(&self, settings: &cm_core::settings::AppSettings) -> Option<PathBuf> {
@@ -533,9 +711,25 @@ impl AppView {
     pub fn open_embedded_with_id(
         &mut self,
         tab: TabId,
-        mut request: OpenEmbeddedTerminal,
+        request: OpenEmbeddedTerminal,
         cx: &mut Context<Self>,
     ) {
+        let pane = self.workspace.layout.focused_pane();
+        self.open_embedded_with_id_in_pane(tab, request, pane, true, cx);
+    }
+
+    fn open_embedded_with_id_in_pane(
+        &mut self,
+        tab: TabId,
+        mut request: OpenEmbeddedTerminal,
+        pane: PaneId,
+        activate: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.workspace.layout.root().contains_pane(pane) {
+            self.fail_restored_tab(tab, "目标分屏已关闭".into(), cx);
+            return;
+        }
         if request.herdr_address.is_none() {
             if let Some(server) = &self.workspace.hook_server {
                 server.inject_env(tab, &mut request.spec.env);
@@ -552,7 +746,7 @@ impl AppView {
         let copy_on_select = settings.copy_on_select;
         let right_click_action = settings.right_click_action.clone();
         let clipboard_dir = self.state.paths.clipboard_dir();
-        let target_pane = self.workspace.layout.focused_pane();
+        let target_pane = pane;
         let (init_cols, init_rows) = self.estimate_initial_grid(target_pane);
         let view = cx.new(|cx| {
             TerminalView::new(
@@ -593,6 +787,7 @@ impl AppView {
                         this.state.selected = Some(id.clone());
                     }
                 }
+                this.save_workspace_session(cx);
                 cx.notify();
             }
             TerminalEvent::Copied => {
@@ -646,7 +841,19 @@ impl AppView {
                 _ => {}
             },
         });
-        let _ = self.workspace.layout.open_tab(tab);
+        let previous_active = self.workspace.layout.root().active_tab(target_pane);
+        let previous_focused = self.workspace.layout.focused_pane();
+        if self.workspace.layout.root().find_tab(tab).is_none() {
+            let _ = self.workspace.layout.open_tab_in_pane(target_pane, tab);
+        }
+        if activate {
+            let _ = self.workspace.layout.focus_pane(target_pane);
+        } else if let Some(previous_active) = previous_active {
+            let _ = self.workspace.layout.activate_tab(previous_active);
+            let _ = self.workspace.layout.focus_pane(previous_focused);
+        } else {
+            let _ = self.workspace.layout.focus_pane(previous_focused);
+        }
         self.workspace.tabs.insert(
             tab,
             TerminalTab {
@@ -654,11 +861,14 @@ impl AppView {
                 _subscription: subscription,
             },
         );
+        self.workspace.pending_restore_tabs.remove(&tab);
         self.sync_active_tab_flags(cx);
         self.sync_running(cx);
         cx.emit(request);
         cx.notify();
         self.workspace.focus_pending = true;
+        self.save_workspace_session(cx);
+        self.finish_workspace_restore(cx);
     }
 
     fn sync_active_tab_flags(&mut self, cx: &mut Context<Self>) {
@@ -883,15 +1093,34 @@ impl AppView {
     }
 
     pub fn launch_in_herdr(&mut self, id: &str, cx: &mut Context<Self>) {
+        self.launch_in_herdr_in_pane(id, None, None, true, cx);
+    }
+
+    fn launch_in_herdr_in_pane(
+        &mut self,
+        id: &str,
+        target_pane: Option<PaneId>,
+        reserved_tab: Option<TabId>,
+        activate: bool,
+        cx: &mut Context<Self>,
+    ) {
         let Some(project) = self.state.project(id).cloned() else {
+            if let Some(tab) = reserved_tab {
+                self.fail_restored_tab(tab, "项目已删除".into(), cx);
+            }
             return;
         };
+        let target_pane = target_pane.unwrap_or_else(|| self.workspace.layout.focused_pane());
         let bin = self
             .workspace
             .herdr_bin
             .clone()
             .or_else(herdr_bridge::find_herdr_core);
         let Some(bin) = bin else {
+            if let Some(tab) = reserved_tab {
+                self.fail_restored_tab(tab, "未检测到 herdr-core，请先安装或将其加入系统 PATH".into(), cx);
+                return;
+            }
             self.message(
                 Err("未检测到 herdr-core，请先安装或将其加入系统 PATH".into()),
                 cx,
@@ -904,6 +1133,10 @@ impl AppView {
         {
             Ok(tab) => tab,
             Err(e) => {
+                if let Some(tab) = reserved_tab {
+                    self.fail_restored_tab(tab, e, cx);
+                    return;
+                }
                 self.message(Err(e), cx);
                 return;
             }
@@ -920,12 +1153,16 @@ impl AppView {
                 spec
             }
             Err(e) => {
+                if let Some(tab) = reserved_tab {
+                    self.fail_restored_tab(tab, e, cx);
+                    return;
+                }
                 self.message(Err(e), cx);
                 return;
             }
         };
         // Reserve a deterministic TabId up front so concurrent Herdr launches never collide on Hook tab IDs.
-        let reserved_tab = TabId(self.workspace.id());
+        let reserved_tab = reserved_tab.unwrap_or_else(|| TabId(self.workspace.id()));
         if let Some(server) = &self.workspace.hook_server {
             server.inject_env(reserved_tab, &mut spec.env);
         }
@@ -955,7 +1192,7 @@ impl AppView {
                 Ok(address) => {
                     let attach_spec =
                         herdr_bridge::build_attach_spec(&bin, &address, cwd.clone());
-                    this.open_embedded_with_id(
+                    this.open_embedded_with_id_in_pane(
                         reserved_tab,
                         OpenEmbeddedTerminal {
                             project_id,
@@ -964,17 +1201,35 @@ impl AppView {
                             spec: attach_spec,
                             herdr_address: Some(address.clone()),
                         },
+                        target_pane,
+                        activate,
                         cx,
                     );
-                    this.message(Ok(format!("已启动 Herdr 编排会话 ({address})")), cx);
+                    if activate {
+                        this.message(Ok(format!("已启动 Herdr 编排会话 ({address})")), cx);
+                    }
                     this.refresh_herdr(cx);
                 }
                 Err(err) => {
-                    this.message(Err(err), cx);
+                    if this.workspace.pending_restore_tabs.contains_key(&reserved_tab) {
+                        this.fail_restored_tab(reserved_tab, err, cx);
+                    } else {
+                        this.message(Err(err), cx);
+                    }
                 }
             });
         })
         .detach();
+    }
+
+    fn launch_in_herdr_for_restore(
+        &mut self,
+        id: &str,
+        pane: PaneId,
+        tab: TabId,
+        cx: &mut Context<Self>,
+    ) {
+        self.launch_in_herdr_in_pane(id, Some(pane), Some(tab), false, cx);
     }
 
     pub fn attach_herdr_terminal(
@@ -1321,6 +1576,7 @@ impl AppView {
     }
 
     pub fn close_terminal(&mut self, tab: TabId, cx: &mut Context<Self>) {
+        self.workspace.pending_restore_tabs.remove(&tab);
         let _ = self.workspace.layout.close_tab(tab);
         if let Some(entry) = self.workspace.tabs.remove(&tab) {
             entry.view.update(cx, |this, _| this.shutdown());
@@ -1357,6 +1613,10 @@ impl AppView {
         self.sync_active_tab_flags(cx);
         self.sync_running(cx);
         self.restore_terminal_focus(cx);
+        if !self.workspace.tabs.is_empty() {
+            self.save_workspace_session(cx);
+        }
+        self.finish_workspace_restore(cx);
         cx.notify();
     }
 
@@ -1417,6 +1677,43 @@ impl AppView {
         cx.notify();
     }
 
+    pub(crate) fn visible_terminal_tabs(&self) -> Vec<TabId> {
+        let mut panes = Vec::new();
+        collect_visible_pane_tabs(self.workspace.layout.root(), &mut panes);
+        panes.into_iter()
+            .filter(|(pane, _)| self.workspace.maximized.is_none_or(|maximized| *pane == maximized))
+            .filter_map(|(_, tab)| tab)
+            .filter(|tab| self.workspace.tabs.contains_key(tab))
+            .collect()
+    }
+
+    pub(crate) fn paste_text_into_active_terminal(&mut self, text: &str, cx: &mut Context<Self>) -> bool {
+        let entry = self.workspace.active().and_then(|tab| self.workspace.tabs.get(&tab));
+        let Some(entry) = entry else {
+            self.message(Err("没有可用的终端".into()), cx);
+            return false;
+        };
+        if !entry.view.read(cx).running() {
+            self.message(Err("当前终端已退出".into()), cx);
+            return false;
+        }
+        entry.view.update(cx, |view, cx| view.paste_raw_text(text, cx))
+    }
+
+    pub(crate) fn paste_text_into_visible_panes(&mut self, text: &str, cx: &mut Context<Self>) -> usize {
+        let mut count = 0;
+        for tab in self.visible_terminal_tabs() {
+            if let Some(entry) = self.workspace.tabs.get(&tab) {
+                if entry.view.read(cx).running()
+                    && entry.view.update(cx, |view, cx| view.paste_raw_text(text, cx))
+                {
+                    count += 1;
+                }
+            }
+        }
+        count
+    }
+
     pub(crate) fn insert_path_into_active_terminal(
         &mut self,
         path: &Path,
@@ -1456,6 +1753,7 @@ impl AppView {
                 self.state.selected = Some(id.clone());
             }
         }
+        self.save_workspace_session(cx);
         cx.notify();
     }
 
@@ -1613,6 +1911,7 @@ impl AppView {
             self.workspace.maximized = None;
             self.sync_active_tab_flags(cx);
             self.restore_terminal_focus(cx);
+            self.save_workspace_session(cx);
             cx.notify();
         }
     }
@@ -1623,6 +1922,7 @@ impl AppView {
             self.workspace.pane_menu = None;
             self.sync_active_tab_flags(cx);
             self.restore_terminal_focus(cx);
+            self.save_workspace_session(cx);
             cx.notify();
         }
     }
@@ -1807,8 +2107,12 @@ impl AppView {
                     let history_mode = self.shell_history_mode(pid);
                     apply_shell_history_isolation(&mut spec, split_shell, &history_mode);
                     OpenEmbeddedTerminal {
-                        project_id: active.project_id,
-                        title: active.title,
+                        project_id: String::new(),
+                        title: if active.title.trim().is_empty() {
+                            "Shell".into()
+                        } else {
+                            active.title
+                        },
                         cli_tool: String::new(),
                         spec,
                         herdr_address: None,
@@ -1846,9 +2150,13 @@ impl AppView {
         }
     }
 
-    pub fn finish_workspace_drag(&mut self) {
+    pub fn finish_workspace_drag(&mut self, cx: &Context<Self>) {
+        let changed = self.workspace.dragging.is_some();
         self.workspace.dragging = None;
         self.workspace.tab_drop = None;
+        if changed {
+            self.save_workspace_session(cx);
+        }
     }
 
     fn zoom_terminal(&mut self, delta: Option<f32>, cx: &mut Context<Self>) {
@@ -1928,6 +2236,9 @@ impl AppView {
         cx: &mut Context<Self>,
     ) {
         self.sidebar_hidden = !self.sidebar_hidden;
+        if !self.workspace.tabs.is_empty() {
+            self.save_workspace_session(cx);
+        }
         cx.notify();
     }
     pub fn workspace_zoom_in(&mut self, _: &ZoomIn, _: &mut Window, cx: &mut Context<Self>) {
@@ -2096,6 +2407,7 @@ impl AppView {
                             let _ = this.workspace.layout.move_tab_to_pane(drag.tab, pane);
                             this.sync_active_tab_flags(cx);
                             this.restore_terminal_focus(cx);
+                            this.save_workspace_session(cx);
                             cx.notify();
                         }
                     }));
@@ -2122,6 +2434,7 @@ impl AppView {
                         .as_ref()
                         .map(|cwd| cwd.to_string_lossy().into_owned());
                     let tooltip_status = (agent_status != AgentStatus::Idle).then_some(agent_status);
+                    let tooltip_duration = view.agent.duration_label(std::time::Instant::now());
                     let herdr_address = view.request.herdr_address.clone();
                     let tooltip_herdr = herdr_address.clone();
                     let tab_cli_tool = self
@@ -2241,10 +2554,12 @@ impl AppView {
                                 let tooltip_title = tooltip_title.clone();
                                 let tooltip_cwd = tooltip_cwd.clone();
                                 let tooltip_herdr = tooltip_herdr.clone();
+                                let tooltip_duration = tooltip_duration.clone();
                                 cx.new(move |_| TabTooltip {
                                     title: tooltip_title,
                                     cwd: tooltip_cwd,
                                     status: tooltip_status,
+                                    duration: tooltip_duration,
                                     herdr_address: tooltip_herdr,
                                     theme: t,
                                 })
@@ -2266,6 +2581,7 @@ impl AppView {
                                 }
                                 this.sync_active_tab_flags(cx);
                                 this.restore_terminal_focus(cx);
+                                this.save_workspace_session(cx);
                                 cx.notify();
                             }))
                             .on_click(cx.listener(move |this, _, window, cx| {
@@ -2663,6 +2979,7 @@ impl AppView {
                                     .rounded_full()
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.sidebar_hidden = false;
+                                        this.save_workspace_session(cx);
                                         cx.notify();
                                     })),
                                 )
@@ -2763,6 +3080,7 @@ impl AppView {
                                                 .move_tab_to_pane(drag.tab, pane);
                                             this.sync_active_tab_flags(cx);
                                             this.restore_terminal_focus(cx);
+                                            this.save_workspace_session(cx);
                                             cx.notify();
                                         }
                                     }
@@ -4864,6 +5182,7 @@ impl AppView {
             title: String,
             cli_tool: String,
             status: AgentStatus,
+            duration: Option<String>,
             herdr: Option<String>,
             subagents: usize,
             priority: u8,
@@ -4900,6 +5219,7 @@ impl AppView {
                     title: display_tab_title(custom_name, &v.request.title),
                     cli_tool: v.request.cli_tool.clone(),
                     status: v.agent.status,
+                    duration: v.agent.duration_label(std::time::Instant::now()),
                     herdr: v.request.herdr_address.clone(),
                     subagents: v.agent.active_subagents(),
                     priority,
@@ -5085,6 +5405,15 @@ impl AppView {
                                                     .child(format!("+{}", row.subagents)),
                                             )
                                         })
+                                        .when_some(row.duration, |s, duration| {
+                                            s.child(
+                                                div()
+                                                    .text_size(px(9.5))
+                                                    .font_family("Cascadia Mono")
+                                                    .text_color(t.muted)
+                                                    .child(duration),
+                                            )
+                                        })
                                         .child(
                                             div()
                                                 .px(px(6.))
@@ -5236,15 +5565,75 @@ impl AppView {
                         .child("Ctrl+Shift+T 新建终端，或从左侧项目列表双击启动"),
                 )
                 .child(
-                    button("empty-terminal", "打开终端", ButtonStyle::Primary, t)
+                    div()
                         .relative()
                         .mt(px(4.))
-                        .h(px(34.))
-                        .px(px(22.))
-                        .rounded_full()
-                        .font_weight(FontWeight::MEDIUM)
-                        .on_click(cx.listener(|this, _, _, cx| this.new_terminal(cx))),
+                        .flex()
+                        .flex_wrap()
+                        .justify_center()
+                        .items_center()
+                        .gap(px(8.))
+                        .child(
+                            button("empty-terminal", "打开终端", ButtonStyle::Primary, t)
+                                .h(px(34.))
+                                .px(px(22.))
+                                .rounded_full()
+                                .font_weight(FontWeight::MEDIUM)
+                                .on_click(cx.listener(|this, _, _, cx| this.new_terminal(cx))),
+                        )
+                        .when_some(self.workspace.saved_session.as_ref().filter(|s| s.tab_count() > 0), |row, snapshot| {
+                            row.child(
+                                button("restore-workspace", "", ButtonStyle::Secondary, t)
+                                    .h(px(34.))
+                                    .px(px(16.))
+                                    .rounded_full()
+                                    .gap(px(6.))
+                                    .child(icon(Icon::History, 13., t.accent))
+                                    .child(format!("恢复上次工作台 ({})", snapshot.tab_count()))
+                                    .on_click(cx.listener(|this, _, _, cx| this.restore_saved_workspace(cx))),
+                            )
+                        }),
                 )
+                .when_some(self.workspace.saved_session.as_ref().filter(|s| s.tab_count() > 0), |s, snapshot| {
+                    s.child(
+                        div()
+                            .relative()
+                            .flex()
+                            .flex_wrap()
+                            .items_center()
+                            .justify_center()
+                            .gap(px(5.))
+                            .children(snapshot.summary_titles(4).into_iter().map(|title| {
+                                div()
+                                    .max_w(px(140.))
+                                    .min_w_0()
+                                    .px(px(7.))
+                                    .py(px(2.))
+                                    .rounded(px(5.))
+                                    .bg(t.input_bg)
+                                    .border_1()
+                                    .border_color(t.border_subtle)
+                                    .text_size(px(10.))
+                                    .text_color(t.muted)
+                                    .overflow_hidden()
+                                    .whitespace_nowrap()
+                                    .child(title)
+                            }))
+                            .when(snapshot.tab_count() > 4, |row| {
+                                row.child(div().text_size(px(10.)).text_color(t.muted).child("…"))
+                            })
+                            .child(
+                                icon_button("clear-saved-workspace", Icon::X, "清除上次工作区记录", t)
+                                    .w(px(18.))
+                                    .h(px(18.))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        WorkspaceSessionSnapshot::clear(this.state.paths.session_path());
+                                        this.workspace.saved_session = None;
+                                        cx.notify();
+                                    })),
+                            ),
+                    )
+                })
                 .into_any_element()
         } else {
             let width = f32::from(window.viewport_size().width)
@@ -6137,6 +6526,130 @@ fn shorten_display_path(path: &Path) -> String {
     text
 }
 
+fn save_pane_node(
+    node: &PaneNode,
+    focused_pane: PaneId,
+    leaf_index: &mut usize,
+    focused_pane_index: &mut usize,
+    read_tab: &mut impl FnMut(TabId) -> Option<SavedTab>,
+) -> Option<SavedPaneNode> {
+    match node {
+        PaneNode::Leaf {
+            pane_id,
+            tabs,
+            active_tab,
+            ..
+        } => {
+            let saved = tabs
+                .iter()
+                .filter_map(|tab| read_tab(*tab).map(|saved| (*tab, saved)))
+                .collect::<Vec<_>>();
+            if saved.is_empty() {
+                return None;
+            }
+            if *pane_id == focused_pane {
+                *focused_pane_index = *leaf_index;
+            }
+            *leaf_index += 1;
+            let active_index = saved
+                .iter()
+                .position(|(id, _)| Some(*id) == *active_tab)
+                .unwrap_or(0);
+            Some(SavedPaneNode::Leaf {
+                tabs: saved.into_iter().map(|(_, tab)| tab).collect(),
+                active_index,
+            })
+        }
+        PaneNode::Split {
+            axis,
+            ratio,
+            first,
+            second,
+            ..
+        } => match (
+            save_pane_node(first, focused_pane, leaf_index, focused_pane_index, read_tab),
+            save_pane_node(second, focused_pane, leaf_index, focused_pane_index, read_tab),
+        ) {
+            (Some(first), Some(second)) => Some(SavedPaneNode::Split {
+                axis: match axis {
+                    SplitAxis::Horizontal => SavedSplitAxis::Horizontal,
+                    SplitAxis::Vertical => SavedSplitAxis::Vertical,
+                },
+                ratio: *ratio,
+                first: Box::new(first),
+                second: Box::new(second),
+            }),
+            (Some(node), None) | (None, Some(node)) => Some(node),
+            (None, None) => None,
+        },
+    }
+}
+
+fn restore_pane_layout(
+    root: &SavedPaneNode,
+    focused_pane_index: usize,
+    next_id: &mut u64,
+) -> (LayoutManager, Vec<(PaneId, TabId, SavedTab)>) {
+    fn allocate(next_id: &mut u64) -> u64 {
+        let id = *next_id;
+        *next_id += 1;
+        id
+    }
+    fn build(
+        layout: &mut LayoutManager,
+        node: &SavedPaneNode,
+        pane: PaneId,
+        next_id: &mut u64,
+        leaf_panes: &mut Vec<PaneId>,
+        launches: &mut Vec<(PaneId, TabId, SavedTab)>,
+    ) {
+        match node {
+            SavedPaneNode::Leaf { tabs, active_index } => {
+                leaf_panes.push(pane);
+                let mut ids = Vec::new();
+                for saved in tabs {
+                    let tab = TabId(allocate(next_id));
+                    let _ = layout.open_tab_in_pane(pane, tab);
+                    ids.push(tab);
+                    launches.push((pane, tab, saved.clone()));
+                }
+                if let Some(tab) = ids.get((*active_index).min(ids.len().saturating_sub(1))) {
+                    let _ = layout.activate_tab(*tab);
+                }
+            }
+            SavedPaneNode::Split {
+                axis,
+                ratio,
+                first,
+                second,
+            } => {
+                let split = SplitId(allocate(next_id));
+                let second_pane = PaneId(allocate(next_id));
+                let axis = match axis {
+                    SavedSplitAxis::Horizontal => SplitAxis::Horizontal,
+                    SavedSplitAxis::Vertical => SplitAxis::Vertical,
+                };
+                let _ = layout.focus_pane(pane);
+                let _ = layout.split_pane(axis, split, second_pane);
+                let _ = layout.set_split_ratio(split, *ratio);
+                build(layout, first, pane, next_id, leaf_panes, launches);
+                build(layout, second, second_pane, next_id, leaf_panes, launches);
+            }
+        }
+    }
+    let pane = PaneId(allocate(next_id));
+    let mut layout = LayoutManager::new(pane);
+    let mut leaf_panes = Vec::new();
+    let mut launches = Vec::new();
+    build(&mut layout, root, pane, next_id, &mut leaf_panes, &mut launches);
+    let target_focus = leaf_panes
+        .get(focused_pane_index)
+        .copied()
+        .unwrap_or(pane);
+    let _ = layout.focus_pane(target_focus);
+    (layout, launches)
+}
+
 fn display_tab_title(project_name: Option<&str>, request_title: &str) -> String {
     if let Some(name) = project_name.map(str::trim).filter(|s| !s.is_empty()) {
         return name.to_string();
@@ -6224,8 +6737,75 @@ fn find_pane(node: &PaneNode, pane: PaneId) -> Option<&PaneNode> {
 
 #[cfg(test)]
 mod tests {
-    use super::{TabDropZone, display_tab_title, resolve_drop_zone, right_drawer_bounds};
+    use super::{
+        TabDropZone, display_tab_title, resolve_drop_zone, restore_pane_layout,
+        right_drawer_bounds, save_pane_node,
+    };
+    use cm_core::workspace_session::{SavedPaneNode, SavedSplitAxis, SavedTab};
+    use cm_terminal::SplitAxis;
     use gpui::{Bounds, point, px, size};
+
+    #[test]
+    fn pane_layout_snapshot_round_trips_splits_ratios_and_active_tabs() {
+        let saved = SavedPaneNode::Split {
+            axis: SavedSplitAxis::Horizontal,
+            ratio: 0.65,
+            first: Box::new(SavedPaneNode::Leaf {
+                tabs: vec![
+                    SavedTab {
+                        project_id: Some("p1".into()),
+                        cwd: Some("E:/Dev/a".into()),
+                        title: "项目A".into(),
+                        shell_only: false,
+                    },
+                    SavedTab {
+                        project_id: Some("p2".into()),
+                        cwd: Some("E:/Dev/b".into()),
+                        title: "项目B".into(),
+                        shell_only: false,
+                    },
+                ],
+                active_index: 1,
+            }),
+            second: Box::new(SavedPaneNode::Leaf {
+                tabs: vec![SavedTab {
+                    project_id: None,
+                    cwd: Some("E:/Dev/c".into()),
+                    title: "Shell".into(),
+                    shell_only: true,
+                }],
+                active_index: 0,
+            }),
+        };
+        let mut next_id = 10;
+        let (layout, launches) = restore_pane_layout(&saved, 1, &mut next_id);
+        assert_eq!(layout.root().leaf_count(), 2);
+        assert_eq!(launches.len(), 3);
+        let by_tab: std::collections::HashMap<_, _> = launches
+            .iter()
+            .map(|(_, tab, info)| (*tab, info.clone()))
+            .collect();
+        let mut leaf_index = 0;
+        let mut focused_index = 0;
+        let rebuilt = save_pane_node(
+            layout.root(),
+            layout.focused_pane(),
+            &mut leaf_index,
+            &mut focused_index,
+            &mut |tab| by_tab.get(&tab).cloned(),
+        )
+        .unwrap();
+        assert_eq!(rebuilt, saved);
+        assert_eq!(focused_index, 1);
+        assert!(matches!(
+            layout.root(),
+            cm_terminal::PaneNode::Split {
+                axis: SplitAxis::Horizontal,
+                ratio,
+                ..
+            } if (*ratio - 0.65).abs() < 0.001
+        ));
+    }
 
     #[test]
     fn right_drawer_bounds_preserves_center_terminal_space_across_viewports() {

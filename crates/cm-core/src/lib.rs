@@ -10,5 +10,7 @@ pub mod import_v1;
 pub mod model;
 pub mod presets;
 pub mod settings;
+pub mod snippets;
+pub mod workspace_session;
 
 pub use error::{CoreError, Result};

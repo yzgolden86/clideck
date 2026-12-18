@@ -6,6 +6,7 @@ use cm_core::{
         resolve_effective_path,
     },
     settings::{AppPaths, AppSettings},
+    snippets::SnippetStore,
 };
 use cm_pty::external::ExternalTab;
 use std::{
@@ -40,6 +41,7 @@ pub(crate) struct AppState {
     pub database: SharedDatabase,
     pub paths: AppPaths,
     pub settings: AppSettings,
+    pub snippets: SnippetStore,
     pub groups: Vec<Group>,
     pub projects: Vec<Project>,
     pub selected: Option<String>,
@@ -57,11 +59,14 @@ impl AppState {
         settings.sidebar_width = settings.sidebar_width.clamp(220., 420.);
         settings.right_drawer_width = settings.right_drawer_width.clamp(250., 900.);
         settings.right_preview_width = settings.right_preview_width.clamp(320., 1100.);
+        let snippets = SnippetStore::load(paths.snippets_path())
+            .unwrap_or_else(|_| SnippetStore::default_presets());
         let database = Database::open(paths.database_path()).map_err(|e| e.to_string())?;
         let mut state = Self {
             database: Arc::new(Mutex::new(database)),
             paths,
             settings,
+            snippets,
             groups: Vec::new(),
             projects: Vec::new(),
             selected: None,

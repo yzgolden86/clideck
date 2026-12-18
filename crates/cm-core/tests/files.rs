@@ -173,6 +173,7 @@ fn settings_round_trip_all_fields_and_replace_existing_files() {
         sidebar_width: 300.0,
         right_drawer_width: 340.0,
         right_preview_width: 520.0,
+        auto_restore_workspace: true,
         show_git_branch: false,
     };
     settings.save(&path).unwrap();

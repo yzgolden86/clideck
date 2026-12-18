@@ -537,7 +537,10 @@ impl LayoutManager {
         self.focused_pane
     }
     pub fn open_tab(&mut self, tab_id: TabId) -> Result<(), LayoutError> {
-        self.root.open_tab(self.focused_pane, tab_id)
+        self.open_tab_in_pane(self.focused_pane, tab_id)
+    }
+    pub fn open_tab_in_pane(&mut self, pane_id: PaneId, tab_id: TabId) -> Result<(), LayoutError> {
+        self.root.open_tab(pane_id, tab_id)
     }
     pub fn close_tab(&mut self, tab_id: TabId) -> Result<bool, LayoutError> {
         let pane = self.root.find_tab(tab_id).ok_or(LayoutError::TabNotFound(tab_id))?;

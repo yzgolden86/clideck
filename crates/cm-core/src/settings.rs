@@ -49,6 +49,7 @@ pub struct AppSettings {
     pub sidebar_width: f32,
     pub right_drawer_width: f32,
     pub right_preview_width: f32,
+    pub auto_restore_workspace: bool,
     pub show_git_branch: bool,
 }
 
@@ -81,6 +82,7 @@ impl Default for AppSettings {
             sidebar_width: 260.0,
             right_drawer_width: 308.0,
             right_preview_width: 468.0,
+            auto_restore_workspace: false,
             show_git_branch: true,
         }
     }
@@ -402,5 +404,13 @@ impl AppPaths {
 
     pub fn clipboard_dir(&self) -> PathBuf {
         self.data_dir.join("clipboard")
+    }
+
+    pub fn snippets_path(&self) -> PathBuf {
+        self.data_dir.join("snippets.json")
+    }
+
+    pub fn session_path(&self) -> PathBuf {
+        self.data_dir.join("workspace_session.json")
     }
 }

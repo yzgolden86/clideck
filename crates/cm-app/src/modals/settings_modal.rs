@@ -1569,6 +1569,7 @@ impl AppView {
             ("拖拽标签到窗格边缘", "将已有运行中标签拆分为分屏"),
             ("查找当前终端输出", "Ctrl+Shift+F"),
             ("快捷面板（搜索项目与动作）", "Ctrl+P"),
+            ("快捷 Prompt 与指令片段库", "Ctrl+Shift+P"),
             ("新建终端标签 / 关闭标签", "Ctrl+Shift+T / Ctrl+Shift+W"),
             ("左右分屏 / 上下分屏", "Ctrl+Shift+D / Ctrl+Shift+E"),
             ("直达第 1–9 个标签 / 切侧栏", "Ctrl+1..9 / Ctrl+B"),
@@ -1616,6 +1617,22 @@ impl AppView {
                                 cx.notify();
                             }))
                             .child(switch_knob(f.settings.taskbar_flash_on_notify, t)),
+                        false,
+                        t,
+                    ))
+                    .child(settings_row(
+                        "启动时自动恢复上次工作区布局",
+                        "重启 CliDeck 时自动还原上次打开的项目标签与分屏比例",
+                        div()
+                            .id("toggle-auto-restore-workspace")
+                            .cursor_pointer()
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                if let Some(Modal::Settings(form)) = &mut this.modal {
+                                    form.settings.auto_restore_workspace = !form.settings.auto_restore_workspace;
+                                }
+                                cx.notify();
+                            }))
+                            .child(switch_knob(f.settings.auto_restore_workspace, t)),
                         false,
                         t,
                     ))

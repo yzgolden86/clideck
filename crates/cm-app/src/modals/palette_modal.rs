@@ -65,6 +65,7 @@ impl AppView {
             ("@terminal", "新建终端标签", "Ctrl+Shift+T", Icon::Terminal, shell_tint),
             ("@project", "新建项目", "Ctrl+N", Icon::Plus, t.accent),
             ("@group", "新建分组", "Ctrl+Shift+N", Icon::FolderPlus, folder_tint),
+            ("@snippets", "快捷 Prompt 与指令片段库", "Ctrl+Shift+P", Icon::Bookmark, t.accent),
             ("@toggle-theme", toggle_label, "即时切换", toggle_icon, t.accent),
             ("@settings", "打开设置", "Ctrl+,", Icon::Settings, t.muted),
             ("@quit", "退出 CliDeck", "Ctrl+Shift+Q", Icon::X, t.danger),
@@ -277,6 +278,7 @@ impl AppView {
             "@project" => self.open_project(None, None, false, window, cx),
             "@group" => self.open_group(None, None, window, cx),
             "@settings" => self.open_settings(window, cx),
+            "@snippets" => self.open_snippets(window, cx),
             "@toggle-theme" => self.toggle_dark_light(cx),
             "@quit" => self.request_quit(cx),
             id => {
