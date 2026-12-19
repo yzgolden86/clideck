@@ -131,8 +131,18 @@ impl Project {
 
 /// Automatically appends `--add-dir "<dir>"` for AI CLIs that natively support
 /// additional workspace directories (Claude Code, Codex CLI, Antigravity CLI).
+///
+/// For Codex CLI, `--add-dir` requires at least `workspace-write` sandbox permissions;
+/// when no explicit sandbox flag is provided by the user, we automatically add
+/// `--sandbox workspace-write` so Codex accepts the linked directories without error.
 fn append_add_dir_flags(cmd: String, linked_dirs: &[String]) -> String {
-    if linked_dirs.is_empty() {
+    let valid_dirs: Vec<&str> = linked_dirs
+        .iter()
+        .map(String::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .collect();
+    if valid_dirs.is_empty() {
         return cmd;
     }
     let trimmed = cmd.trim();
@@ -150,17 +160,26 @@ fn append_add_dir_flags(cmd: String, linked_dirs: &[String]) -> String {
             None => trimmed,
         }
     };
-    let supports_add_dir = crate::presets::find_preset(head_unquoted)
-        .is_some_and(|p| matches!(p.id, "claude" | "codex" | "agy"));
-    if !supports_add_dir {
+    let Some(preset) = crate::presets::find_preset(head_unquoted) else {
+        return cmd;
+    };
+    if !matches!(preset.id, "claude" | "codex" | "agy" | "codebuddy") {
         return cmd;
     }
     let mut out = cmd;
-    for dir in linked_dirs {
-        let cleaned = dir.trim();
-        if cleaned.is_empty() {
-            continue;
+    if preset.id == "codex" {
+        let has_sandbox_flag = out.split_whitespace().any(|tok| {
+            matches!(
+                tok,
+                "-s" | "--sandbox" | "--full-auto" | "--dangerously-bypass-approvals-and-sandbox"
+            ) || tok.starts_with("--sandbox=")
+                || tok.starts_with("-s=")
+        });
+        if !has_sandbox_flag {
+            out.push_str(" --sandbox workspace-write");
         }
+    }
+    for cleaned in valid_dirs {
         let quoted = if cleaned.contains(' ') || cleaned.contains('\t') {
             format!("\"{}\"", cleaned.replace('"', "\\\""))
         } else {

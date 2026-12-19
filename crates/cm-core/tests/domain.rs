@@ -492,7 +492,24 @@ fn linked_dirs_append_add_dir_for_supported_clis_only() {
     codex.linked_dirs = vec!["E:/Shared".into()];
     assert_eq!(
         codex.build_effective_startup_cmd().as_deref(),
-        Some("codex --no-daemon --add-dir E:/Shared")
+        Some("codex --no-daemon --sandbox workspace-write --add-dir E:/Shared")
+    );
+
+    let mut codex_custom_sandbox = Project::new("CodeDanger", "E:/Dev/app");
+    codex_custom_sandbox.cli_tool = "codex".into();
+    codex_custom_sandbox.cli_args = "--sandbox danger-full-access".into();
+    codex_custom_sandbox.linked_dirs = vec!["E:/Shared".into()];
+    assert_eq!(
+        codex_custom_sandbox.build_effective_startup_cmd().as_deref(),
+        Some("codex --no-daemon --sandbox danger-full-access --add-dir E:/Shared")
+    );
+
+    let mut workbuddy = Project::new("WB", "E:/Dev/app");
+    workbuddy.cli_tool = "codebuddy".into();
+    workbuddy.linked_dirs = vec!["E:/Shared".into()];
+    assert_eq!(
+        workbuddy.build_effective_startup_cmd().as_deref(),
+        Some("codebuddy --add-dir E:/Shared")
     );
 
     let mut opencode = Project::new("Open", "E:/Dev/app");
