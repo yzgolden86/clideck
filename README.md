@@ -4,61 +4,90 @@
   <img src="assets/clideck.svg" width="64" height="64" alt="CliDeck Icon" />
 </p>
 
-**CliDeck** 是一款基于 **Pure Rust + GPUI（DirectX 11 / DirectWrite）+ 原生 Windows ConPTY** 构建的超轻量多项目与多 AI CLI 终端工作台（借鉴 [CLI-Manager](https://github.com/dark-hxx/CLI-Manager) 的核心项目管理、终端美学与智能体运行态体验，彻底重构为原生 Rust 架构）。
+**CliDeck** 是一款基于 **Pure Rust + GPUI（DirectX 11 / DirectWrite）+ 原生 Windows ConPTY** 构建的超轻量、高性能多项目与多 AI CLI 终端工作台（借鉴 [CLI-Manager](https://github.com/dark-hxx/CLI-Manager) 的项目管理理念，彻底以原生 Rust 架构重新打造）。
 
-它剥离了 Electron / WebView2 运行时与臃肿外围功能，专注打磨开发者日常最高频的核心体验：**多级树状项目管理、满屏零卡顿 ConPTY 终端、标签拖拽自由分屏/合并、AI 智能体与子代理实时监测、16 套精选明暗主题 + 12 套 ANSI 终端色板 + 自定义 GPU 壁纸**。
+它零依赖 Electron、零 WebView2、零后台常驻守护进程，专注于 AI 编程与科研工作流中最高频的核心体验：**多级树状项目管理、跨项目关联文件夹、一标签一独立工作区分屏、Herdr 多智能体编排、可调宽「文件｜时间轴」抽屉与原生 Markdown/图片预览、Prompt 片段库、四语即时切换、16 套精选明暗主题 + 12 套 ANSI 终端色板 + 自定义 GPU 壁纸**。
 
-![CliDeck Drag-Split & Subagent Monitor](docs/screenshots/02-drag-split-and-subagents.png)
+![CliDeck Independent Workspace Split](docs/screenshots/v030-split-workspace.png)
 
-## 实测轻量指标（Release `clideck.exe`）
+## 实测轻量指标（`v0.3.1` Release `clideck.exe`）
 
 | 指标 | 实测结果 |
 | --- | --- |
-| Windows 安装包体积 | **5.16 MiB**（Inno Setup 7 原生安装程序 `CliDeck-Setup-x64.exe`，免管理员权限，支持覆盖升级） |
-| 单文件 Release 体积 | **11.19 MiB**（PE32+ AMD64 Windows GUI，无控制台黑框，内嵌多分辨率原生 `.ico`） |
-| 空载常驻内存（Working Set） | **~66 MiB**（单一原生进程，零 WebView2 / 零 Chromium / 零 V8 内存膨胀） |
+| Windows 安装包体积 | **5.79 MB**（Inno Setup 原生安装程序 `CliDeck-Setup-0.3.1-x64.exe`，免管理员权限，支持覆盖升级） |
+| 单文件 Release 体积 | **13.51 MB**（PE32+ AMD64 原生 Windows GUI，无控制台黑框，内嵌高清品牌图标与多语言词库） |
+| 空载常驻内存（Working Set） | **~66 MiB**（单一原生进程，零 WebView2 / 零 Chromium / 零 V8 内存膨胀；关闭抽屉/弹窗即刻释放内存） |
 | 双分屏 AI CLI 实时终端内存 | **~80 MiB**（含 2 个实时 ConPTY 会话与本地 Hook 监听） |
-| 初始终端满屏尺寸验证 | 启动首帧即匹配实际窗格尺寸，无需拖动缩放窗口 |
-| 关闭终端与退出残留进程 | **0**（Windows Job Object `KILL_ON_JOB_CLOSE` 原子托管，退出码 `0`） |
-| 自动化测试 | **132 / 132** 通过，自研 4 个 crate 零 warning |
+| 初始终端满屏尺寸验证 | 启动首帧即按整数像素对齐实际窗格尺寸，中文字体锐利清晰 |
+| 关闭终端与退出残留进程 | **0**（Windows Job Object `KILL_ON_JOB_CLOSE` 原子托管；Herdr 编排模式可按需后台保活） |
+| 自动化测试 | **203 / 203** 全量通过，`-Dwarnings` 零警告 |
+
+---
 
 ## 核心功能
 
-- **树状项目与多级分组管理**：支持无限层级分组、分组默认目录绑定与子项目路径继承、同目录绑定多个 AI CLI（`Claude Code` / `Codex CLI` / `Gemini CLI` / `Antigravity` / `OpenCode` / `Kimi` / `Qwen` / `Pi` / `Copilot` / `Grok` / `DeepSeek` / 自定义命令）、拖拽排序移动、置顶与状态筛选，左下角极简纯图标工具栏（`⌘` / `☀🌙` / `⚙`）。
-- **满屏零卡顿原生 GPU 终端 + 拖拽自由分屏**：
-  - 基于 `alacritty_terminal` + 原生 Windows ConPTY，启动瞬间按实际窗格宽高创建 ConPTY，支持 **10,000 行环形回滚缓冲 + 悬浮回底按钮**、终端内查找（`Ctrl+Shift+F`）、**`Ctrl+Click` 打开 URL 与本地路径**以及**选中文本自动复制**。
-  - 支持**直接拖拽已有运行中的标签**到窗格左/右/上/下边缘即刻分屏（带高亮落点预览），拖到另一窗格中心或标签栏即可合并，也支持标签右键拆分与一键合并窗格。
-- **AI 智能体运行态、子代理与实时内存时间轴（双层零 Daemon 架构）**：
-  - **零配置终端遥测 + 本地 Hook 监听**：自动监听 `127.0.0.1` 临时端口并注入 `CLIDECK_*` 及兼容 `CLI_MANAGER_NOTIFY_*` 环境变量，原生接收 `SubagentStart/Stop`、`PermissionRequest`、`ToolStart`、`Stop` 等事件。
-  - **纯内存实时时间轴**：右侧可折叠侧边栏记录当前会话的提问、工具调用、子代理、待确认与完成节点（上限 200 条，不写盘），支持分类筛选与点击跳转回滚行。
-  - 标签页、左侧项目树与底部状态栏同步展示状态色点及 `⚡ N` 子代理实时徽章，并在智能体运行中关闭窗口时提供防误触确认。
-- **客户端内更新**：启动后后台静默检查 GitHub Releases 新版本，支持在客户端内查看简要更新日志并一键下载安装升级包。
-- **实用交互式底部状态栏 + 自动消失悬浮 Toast**：
-  - 底部状态栏展示当前终端工作目录（点击直达资源管理器）、Git 分支、智能体与子代理实时计数（点击跳转或展开）、实时终端网格行列数（如 `56×37`）、字号缩放（点击重置）与当前主题徽章（点击直达主题设置）。
-  - 保存设置等提示改为右下角悬浮胶囊 Toast，2.2 秒自动淡出，不再占据底部空间。
-- **5 栏导航式设置中心（`Ctrl+,`）· 零手填体验**：
-  - **外观与主题**：16 套精选明暗主题（深色 10 套 + 浅色 6 套，实时预览）与系统字体自动枚举下拉。
-  - **终端与配色**：默认打开方式、Shell/外部终端下拉、**12 套独立 ANSI 16 色终端配色方案**、等宽字体、字号步进器、行高下拉、光标样式（方块/竖线/下划线）及实时彩色预览。
-  - **背景壁纸**：原生 GPU 自定义本地壁纸（PNG/JPG/WebP/GIF），支持窗格内/整区铺满、Cover/Contain 适配、透明度与文字可读性遮罩步进调节及实时预览。
-  - **工作区与智能体**：本地 Hook 监听开关、Git 分支开关、侧边栏宽度预设与快捷键速查。
-  - **备份与关于**：JSON 备份/原子恢复、本地数据目录快捷入口与版本信息。
+### 1. 树状项目管理、CLI 卡片编排与跨项目「关联文件夹」
+- **多级分组与路径继承**：支持无限层级分组、分组默认目录绑定与子项目「继承分组路径」、拖拽排序与移动、置顶与状态筛选（全部 / 运行中 / 置顶）、左下角极简纯图标工具栏（命令面板 `⌘` / 明暗切换 `☀🌙` / Prompt 片段库 / 设置 `⚙`）。
+- **12+ 主流 AI CLI 预设 & 卡片拖拽排序**：内置 `Claude Code`、`Codex CLI`（自动注入 `--no-daemon`）、`Antigravity CLI`、`WorkBuddy Code`、`Hermes`、`OpenCode`、`Kimi`、`Qwen Code`、`Pi`、`Copilot`、`Grok`、`DeepSeek` 及自定义命令；3 列品牌卡片支持**鼠标拖拽自定义排序并持久化**。
+- **跨项目关联文件夹（Linked Folders）**：
+  - 无需重复拷贝参考资料，可在新建/编辑项目、项目右键菜单、右侧「文件」抽屉顶部 `🔗` 随时**添加 / 更换 / 移除**多个关联目录。
+  - **默认零磁盘入侵（方案 A）**：启动 `Claude Code` / `Codex CLI`（自动补齐 `--sandbox workspace-write`）/ `Antigravity CLI` / `WorkBuddy Code` 时自动追加 `--add-dir`，同步注入 `CLIDECK_LINKED_DIRS` 环境变量，并在右侧「文件」抽屉直接浏览、预览与一键 `@` 插入路径。
+  - **可选子目录挂载（`.clideck-links`）**：按需开启后免管理员权限创建 NTFS 目录联接点并自动写入本地私有 `.git/info/exclude`（绝不污染 `.gitignore`），兼容任意不支持 `--add-dir` 的 CLI 工具；解绑绝不删除原目录文件。
 
-## 刻意裁剪的冗余功能
+### 2. 独立工作区标签、自由拖拽分屏与会话持久化
+- **一标签一独立工作区**：每个顶部主标签拥有独立的分屏布局树，切换不同项目时完整占据工作区，多项目与 Herdr 分屏互不串台。
+- **全自由分屏编排与一键还原**：
+  - 拖拽标签或已有分屏的迷你顶栏到任意窗格的上 / 下 / 左 / 右热区即可拆分或重排位置；
+  - 将分屏顶栏拖回顶部主标签栏，或在窗格 `···` 菜单点击 **「拆出为独立标签」 / 「还原全部分屏为独立标签」** 即可恢复为独立标签；
+  - 点击主标签或本地分屏 `×` 弹出**原位轻量二次确认气泡**，防止误关运行中的终端。
+- **工作区会话持久化（v2）**：自动记录并可在欢迎页一键恢复上次打开的全部独立标签、分屏比例、焦点窗格及侧边栏折叠状态，也可在设置中开启启动自动恢复。
 
-为确保低内存与纯净交互，CliDeck **不包含**：会话历史存储/回放、多供应商切换（`cc-switch`）、模型价格与 Token 统计、MCP/Skills 扩展市场、SSH 主机管理、Web/移动端远程服务、桌面宠物、代码编辑器、文件树与后台常驻守护进程。
+### 3. 原生 GPU 终端与精细交互打磨
+- **高性能 ConPTY + 锐利中文字体渲染**：基于 `alacritty_terminal` + 原生 Windows ConPTY，网格字号与单元格宽度自动整数像素对齐，内置 `HarmonyOS Sans` / `Noto Sans SC` / `MiSans` 中文回退链；支持 10,000 行回滚缓冲、终端内查找（`Ctrl+Shift+F`）、`Ctrl+Click` 打开 URL / 本地文件与 `[Image #1]` 预览、中文全角标点 IME 与 `Shift+Enter` 多行软换行。
+- **终端点击定位输入光标**：在当前输入行**左键轻点**即可直接移动光标插入/修改文字（精准识别中文双宽字符，不干扰按住左键框选复制与点击输出区），支持在设置中切换为 `左键点击`（默认）/ `Alt + 左键` / `禁用`。
+- **终端历史指令隔离 & 剪贴板图片直贴**：支持按标签页 / 按项目 / 系统全局隔离 PowerShell / Git Bash 的 `↑` 历史命令；`Ctrl+V` / `Alt+V` 原生粘贴剪贴板图片并自动记录到会话素材。
+
+### 4. 可调宽右侧「文件｜时间轴」抽屉 & 原生预览
+- **项目文件树与会话素材**：按需懒加载当前项目目录与全部关联文件夹，支持悬停复制路径与一键 `@` 插入终端；实时归档粘贴进会话的截图与图片素材，支持原生 `CF_DIB + PNG` 剪贴板图片复制。
+- **纯 Rust 原生 Markdown / 代码 / 图片预览**：无需 WebView2，默认在右侧抽屉边看边聊（独立记忆树宽与预览宽，拖动分隔线自由缩放），支持一键弹出大窗预览及源码/渲染切换。
+- **AI 智能体运行态、子代理监测 & 实时/近期时间轴**：
+  - 自动监听本地临时端口并注入 `CLIDECK_*` / `CLI_MANAGER_NOTIFY_*` Hook 环境变量，结合零配置终端识别，实时展示运行状态、耗时统计与 `⚡ N` 子代理列表，后台完成或待审批时自动高亮 Windows 任务栏。
+  - 时间轴支持纯内存实时节点追踪（点击跳转回滚行并高亮），并可按需读取 Codex / Claude Code 会话尾部 3MB「近期历史」提问。
+
+### 5. Herdr Core 多智能体编排 & Prompt 片段库
+- **Herdr Core 按需集成**：支持项目级开关或右键以 Herdr 编排模式启动，实现关闭标签仅断开视图、后台持续运行与多智能体互通分屏；侧边栏可折叠/调高管理全部活跃 Herdr 会话，并支持客户端内一键热更新 `herdr-core`。
+- **Prompt 片段库（`Ctrl+Shift+P`）**：支持分类筛选、置顶、关键词搜索、一键填入当前终端或**群发同步填入当前可见的全部分屏**。
+
+### 6. 四语即时切换 & 4 栏导航式设置中心（`Ctrl+,`）
+- **多语言零分配切换**：内置 **简体中文 / English / 繁體中文 / 日本語** 静态词库，在设置中心即时生效。
+- **4 栏清晰导航**：
+  - **外观与壁纸**：界面语言、深浅模式、**16 套精选主题**（深色 10 套 + 浅色 6 套，实时预览）、本机清晰字体推荐下拉与自定义 GPU 壁纸实时预览。
+  - **终端设置**：默认打开方式、Shell/外部终端、右键行为、点击定位输入光标、选中自动复制、历史指令隔离、**12 套独立 ANSI 配色**、字体/字号/行高/光标实时预览。
+  - **工作区与智能体**：AI Hook 监听、任务栏提醒、Git 分支显示、自动恢复工作区、侧边栏宽度、防误关策略、Herdr Core 状态与快捷键速查。
+  - **备份与关于**：JSON 原子备份与恢复、本地数据目录快捷打开、GitHub Releases 客户端内一键检查与静默后台下载更新。
+
+---
+
+## 刻意保持轻量的边界
+
+为坚守原生低内存与纯净交互原则，CliDeck **不包含**：完整代码编辑器/LSP、多供应商代理网关（`cc-switch`）、模型账单统计、MCP/Skills 扩展市场、SSH 远程主机管理、Web/移动端服务、桌面宠物与常驻后台守护进程（Herdr Core 仅按需拉起，右侧抽屉与弹窗关闭后立即释放缓存）。
+
+---
 
 ## 构建与自动发布
 
 前置环境：Windows 10/11 + Rust `1.98+`（MSVC 工具链）。
 
 ```powershell
-# 运行全量测试（132 项）
+# 运行全量测试（203 项，-Dwarnings 零警告）
+$env:RUSTFLAGS='-Dwarnings'
 cargo test --workspace
 
 # 构建单文件 Release 版本（输出至 target\release\clideck.exe）
+Remove-Item Env:RUSTFLAGS -ErrorAction SilentlyContinue
 cargo build --release -p cm-app
 
-# 启动 CliDeck（默认数据目录 ~/.clideck，也支持 --data-dir 或 CLIDECK_DATA_DIR 便携模式）
+# 启动 CliDeck（默认数据目录 ~/.clideck，支持 --data-dir 或 CLIDECK_DATA_DIR 便携模式）
 .\target\release\clideck.exe
 ```
 
@@ -66,27 +95,33 @@ cargo build --release -p cm-app
 
 仓库已配置 [release.yml](.github/workflows/release.yml)。发布新版本只需 3 步：
 
-1. 修改根目录 `Cargo.toml` 中 `[workspace.package]` 的 `version`（例如改为 `"0.1.1"`）。
+1. 修改根目录 `Cargo.toml` 中 `[workspace.package]` 的 `version`（例如改为 `"0.3.2"`）。
 2. 提交并推送与版本号一致的 `v*` 标签：
    ```powershell
    git add Cargo.toml Cargo.lock
-   git commit -m "chore: bump version to 0.1.1"
-   git tag -a v0.1.1 -m "CliDeck v0.1.1"
+   git commit -m "release: v0.3.2"
+   git tag -a v0.3.2 -m "CliDeck v0.3.2"
    git push origin main --tags
    ```
-3. GitHub Actions 将自动运行全量测试、编译 `clideck.exe`、使用 Inno Setup 打包 `CliDeck-Setup-0.1.1-x64.exe`、生成 `SHA256SUMS.txt` 并发布到 GitHub Releases；已安装的客户端将自动收到新版本更新提醒。
+3. GitHub Actions 将自动运行全量测试、编译 `clideck.exe`、使用 Inno Setup 打包 `CliDeck-Setup-0.3.2-x64.exe`、生成 `SHA256SUMS.txt` 并发布到 GitHub Releases；已安装的客户端将自动收到新版本更新提醒。
    - 如后续配置了代码签名证书，只需在仓库 Secrets 中添加 `WINDOWS_SIGN_PFX_BASE64` 与 `WINDOWS_SIGN_PASSWORD`，工作流会自动对主程序和安装包进行 Authenticode 签名。
+
+---
 
 ## 界面预览
 
-| 主工作区（纯图标底栏 + 极简状态条） | 标签拖拽分屏 + 子代理实时抽屉 |
+| 居中磨砂欢迎页 & 一键恢复上次工作台 | 独立工作区标签 & 分屏终端 |
 | --- | --- |
-| ![Main Workspace](docs/screenshots/01-main-workspace.png) | ![Subagent Drawer](docs/screenshots/09-subagent-drawer.png) |
+| ![Welcome & Session Restore](docs/screenshots/v030-welcome-and-restore.png) | ![Split Workspace](docs/screenshots/v030-split-workspace.png) |
 
-| 设置中心 · 16 套精选主题 | 设置中心 · 终端与 12 套 ANSI 配色 |
+| 右侧可调宽文件抽屉 & 原生 Markdown 预览 | 跨项目关联文件夹管理 |
 | --- | --- |
-| ![Settings Appearance](docs/screenshots/04-settings-appearance.png) | ![Settings Terminal](docs/screenshots/05-settings-terminal.png) |
+| ![Inline Markdown Preview](docs/screenshots/v030-inline-markdown-preview.png) | ![Linked Folders](docs/screenshots/v030-linked-folders.png) |
 
-| 设置中心 · 自定义 GPU 壁纸 | 实时壁纸叠加 + 自动消失悬浮 Toast |
+| 项目配置（关联文件夹 + 可拖拽 CLI 品牌卡片） | 快捷 Prompt 片段库（支持群发分屏） |
 | --- | --- |
-| ![Settings Wallpaper](docs/screenshots/06-settings-wallpaper.png) | ![Live Wallpaper & Toast](docs/screenshots/08-live-wallpaper-and-toast.png) |
+| ![Project CLI Cards](docs/screenshots/v030-project-cli-cards.png) | ![Prompt Snippets](docs/screenshots/v030-snippets-library.png) |
+
+| 设置中心 · 多语言、16 套精选主题与壁纸预览 | 设置中心 · 终端交互与点击定位光标 |
+| --- | --- |
+| ![Settings Appearance & i18n](docs/screenshots/v030-settings-appearance-i18n.png) | ![Settings Terminal](docs/screenshots/v030-settings-terminal.png) |
