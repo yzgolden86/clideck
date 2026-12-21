@@ -1,17 +1,17 @@
 //! Windows Win32 IME subclass for GPUI 0.2.2.
 //!
 //! Fixes two GPUI 0.2.2 Windows IME limitations without forking GPUI:
-//! 1. `WM_KEYDOWN` with `VK_PROCESSKEY (0xE5)`: GPUI 0.2.2 calls `ImmGetVirtualKey` and
-//!    drops the message without calling `TranslateMessage` when TSF Chinese IMEs return
-//!    `0xE5` or `0` (notably shifted Chinese punctuation like `“`/`”`, `……`, `——`, `《》`).
-//!    Forwarding `VK_PROCESSKEY` straight to `TranslateMessage` restores native Win32 IME
-//!    delivery while leaving normal shortcuts and English keys completely untouched.
-//! 2. `WM_IME_ENDCOMPOSITION` & `WM_UNICHAR`: cleans up any orphaned preedit composition if
-//!    an IME closes without sending `WM_IME_COMPOSITION(0, 0)`, and forwards `WM_UNICHAR`
-//!    code points as UTF-16 `WM_CHAR` messages.
+//! 1. Preserves native TSF/IME processing for `VK_PROCESSKEY` and `VK_PACKET` key pairs,
+//!    including paired Chinese smart quotes that GPUI 0.2.2 otherwise translates twice.
+//! 2. Preserves empty TSF result composition fallbacks, forwards `WM_IME_CHAR` and
+//!    `WM_UNICHAR` as UTF-16 `WM_CHAR`, and clears orphaned preedit state.
 
 #[cfg(target_os = "windows")]
 mod windows_impl {
+    use std::{
+        ffi::c_void,
+        sync::OnceLock,
+    };
     use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 
     const GWLP_WNDPROC: i32 = -4;
@@ -19,12 +19,16 @@ mod windows_impl {
     const WM_ENTERSIZEMOVE: u32 = 0x0231;
     const WM_EXITSIZEMOVE: u32 = 0x0232;
     const WM_KEYDOWN: u32 = 0x0100;
+    const WM_KEYUP: u32 = 0x0101;
     const WM_CHAR: u32 = 0x0102;
+    const WM_SYSKEYDOWN: u32 = 0x0104;
     const WM_UNICHAR: u32 = 0x0109;
     const WM_IME_ENDCOMPOSITION: u32 = 0x010E;
     const WM_IME_COMPOSITION: u32 = 0x010F;
+    const WM_IME_CHAR: u32 = 0x0286;
 
     const VK_PROCESSKEY: usize = 0x00E5;
+    const VK_PACKET: usize = 0x00E7;
     const UNICODE_NOCHAR: usize = 0xFFFF;
     const GCS_COMPSTR: isize = 0x0008;
     const GCS_RESULTSTR: isize = 0x0800;
@@ -33,6 +37,7 @@ mod windows_impl {
     static ORIGINAL_WNDPROC: AtomicIsize = AtomicIsize::new(0);
     static HAS_IME_COMPSTR: AtomicBool = AtomicBool::new(false);
     static WINDOW_SIZING: AtomicBool = AtomicBool::new(false);
+    static IME_LOG_ENABLED: OnceLock<bool> = OnceLock::new();
 
     #[repr(C)]
     struct Point {
@@ -77,6 +82,18 @@ mod windows_impl {
         fn GetCurrentThreadId() -> u32;
     }
 
+    #[link(name = "imm32")]
+    unsafe extern "system" {
+        fn ImmGetContext(hwnd: isize) -> isize;
+        fn ImmGetCompositionStringW(
+            himc: isize,
+            index: u32,
+            buffer: *mut c_void,
+            buffer_len: u32,
+        ) -> i32;
+        fn ImmReleaseContext(hwnd: isize, himc: isize) -> i32;
+    }
+
     unsafe extern "system" fn find_gpui_window_proc(hwnd: isize, lparam: isize) -> i32 {
         unsafe {
             if GetParent(hwnd) != 0 {
@@ -112,12 +129,14 @@ mod windows_impl {
             }
         };
 
-        if is_ime_process_keydown(msg, wparam) {
+        log_ime_message(msg, wparam, lparam);
+
+        if is_ime_process_key_msg(msg, wparam) {
             unsafe {
                 let pos = GetMessagePos();
                 let native_msg = Msg {
                     hwnd,
-                    message: WM_KEYDOWN,
+                    message: msg,
                     wparam,
                     lparam,
                     time: GetMessageTime(),
@@ -127,6 +146,27 @@ mod windows_impl {
                     },
                 };
                 TranslateMessage(&native_msg);
+            }
+            return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
+        }
+
+        if let Some(is_keydown) = classify_packet_key_msg(msg, wparam) {
+            if is_keydown {
+                unsafe {
+                    let pos = GetMessagePos();
+                    let native_msg = Msg {
+                        hwnd,
+                        message: WM_KEYDOWN,
+                        wparam,
+                        lparam,
+                        time: GetMessageTime(),
+                        pt: Point {
+                            x: (pos & 0xFFFF) as i16 as i32,
+                            y: ((pos >> 16) & 0xFFFF) as i16 as i32,
+                        },
+                    };
+                    TranslateMessage(&native_msg);
+                }
             }
             return 0;
         }
@@ -152,6 +192,26 @@ mod windows_impl {
                 } else if (lparam & GCS_COMPSTR) != 0 {
                     HAS_IME_COMPSTR.store(true, Ordering::Relaxed);
                 }
+                if (lparam & GCS_RESULTSTR) != 0 && (lparam & GCS_COMPSTR) == 0 {
+                    let result_byte_len = unsafe {
+                        let himc = ImmGetContext(hwnd);
+                        if himc == 0 {
+                            0
+                        } else {
+                            let result_len = ImmGetCompositionStringW(
+                                himc,
+                                GCS_RESULTSTR as u32,
+                                std::ptr::null_mut(),
+                                0,
+                            );
+                            ImmReleaseContext(hwnd, himc);
+                            result_len
+                        }
+                    };
+                    if should_fallback_empty_result_composition(lparam, result_byte_len) {
+                        return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
+                    }
+                }
                 call_orig(msg, wparam, lparam)
             }
             WM_IME_ENDCOMPOSITION => {
@@ -173,6 +233,10 @@ mod windows_impl {
                 }
                 call_orig(msg, wparam, lparam)
             }
+            WM_IME_CHAR => {
+                let _ = call_orig(WM_CHAR, wparam, lparam);
+                0
+            }
             WM_NCDESTROY => {
                 let res = call_orig(msg, wparam, lparam);
                 if SUBCLASSED_HWND.load(Ordering::Acquire) == hwnd {
@@ -188,6 +252,54 @@ mod windows_impl {
 
     pub(super) fn is_ime_process_keydown(msg: u32, wparam: usize) -> bool {
         msg == WM_KEYDOWN && (wparam & 0xFFFF) == VK_PROCESSKEY
+    }
+
+    pub(super) fn is_ime_process_key_msg(msg: u32, wparam: usize) -> bool {
+        is_ime_process_keydown(msg, wparam)
+            || (matches!(msg, WM_KEYUP | WM_SYSKEYDOWN) && (wparam & 0xFFFF) == VK_PROCESSKEY)
+    }
+
+    pub(super) fn classify_packet_key_msg(msg: u32, wparam: usize) -> Option<bool> {
+        if (wparam & 0xFFFF) != VK_PACKET {
+            return None;
+        }
+        match msg {
+            WM_KEYDOWN => Some(true),
+            WM_KEYUP => Some(false),
+            _ => None,
+        }
+    }
+
+    pub(super) fn should_fallback_empty_result_composition(
+        lparam: isize,
+        result_byte_len: i32,
+    ) -> bool {
+        (lparam & GCS_RESULTSTR) != 0
+            && (lparam & GCS_COMPSTR) == 0
+            && result_byte_len <= 0
+    }
+
+    fn log_ime_message(msg: u32, wparam: usize, lparam: isize) {
+        let enabled = *IME_LOG_ENABLED.get_or_init(|| std::env::var_os("CLIDECK_IME_LOG").is_some());
+        if !enabled
+            || !matches!(
+                msg,
+                WM_KEYDOWN
+                    | WM_KEYUP
+                    | WM_SYSKEYDOWN
+                    | WM_CHAR
+                    | WM_UNICHAR
+                    | 0x010D..=0x010F
+                    | 0x0281..=0x0291
+            )
+        {
+            return;
+        }
+        let path = std::env::temp_dir().join("clideck-ime.log");
+        if let Ok(mut file) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
+            use std::io::Write;
+            let _ = writeln!(file, "msg=0x{msg:04X} wparam=0x{wparam:X} lparam=0x{lparam:X}");
+        }
     }
 
     pub(super) fn window_sizing_after_message(msg: u32) -> Option<bool> {
@@ -255,7 +367,9 @@ pub(crate) fn is_window_sizing() -> bool {
 #[cfg(all(test, target_os = "windows"))]
 mod tests {
     use super::windows_impl::{
-        is_ime_process_keydown, unichar_to_utf16_units, window_sizing_after_message,
+        classify_packet_key_msg, is_ime_process_key_msg, is_ime_process_keydown,
+        should_fallback_empty_result_composition, unichar_to_utf16_units,
+        window_sizing_after_message,
     };
 
     #[test]
@@ -263,6 +377,27 @@ mod tests {
         assert!(is_ime_process_keydown(0x0100, 0x00E5));
         assert!(!is_ime_process_keydown(0x0100, 0x00DE)); // regular VK_OEM_7
         assert!(!is_ime_process_keydown(0x0101, 0x00E5)); // WM_KEYUP
+    }
+
+    #[test]
+    fn vk_processkey_keydown_and_keyup_are_handled_and_vk_packet_avoids_keyup_retranslate() {
+        assert!(is_ime_process_key_msg(0x0100, 0x00E5));
+        assert!(is_ime_process_key_msg(0x0101, 0x00E5));
+        assert!(is_ime_process_key_msg(0x0104, 0x100E5));
+        assert!(!is_ime_process_key_msg(0x0105, 0x00E5));
+        assert_eq!(classify_packet_key_msg(0x0100, 0x00E7), Some(true));
+        assert_eq!(classify_packet_key_msg(0x0101, 0x00E7), Some(false));
+        assert_eq!(classify_packet_key_msg(0x0104, 0x00E7), None);
+        assert_eq!(classify_packet_key_msg(0x0100, 0x0041), None);
+    }
+
+    #[test]
+    fn empty_result_composition_falls_back_to_def_window_proc() {
+        assert!(should_fallback_empty_result_composition(0x0800, 0));
+        assert!(should_fallback_empty_result_composition(0x0800, -1));
+        assert!(!should_fallback_empty_result_composition(0x0800, 2));
+        assert!(!should_fallback_empty_result_composition(0x0008, 0));
+        assert!(!should_fallback_empty_result_composition(0x0808, 0));
     }
 
     #[test]

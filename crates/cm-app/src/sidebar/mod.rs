@@ -4,7 +4,7 @@ use crate::{
     ui::{
         AppView, ContextMenu, OpenPalette,
         components::{ButtonStyle, button, icon_button},
-        icons::{Icon, cli_brand_logo, default_folder_color, icon},
+        icons::{Icon, cli_brand_logo, default_folder_color, icon, tinted_icon},
         theme::{Theme, color},
     },
     workspace::herdr_bridge::{self, HerdrGroupMode},
@@ -465,17 +465,17 @@ impl AppView {
                     } else {
                         Icon::FolderOpen
                     },
-                    12.5,
+                    14.,
                     default_folder_color(t.is_dark),
                 )
                 .into_any_element(),
                 HerdrGroupMode::Agent => {
-                    cli_brand_logo(group.brand_key.as_deref().unwrap_or_default(), 13.5, t)
+                    cli_brand_logo(group.brand_key.as_deref().unwrap_or_default(), 14., t)
                 }
             };
             let mut header = div()
                 .id(gpui::SharedString::from(format!("herdr-group-{group_key}")))
-                .h(px(23.))
+                .h(px(26.))
                 .px(px(5.))
                 .rounded(px(6.))
                 .flex()
@@ -512,18 +512,18 @@ impl AppView {
                         .min_w_0()
                         .overflow_hidden()
                         .whitespace_nowrap()
-                        .text_size(px(11.))
+                        .text_size(px(12.5))
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(t.text)
                         .child(group_title),
                 )
                 .child(
                     div()
-                        .h(px(15.))
+                        .h(px(17.))
                         .px(px(5.))
                         .rounded_full()
                         .bg(t.surface)
-                        .text_size(px(9.))
+                        .text_size(px(10.))
                         .font_family("Cascadia Mono")
                         .text_color(t.muted)
                         .child(group.sessions.len().to_string()),
@@ -549,9 +549,9 @@ impl AppView {
                         &group_specs,
                     );
                     let (row_icon, row_title) = match mode {
-                        HerdrGroupMode::Project => (cli_brand_logo(&short_agent, 14.5, t), agent_title),
+                        HerdrGroupMode::Project => (cli_brand_logo(&short_agent, 16., t), agent_title),
                         HerdrGroupMode::Agent => (
-                            icon(Icon::Folder, 12.5, default_folder_color(t.is_dark))
+                            icon(Icon::Folder, 14., default_folder_color(t.is_dark))
                                 .into_any_element(),
                             project_title,
                         ),
@@ -580,7 +580,7 @@ impl AppView {
                     sessions = sessions.child(
                         div()
                             .id(gpui::SharedString::from(row_id))
-                            .h(px(28.))
+                            .h(px(31.))
                             .pl(px(14.))
                             .pr(px(5.))
                             .rounded(px(7.))
@@ -635,13 +635,13 @@ impl AppView {
                                     .min_w_0()
                                     .overflow_hidden()
                                     .whitespace_nowrap()
-                                    .text_size(px(11.5))
+                                    .text_size(px(13.))
                                     .text_color(if attached { t.text } else { t.text_secondary })
                                     .child(row_title),
                             )
                             .child(
                                 div()
-                                    .h(px(16.))
+                                    .h(px(18.))
                                     .px(px(5.))
                                     .flex_shrink_0()
                                     .rounded_full()
@@ -659,7 +659,7 @@ impl AppView {
                                     .flex()
                                     .items_center()
                                     .font_family("Cascadia Mono")
-                                    .text_size(px(9.))
+                                    .text_size(px(10.))
                                     .text_color(if attached { teal } else { t.muted })
                                     .child(addr),
                             ),
@@ -670,7 +670,7 @@ impl AppView {
 
         let header = div()
             .id("herdr-section-header")
-            .h(px(24.))
+            .h(px(26.))
             .px(px(4.))
             .rounded(px(6.))
             .flex()
@@ -708,14 +708,14 @@ impl AppView {
                     .min_w_0()
                     .overflow_hidden()
                     .whitespace_nowrap()
-                    .text_size(px(11.))
+                    .text_size(px(12.5))
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(t.text_secondary)
                     .child(crate::i18n::tr("Herdr 活跃会话")),
             )
             .child(
                 div()
-                    .h(px(17.))
+                    .h(px(18.))
                     .px(px(6.))
                     .rounded_full()
                     .bg(t.surface)
@@ -723,7 +723,7 @@ impl AppView {
                     .border_color(teal.opacity(0.32))
                     .flex()
                     .items_center()
-                    .text_size(px(9.5))
+                    .text_size(px(10.5))
                     .text_color(teal)
                     .child(count.to_string()),
             )
@@ -922,7 +922,7 @@ impl AppView {
                             .relative()
                             .flex()
                             .items_center()
-                            .h(px(31.))
+                            .h(px(33.))
                             .gap(px(6.))
                             .pl(px(6. + depth as f32 * 14.))
                             .pr(px(8.))
@@ -974,22 +974,35 @@ impl AppView {
                                 11.,
                                 t.muted,
                             ))
-                            .child(icon(
-                                if expanded {
-                                    Icon::FolderOpen
-                                } else {
-                                    Icon::Folder
-                                },
-                                15.,
-                                color(&group.color, default_folder_color(t.is_dark)),
-                            ))
+                            .child(if group.color.trim().is_empty() {
+                                icon(
+                                    if expanded {
+                                        Icon::FolderOpen
+                                    } else {
+                                        Icon::Folder
+                                    },
+                                    16.,
+                                    default_folder_color(t.is_dark),
+                                )
+                            } else {
+                                tinted_icon(
+                                    if expanded {
+                                        Icon::FolderOpen
+                                    } else {
+                                        Icon::Folder
+                                    },
+                                    16.,
+                                    color(&group.color, default_folder_color(t.is_dark)),
+                                )
+                                .into_any_element()
+                            })
                             .child(
                                 div()
                                     .flex_1()
                                     .min_w_0()
                                     .overflow_hidden()
                                     .whitespace_nowrap()
-                                    .text_size(px(12.))
+                                    .text_size(px(13.))
                                     .font_weight(FontWeight::MEDIUM)
                                     .text_color(t.text)
                                     .child(group.name),
@@ -1005,7 +1018,7 @@ impl AppView {
                                     .bg(t.input_bg)
                                     .font_family("Cascadia Mono")
                                     .text_color(t.muted)
-                                    .text_size(px(9.5))
+                                    .text_size(px(10.5))
                                     .child(project_count.to_string()),
                             )
                             .into_any_element(),
@@ -1046,7 +1059,7 @@ impl AppView {
                             .relative()
                             .flex()
                             .items_center()
-                            .h(px(33.))
+                            .h(px(35.))
                             .my(px(1.))
                             .gap(px(8.))
                             .pl(px(18. + depth as f32 * 14.))
@@ -1129,7 +1142,7 @@ impl AppView {
                                 s.tooltip(move |_, cx| cx.new(|_| Tooltip(tip.clone(), t)).into())
                             })
                             .child(indent_guides(depth, t))
-                            .child(cli_brand_logo(&project.cli_tool, 17., t))
+                            .child(cli_brand_logo(&project.cli_tool, 18., t))
                             .when(!project.color.is_empty(), |s| {
                                 s.child(
                                     div()
@@ -1146,7 +1159,7 @@ impl AppView {
                                     .min_w_0()
                                     .overflow_hidden()
                                     .whitespace_nowrap()
-                                    .text_size(px(12.5))
+                                    .text_size(px(13.5))
                                     .when(selected, |s| s.font_weight(FontWeight::MEDIUM))
                                     .text_color(if selected { t.text } else { t.text_secondary })
                                     .child(project.name),
@@ -1164,12 +1177,12 @@ impl AppView {
                                                 .items_center()
                                                 .gap(px(3.))
                                                 .max_w(px(68.))
-                                                .h(px(17.))
+                                                .h(px(18.))
                                                 .px(px(5.))
                                                 .rounded_full()
                                                 .bg(t.green_soft)
                                                 .text_color(t.green)
-                                                .text_size(px(9.5))
+                                                .text_size(px(10.5))
                                                 .child(icon(Icon::GitBranch, 9., t.green))
                                                 .child(
                                                     div()
@@ -1184,7 +1197,7 @@ impl AppView {
                                         let teal: gpui::Hsla = gpui::rgb(0x14b8a6).into();
                                         s.child(
                                             div()
-                                                .h(px(15.))
+                                                .h(px(16.))
                                                 .px(px(4.))
                                                 .rounded_full()
                                                 .bg(teal.opacity(0.14))
@@ -1193,7 +1206,7 @@ impl AppView {
                                                 .flex()
                                                 .items_center()
                                                 .font_family("Cascadia Mono")
-                                                .text_size(px(8.5))
+                                                .text_size(px(9.5))
                                                 .text_color(teal)
                                                 .child("hc"),
                                         )

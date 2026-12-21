@@ -984,6 +984,7 @@ impl Render for AppView {
             .on_action(cx.listener(Self::workspace_zoom_in))
             .on_action(cx.listener(Self::workspace_zoom_out))
             .on_action(cx.listener(Self::workspace_zoom_reset))
+            .on_action(cx.listener(Self::workspace_broadcast_action))
             .on_mouse_move(cx.listener(|this, event: &gpui::MouseMoveEvent, window, cx| {
                 this.drag_workspace_split(event.position, cx);
                 if this.resizing {

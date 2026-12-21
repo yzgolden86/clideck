@@ -13,7 +13,10 @@ mod terminal_view;
 use crate::ui::{
     AppView,
     components::{ButtonStyle, button, icon_button, text_input::TextInput},
-    icons::{Icon, cli_brand_logo, clideck_logo, default_folder_color, icon},
+    icons::{
+        Icon, cli_brand_logo, cli_brand_stack, cli_icon_for, clideck_logo, dedupe_brand_tools,
+        default_folder_color, icon, tinted_icon,
+    },
     theme::{Theme, resolve_terminal_colors},
 };
 use agent_monitor::{
@@ -76,6 +79,7 @@ actions!(
         SplitDown,
         ToggleSidebar,
         FindInTerminal,
+        ToggleBroadcastInput,
         ZoomIn,
         ZoomOut,
         ZoomReset
@@ -94,6 +98,7 @@ pub(crate) fn bind_keys(cx: &mut App) {
         KeyBinding::new("ctrl-shift-d", SplitRight, None),
         KeyBinding::new("ctrl-shift-e", SplitDown, None),
         KeyBinding::new("ctrl-shift-f", FindInTerminal, None),
+        KeyBinding::new("ctrl-shift-i", ToggleBroadcastInput, None),
         KeyBinding::new("ctrl-b", ToggleSidebar, None),
         KeyBinding::new("ctrl-=", ZoomIn, None),
         KeyBinding::new("ctrl--", ZoomOut, None),
@@ -114,6 +119,22 @@ struct TerminalTab {
     _subscription: Subscription,
 }
 
+fn resolve_effective_cli_tool(
+    session_cli_tool: &str,
+    project_cli_tool: Option<&str>,
+    herdr_address: Option<&str>,
+    shell_only: bool,
+) -> String {
+    let session = session_cli_tool.trim();
+    if !session.is_empty() {
+        return session.to_owned();
+    }
+    if shell_only || herdr_address.is_some() {
+        return String::new();
+    }
+    project_cli_tool.map(str::trim).unwrap_or_default().to_owned()
+}
+
 #[derive(Clone, Copy)]
 struct SplitDrag {
     split: SplitId,
@@ -125,7 +146,7 @@ struct SplitDrag {
 struct WorkspaceGroupDrag {
     id: WorkspaceGroupId,
     title: String,
-    cli_tool: String,
+    cli_tools: Vec<String>,
     theme: Theme,
 }
 
@@ -145,7 +166,14 @@ impl gpui::Render for WorkspaceGroupDrag {
             .text_size(px(11.5))
             .font_weight(FontWeight::MEDIUM)
             .text_color(self.theme.text)
-            .child(cli_brand_logo(&self.cli_tool, 15., self.theme))
+            .child(cli_brand_stack(
+                &self.cli_tools,
+                15.,
+                18.,
+                12.,
+                3,
+                self.theme,
+            ))
             .child(self.title.clone())
     }
 }
@@ -397,6 +425,18 @@ pub(crate) struct WorkspaceGroup {
     pub id: WorkspaceGroupId,
     pub layout: LayoutManager,
     pub maximized: Option<PaneId>,
+    pub broadcast_input: bool,
+}
+
+impl WorkspaceGroup {
+    fn visible_active_tabs(&self) -> Vec<TabId> {
+        if let Some(pane) = self.maximized {
+            return self.layout.root().active_tab(pane).into_iter().collect();
+        }
+        let mut panes = Vec::new();
+        collect_visible_pane_tabs(self.layout.root(), &mut panes);
+        panes.into_iter().filter_map(|(_, tab)| tab).collect()
+    }
 }
 
 pub(crate) struct WorkspaceHost {
@@ -427,6 +467,7 @@ pub(crate) struct WorkspaceHost {
     process_memory_bytes: Option<u64>,
     pub find_open: bool,
     find_pending: bool,
+    find_pending_text: Option<String>,
     pub find_input: Option<Entity<TextInput>>,
     _find_sub: Option<Subscription>,
     hook_server: Option<AgentHookServer>,
@@ -474,6 +515,7 @@ impl Default for WorkspaceHost {
             process_memory_bytes: current_process_memory_bytes(),
             find_open: false,
             find_pending: false,
+            find_pending_text: None,
             find_input: None,
             _find_sub: None,
             hook_server: None,
@@ -523,6 +565,30 @@ impl WorkspaceHost {
         group.layout.root().active_tab(group.layout.focused_pane())
     }
 
+    fn reset_single_pane_broadcast(&mut self) {
+        for group in &mut self.workspaces {
+            if group.layout.root().leaf_count() <= 1 {
+                group.broadcast_input = false;
+            }
+        }
+    }
+
+    fn broadcast_targets(&self, source: TabId) -> Vec<TabId> {
+        let Some(group) = self.current_group() else {
+            return Vec::new();
+        };
+        if !group.broadcast_input || group.layout.root().leaf_count() <= 1
+            || self.active() != Some(source)
+        {
+            return Vec::new();
+        }
+        let visible = group.visible_active_tabs();
+        if !visible.contains(&source) {
+            return Vec::new();
+        }
+        visible.into_iter().filter(|tab| *tab != source).collect()
+    }
+
     pub(crate) fn find_tab_group(&self, tab: TabId) -> Option<usize> {
         self.workspaces
             .iter()
@@ -551,6 +617,7 @@ impl WorkspaceHost {
             id,
             layout: LayoutManager::new(pane),
             maximized: None,
+            broadcast_input: false,
         });
         self.active_workspace = index;
         (index, pane)
@@ -586,6 +653,7 @@ impl WorkspaceHost {
         if group.layout.root().tab_count() == 0 {
             self.remove_workspace_group(index);
         }
+        self.reset_single_pane_broadcast();
     }
 
     fn split_active_pane(&mut self, axis: SplitAxis) -> Option<PaneId> {
@@ -649,6 +717,7 @@ impl WorkspaceHost {
             .position(|group| group.id == target_id)
             .unwrap_or(0);
         self.set_maximized(None);
+        self.reset_single_pane_broadcast();
         true
     }
 
@@ -694,9 +763,11 @@ impl WorkspaceHost {
                 id: new_group_id,
                 layout,
                 maximized: None,
+                broadcast_input: false,
             },
         );
         self.active_workspace = insert_at;
+        self.reset_single_pane_broadcast();
         Some(new_group_id)
     }
 
@@ -730,6 +801,7 @@ impl WorkspaceHost {
                     id: new_group_id,
                     layout,
                     maximized: None,
+                    broadcast_input: false,
                 },
             );
             if Some(tab) == focused_tab {
@@ -818,6 +890,7 @@ impl WorkspaceHost {
                 id: WorkspaceGroupId(self.id()),
                 layout,
                 maximized: None,
+                broadcast_input: false,
             });
             launches.extend(group_launches);
         }
@@ -1513,6 +1586,21 @@ impl AppView {
             TerminalEvent::Copied => {
                 this.message(Ok("已复制到剪贴板".into()), cx);
             }
+            TerminalEvent::Zoom(delta) => this.zoom_terminal(Some(f32::from(*delta)), cx),
+            TerminalEvent::FindText(query) => {
+                this.focus_terminal_tab(tab, cx);
+                this.workspace.focus_pending = false;
+                this.workspace.find_pending_text = Some(query.clone());
+                this.workspace.find_pending = true;
+                this.apply_terminal_find(query, cx);
+            }
+            TerminalEvent::BroadcastBytes(bytes) => {
+                for target in this.workspace.broadcast_targets(tab) {
+                    if let Some(entry) = this.workspace.tabs.get(&target) {
+                        entry.view.update(cx, |view, cx| view.write_broadcast_bytes(bytes, cx));
+                    }
+                }
+            }
             TerminalEvent::LinkOpened(msg) => {
                 this.message(Ok(msg.clone()), cx);
             }
@@ -1539,6 +1627,7 @@ impl AppView {
                 "herdr-kill" => this.kill_herdr_tab(tab, cx),
                 "restart" => this.restart_terminal(tab, cx),
                 "reset-terminal" => this.reset_terminal(tab, cx),
+                "broadcast-input" => this.toggle_broadcast_input(cx),
                 "external" => this.external_terminal(tab, cx),
                 "split-right" => this.split_terminal(SplitAxis::Horizontal, cx),
                 "split-down" => this.split_terminal(SplitAxis::Vertical, cx),
@@ -1594,11 +1683,24 @@ impl AppView {
     }
 
     fn sync_active_tab_flags(&mut self, cx: &mut Context<Self>) {
+        self.workspace.reset_single_pane_broadcast();
         let focused_tab = self.workspace.active();
+        let group = self.workspace.current_group();
+        let visible_tabs: HashSet<_> = group
+            .map(WorkspaceGroup::visible_active_tabs)
+            .unwrap_or_default()
+            .into_iter()
+            .collect();
+        let multi_pane = group.is_some_and(|group| group.layout.root().leaf_count() > 1);
+        let broadcast_input = group.is_some_and(|group| group.broadcast_input);
         for (&tab_id, entry) in &self.workspace.tabs {
             let active = Some(tab_id) == focused_tab;
             entry.view.update(cx, |view, _| {
                 view.is_active_tab = active;
+                view.set_broadcast_state(
+                    multi_pane && visible_tabs.contains(&tab_id),
+                    broadcast_input,
+                );
                 if active {
                     view.agent.mark_focused();
                 }
@@ -1792,30 +1894,44 @@ impl AppView {
     }
 
     fn sync_herdr_tab_statuses(&mut self, cx: &mut Context<Self>) -> bool {
-        let by_addr: HashMap<&str, AgentStatus> = self
+        let by_addr: HashMap<&str, (AgentStatus, &str)> = self
             .workspace
             .herdr_terminals
             .iter()
             .map(|t| {
                 (
                     t.address.as_str(),
-                    herdr_bridge::map_herdr_status(&t.state, t.status.as_deref()),
+                    (
+                        herdr_bridge::map_herdr_status(&t.state, t.status.as_deref()),
+                        t.agent.as_str(),
+                    ),
                 )
             })
             .collect();
-        let updates: Vec<(Entity<TerminalView>, AgentStatus)> = self
+        let updates: Vec<(Entity<TerminalView>, AgentStatus, String)> = self
             .workspace
             .tabs
             .values()
             .filter_map(|entry| {
                 let addr = entry.view.read(cx).request.herdr_address.clone()?;
-                let status = by_addr.get(addr.as_str()).copied()?;
-                Some((entry.view.clone(), status))
+                let (status, agent) = by_addr.get(addr.as_str()).copied()?;
+                Some((entry.view.clone(), status, agent.to_owned()))
             })
             .collect();
         let mut changed = false;
-        for (view, status) in updates {
-            changed |= view.update(cx, |v, cx| v.sync_herdr_status(status, cx));
+        for (view, status, agent) in updates {
+            changed |= view.update(cx, |v, cx| {
+                let mut changed = v.sync_herdr_status(status, cx);
+                let live_agent = agent.trim();
+                if !live_agent.is_empty()
+                    && cli_icon_for(live_agent) != Icon::CliShell
+                    && v.request.cli_tool.trim() != live_agent
+                {
+                    v.request.cli_tool = live_agent.to_owned();
+                    changed = true;
+                }
+                changed
+            });
         }
         changed
     }
@@ -2498,6 +2614,34 @@ impl AppView {
         self.restore_terminal_focus(cx);
     }
 
+    fn export_terminal_log(&mut self, tab: TabId, cx: &mut Context<Self>) {
+        if let Some(entry) = self.workspace.tabs.get(&tab) {
+            entry.view.update(cx, |view, cx| view.export_log(cx));
+        }
+    }
+
+    fn toggle_broadcast_input(&mut self, cx: &mut Context<Self>) {
+        let Some(group) = self.workspace.current_group_mut() else {
+            return;
+        };
+        if group.layout.root().leaf_count() <= 1 {
+            group.broadcast_input = false;
+            return;
+        }
+        group.broadcast_input = !group.broadcast_input;
+        let enabled = group.broadcast_input;
+        self.sync_active_tab_flags(cx);
+        self.message(
+            Ok(crate::i18n::tr(if enabled {
+                "已开启多窗格同步输入"
+            } else {
+                "已关闭多窗格同步输入"
+            }).into()),
+            cx,
+        );
+        cx.notify();
+    }
+
     fn external_terminal(&mut self, tab: TabId, cx: &mut Context<Self>) {
         let Some(entry) = self.workspace.tabs.get(&tab) else {
             return;
@@ -2549,12 +2693,9 @@ impl AppView {
         let Some(group) = self.workspace.current_group() else {
             return Vec::new();
         };
-        let mut panes = Vec::new();
-        collect_visible_pane_tabs(group.layout.root(), &mut panes);
-        panes
+        group
+            .visible_active_tabs()
             .into_iter()
-            .filter(|(pane, _)| group.maximized.is_none_or(|maximized| *pane == maximized))
-            .filter_map(|(_, tab)| tab)
             .filter(|tab| self.workspace.tabs.contains_key(tab))
             .collect()
     }
@@ -2577,7 +2718,7 @@ impl AppView {
         for tab in self.visible_terminal_tabs() {
             if let Some(entry) = self.workspace.tabs.get(&tab) {
                 if entry.view.read(cx).running()
-                    && entry.view.update(cx, |view, cx| view.paste_raw_text(text, cx))
+                    && entry.view.update(cx, |view, cx| view.paste_raw_text_without_broadcast(text, cx))
                 {
                     count += 1;
                 }
@@ -3220,6 +3361,16 @@ impl AppView {
             self.zoom_terminal(None, cx);
         }
     }
+    pub fn workspace_broadcast_action(
+        &mut self,
+        _: &ToggleBroadcastInput,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.modal.is_none() {
+            self.toggle_broadcast_input(cx);
+        }
+    }
     pub fn workspace_select_tab_action(
         &mut self,
         action: &SelectTab,
@@ -3256,9 +3407,13 @@ impl AppView {
             self.workspace._find_sub = Some(sub);
         }
         self.workspace.find_open = true;
+        let pending_text = self.workspace.find_pending_text.take();
         if let Some(input) = &self.workspace.find_input {
             input.update(cx, |i, cx| {
                 i.theme = t;
+                if let Some(query) = &pending_text {
+                    i.set(query, cx);
+                }
                 cx.notify();
             });
             window.focus(&input.read(cx).focus);
@@ -3346,6 +3501,8 @@ impl AppView {
                 let pane_header_group = gpui::SharedString::from(format!("pane-header-{}", pane.0));
                 let focused = self.workspace.layout().focused_pane() == pane;
                 let multi_pane = self.workspace.layout().root().leaf_count() > 1;
+                let broadcast_input = multi_pane
+                    && self.workspace.current_group().is_some_and(|group| group.broadcast_input);
                 let active_pane_details = active_tab
                     .and_then(|tab| self.workspace.tabs.get(&tab).map(|entry| (tab, entry)))
                     .map(|(tab, entry)| {
@@ -3357,10 +3514,12 @@ impl AppView {
                                 project.map(|project| project.name.as_str()),
                                 &view.request.title,
                             ),
-                            project
-                                .map(|project| project.cli_tool.clone())
-                                .filter(|cli| !cli.is_empty())
-                                .unwrap_or_else(|| view.request.cli_tool.clone()),
+                            resolve_effective_cli_tool(
+                                &view.request.cli_tool,
+                                project.map(|project| project.cli_tool.as_str()),
+                                view.request.herdr_address.as_deref(),
+                                false,
+                            ),
                             view.running(),
                             view.agent.status,
                             view.request.herdr_address.clone(),
@@ -3511,6 +3670,8 @@ impl AppView {
                         view.right_click_action = settings.right_click_action.clone();
                         view.click_move_cursor = settings.click_move_cursor.clone();
                         view.layout_dragging = layout_dragging;
+                        view.is_active_tab = focused;
+                        view.set_broadcast_state(multi_pane, broadcast_input);
                     });
                 }
 
@@ -3656,6 +3817,38 @@ impl AppView {
                                                     .child(address),
                                             )
                                         })
+                                })
+                                .when(broadcast_input, |header| {
+                                    let amber: Hsla = rgb(0xf59e0b).into();
+                                    header.child(
+                                        div()
+                                            .id(("pane-broadcast-input", pane.0))
+                                            .h(px(17.))
+                                            .px(px(5.))
+                                            .rounded(px(5.))
+                                            .bg(amber.opacity(0.15))
+                                            .border_1()
+                                            .border_color(amber.opacity(0.45))
+                                            .flex_shrink_0()
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(3.))
+                                            .text_size(px(9.5))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(amber)
+                                            .cursor_pointer()
+                                            .hover(|style| style.bg(amber.opacity(0.26)))
+                                            .on_mouse_down(
+                                                MouseButton::Left,
+                                                cx.listener(|_, _, _, cx| cx.stop_propagation()),
+                                            )
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                cx.stop_propagation();
+                                                this.toggle_broadcast_input(cx);
+                                            }))
+                                            .child(icon(Icon::Keyboard, 11., amber))
+                                            .child(crate::i18n::tr("同步输入")),
+                                    )
                                 })
                                 .child(tools),
                         )
@@ -4121,6 +4314,7 @@ impl AppView {
         let group_index = self.workspace.find_pane_group(pane)?;
         let layout = &self.workspace.workspaces[group_index].layout;
         let multi_pane = layout.root().leaf_count() > 1;
+        let broadcast_input = self.workspace.workspaces[group_index].broadcast_input;
         let active_tab = layout.root().active_tab(pane);
         let (is_herdr, active_cwd) = active_tab
             .and_then(|tab| self.workspace.tabs.get(&tab))
@@ -4205,7 +4399,13 @@ impl AppView {
                         .map(|project| project.name.as_str()),
                     &view.request.title,
                 );
-                let cli_tool = view.request.cli_tool.clone();
+                let project = self.state.project(&view.request.project_id);
+                let cli_tool = resolve_effective_cli_tool(
+                    &view.request.cli_tool,
+                    project.map(|project| project.cli_tool.as_str()),
+                    view.request.herdr_address.as_deref(),
+                    false,
+                );
                 items = items.child(
                     button(
                         format!("pane-select-tab-{}", tab.0),
@@ -4274,6 +4474,20 @@ impl AppView {
                     this.reset_terminal(tab, cx);
                 })),
             );
+            items = items.child(
+                menu_row(
+                    "pane-menu-export-log",
+                    Icon::FileText,
+                    t.text_secondary,
+                    "导出终端输出",
+                    None,
+                    false,
+                )
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.workspace.pane_menu = None;
+                    this.export_terminal_log(tab, cx);
+                })),
+            );
         }
 
         items = items.child(
@@ -4336,6 +4550,24 @@ impl AppView {
 
         if multi_pane {
             items = items
+                .child(
+                    menu_row(
+                        "pane-menu-broadcast-input",
+                        Icon::Keyboard,
+                        rgb(0xf59e0b).into(),
+                        if broadcast_input {
+                            "关闭同步输入"
+                        } else {
+                            "同步输入到所有分屏"
+                        },
+                        Some("Ctrl+Shift+I"),
+                        broadcast_input,
+                    )
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.workspace.pane_menu = None;
+                        this.toggle_broadcast_input(cx);
+                    })),
+                )
                 .child(
                     menu_row(
                         "pane-menu-detach-tab",
@@ -6068,14 +6300,17 @@ impl AppView {
                     AgentStatus::Done => 2,
                     _ => 3,
                 };
-                let custom_name = self
-                    .state
-                    .project(&v.request.project_id)
-                    .map(|p| p.name.as_str());
+                let project = self.state.project(&v.request.project_id);
+                let custom_name = project.map(|p| p.name.as_str());
                 Some(AgentSessionRow {
                     tab,
                     title: display_tab_title(custom_name, &v.request.title),
-                    cli_tool: v.request.cli_tool.clone(),
+                    cli_tool: resolve_effective_cli_tool(
+                        &v.request.cli_tool,
+                        project.map(|p| p.cli_tool.as_str()),
+                        v.request.herdr_address.as_deref(),
+                        false,
+                    ),
                     status: v.agent.status,
                     duration: v.agent.duration_label(std::time::Instant::now()),
                     herdr: v.request.herdr_address.clone(),
@@ -6326,6 +6561,33 @@ impl AppView {
             let mut total_subagents = 0usize;
             let mut tooltip_duration = None;
             let mut active_cli_tool = String::new();
+            let mut visible_cli_tools = Vec::new();
+            for (_, active_tab) in &visible_panes {
+                let Some(tab) = active_tab else {
+                    continue;
+                };
+                if let Some(entry) = self.workspace.tabs.get(tab) {
+                    let view = entry.view.read(cx);
+                    let project = self.state.project(&view.request.project_id);
+                    visible_cli_tools.push(resolve_effective_cli_tool(
+                        &view.request.cli_tool,
+                        project.map(|project| project.cli_tool.as_str()),
+                        view.request.herdr_address.as_deref(),
+                        false,
+                    ));
+                } else if let Some(saved) = self.workspace.pending_restore_tabs.get(tab) {
+                    let project = saved
+                        .project_id
+                        .as_deref()
+                        .and_then(|id| self.state.project(id));
+                    visible_cli_tools.push(resolve_effective_cli_tool(
+                        saved.cli_tool.as_deref().unwrap_or_default(),
+                        project.map(|project| project.cli_tool.as_str()),
+                        saved.herdr_address.as_deref(),
+                        saved.shell_only,
+                    ));
+                }
+            }
 
             let mut group_tabs = Vec::new();
             collect_pane_tabs(root, &mut group_tabs);
@@ -6350,9 +6612,12 @@ impl AppView {
                             cwds.push(cwd.clone());
                         }
                         if root.active_tab(group.layout.focused_pane()) == Some(tab) {
-                            active_cli_tool = project
-                                .map(|project| project.cli_tool.clone())
-                                .unwrap_or_default();
+                            active_cli_tool = resolve_effective_cli_tool(
+                                saved.cli_tool.as_deref().unwrap_or_default(),
+                                project.map(|project| project.cli_tool.as_str()),
+                                saved.herdr_address.as_deref(),
+                                saved.shell_only,
+                            );
                         }
                         any_running = true;
                         if aggregate_status_priority(aggregate_status)
@@ -6392,14 +6657,19 @@ impl AppView {
                 }
                 total_subagents += view.agent.active_subagents();
                 if root.active_tab(group.layout.focused_pane()) == Some(tab) {
-                    active_cli_tool = project
-                        .map(|project| project.cli_tool.clone())
-                        .filter(|cli| !cli.is_empty())
-                        .unwrap_or_else(|| view.request.cli_tool.clone());
+                    active_cli_tool = resolve_effective_cli_tool(
+                        &view.request.cli_tool,
+                        project.map(|project| project.cli_tool.as_str()),
+                        view.request.herdr_address.as_deref(),
+                        false,
+                    );
                     if tooltip_duration.is_none() {
                         tooltip_duration = view.agent.duration_label(std::time::Instant::now());
                     }
                 }
+            }
+            if visible_cli_tools.is_empty() {
+                visible_cli_tools.push(active_cli_tool.clone());
             }
             if titles.is_empty() {
                 titles.push("终端".into());
@@ -6426,7 +6696,7 @@ impl AppView {
             let drag_payload = WorkspaceGroupDrag {
                 id: group_id,
                 title: title.clone(),
-                cli_tool: active_cli_tool.clone(),
+                cli_tools: visible_cli_tools.clone(),
                 theme: t,
             };
             let group_name = gpui::SharedString::from(format!("workspace-tab-{}", group_id.0));
@@ -6532,7 +6802,7 @@ impl AppView {
                             .justify_center()
                             .child(div().w(px(6.)).h(px(6.)).rounded_full().bg(status_color)),
                     )
-                    .child(cli_brand_logo(&active_cli_tool, 15., t))
+                    .child(cli_brand_stack(&visible_cli_tools, 15., 18., 12., 3, t))
                     .child(
                         div()
                             .flex_1()
@@ -6662,7 +6932,7 @@ impl AppView {
                 })
                 .child(icon(
                     Icon::Paperclip,
-                    12.5,
+                    15.,
                     if files_open { t.accent } else { sky },
                 ))
                 .child(
@@ -7024,19 +7294,7 @@ impl AppView {
                                 .flex_col()
                                 .items_center()
                                 .gap(px(10.))
-                                .child(
-                                    div()
-                                        .w(px(50.))
-                                        .h(px(50.))
-                                        .rounded(px(14.))
-                                        .bg(t.pane_header)
-                                        .border_1()
-                                        .border_color(t.accent.opacity(0.32))
-                                        .flex()
-                                        .items_center()
-                                        .justify_center()
-                                        .child(clideck_logo(32.)),
-                                )
+                                .child(clideck_logo(56.))
                                 .child(
                                     div()
                                         .text_size(px(20.))
@@ -7066,7 +7324,7 @@ impl AppView {
                                         .gap(px(6.))
                                         .rounded(px(9.))
                                         .font_weight(FontWeight::SEMIBOLD)
-                                        .child(icon(Icon::Play, 13., t.accent_fg))
+                                        .child(tinted_icon(Icon::Play, 13., t.accent_fg))
                                         .child(crate::i18n::tr("打开终端"))
                                         .on_click(cx.listener(|this, _, _, cx| this.new_terminal(cx))),
                                 )
@@ -7299,17 +7557,51 @@ impl AppView {
         };
 
         let mut running_agents = 0usize;
+        let mut running_agent_tool_values = Vec::new();
         let mut attention_tab: Option<TabId> = None;
         let mut attention_count = 0usize;
         let mut total_subagents = 0usize;
         let mut subagent_tab: Option<TabId> = None;
-        for (&tab_id, entry) in &self.workspace.tabs {
+        let mut ordered_tabs = Vec::new();
+        let mut ordered_tab_ids = HashSet::new();
+        for group in &self.workspace.workspaces {
+            let mut group_tabs = Vec::new();
+            collect_pane_tabs(group.layout.root(), &mut group_tabs);
+            for tab_id in group_tabs {
+                if ordered_tab_ids.insert(tab_id) {
+                    ordered_tabs.push(tab_id);
+                }
+            }
+        }
+        let mut remaining_tabs: Vec<_> = self
+            .workspace
+            .tabs
+            .keys()
+            .copied()
+            .filter(|tab_id| !ordered_tab_ids.contains(tab_id))
+            .collect();
+        remaining_tabs.sort_by_key(|tab_id| tab_id.0);
+        ordered_tabs.extend(remaining_tabs);
+
+        for tab_id in ordered_tabs {
+            let Some(entry) = self.workspace.tabs.get(&tab_id) else {
+                continue;
+            };
             let view = entry.view.read(cx);
             if !view.running() {
                 continue;
             }
             match view.agent.status {
-                AgentStatus::Running => running_agents += 1,
+                AgentStatus::Running => {
+                    running_agents += 1;
+                    let project = self.state.project(&view.request.project_id);
+                    running_agent_tool_values.push(resolve_effective_cli_tool(
+                        &view.request.cli_tool,
+                        project.map(|project| project.cli_tool.as_str()),
+                        view.request.herdr_address.as_deref(),
+                        false,
+                    ));
+                }
                 AgentStatus::Attention => {
                     attention_count += 1;
                     attention_tab.get_or_insert(tab_id);
@@ -7322,6 +7614,8 @@ impl AppView {
                 subagent_tab.get_or_insert(tab_id);
             }
         }
+        let running_agent_tools =
+            dedupe_brand_tools(running_agent_tool_values.iter().map(String::as_str));
 
         let purple: Hsla = if t.is_dark {
             rgb(0x8b7cf6).into()
@@ -7628,6 +7922,14 @@ impl AppView {
                                                     .rounded_full()
                                                     .bg(purple),
                                             )
+                                            .child(cli_brand_stack(
+                                                &running_agent_tools,
+                                                13.,
+                                                17.,
+                                                11.,
+                                                4,
+                                                t,
+                                            ))
                                             .child(
                                                 div()
                                                     .font_family("Cascadia Mono")
@@ -8303,8 +8605,8 @@ fn find_pane(node: &PaneNode, pane: PaneId) -> Option<&PaneNode> {
 mod tests {
     use super::{
         HerdrRestoreAction, TabDropZone, WorkspaceHost, collect_pane_tabs, display_tab_title,
-        resolve_drop_zone, resolve_herdr_restore_action, restore_pane_layout, right_drawer_bounds,
-        save_pane_node,
+        resolve_drop_zone, resolve_effective_cli_tool, resolve_herdr_restore_action,
+        restore_pane_layout, right_drawer_bounds, save_pane_node,
     };
     use super::herdr_bridge::HerdrTerminalInfo;
     use cm_core::workspace_session::{
@@ -8366,6 +8668,36 @@ mod tests {
     }
 
     #[test]
+    fn broadcast_targets_stay_in_visible_active_splits_and_reset_after_collapse() {
+        let mut host = WorkspaceHost::default();
+        let (_, first_pane, first_tab) = add_workspace(&mut host);
+        let hidden_tab = TabId(host.id());
+        host.layout_mut().open_tab_in_pane(first_pane, hidden_tab).unwrap();
+        host.layout_mut().activate_tab(first_tab).unwrap();
+        let second_pane = host.split_active_pane(SplitAxis::Horizontal).unwrap();
+        let second_tab = TabId(host.id());
+        host.layout_mut().open_tab_in_pane(second_pane, second_tab).unwrap();
+        host.current_group_mut().unwrap().broadcast_input = true;
+        assert_eq!(host.broadcast_targets(second_tab), [first_tab]);
+        assert!(host.broadcast_targets(first_tab).is_empty());
+        assert!(host.broadcast_targets(hidden_tab).is_empty());
+
+        let (_, _, other_workspace_tab) = add_workspace(&mut host);
+        assert!(host.broadcast_targets(second_tab).is_empty());
+        assert!(host.broadcast_targets(other_workspace_tab).is_empty());
+        host.active_workspace = 0;
+        assert_eq!(host.broadcast_targets(second_tab), [first_tab]);
+
+        host.set_maximized(Some(second_pane));
+        assert!(host.broadcast_targets(second_tab).is_empty());
+        host.set_maximized(None);
+        host.close_layout_tab(second_tab);
+        assert_eq!(host.layout().root().leaf_count(), 1);
+        assert!(!host.current_group().unwrap().broadcast_input);
+        assert!(host.broadcast_targets(first_tab).is_empty());
+    }
+
+    #[test]
     fn live_herdr_restore_prefers_address_when_project_and_address_are_saved() {
         let saved = SavedTab {
             project_id: Some("agy-project".into()),
@@ -8394,6 +8726,26 @@ mod tests {
                 project_id: "agy-project".into(),
                 title: "agy-project".into(),
             }
+        );
+    }
+
+    #[test]
+    fn resolve_effective_cli_tool_prefers_session_agent_over_project_default() {
+        assert_eq!(
+            resolve_effective_cli_tool(" codex ", Some("agy"), None, false),
+            "codex"
+        );
+        assert_eq!(
+            resolve_effective_cli_tool("", Some("agy"), Some("t1x"), false),
+            ""
+        );
+        assert_eq!(
+            resolve_effective_cli_tool("", Some("agy"), None, true),
+            ""
+        );
+        assert_eq!(
+            resolve_effective_cli_tool("", Some(" agy "), None, false),
+            "agy"
         );
     }
 

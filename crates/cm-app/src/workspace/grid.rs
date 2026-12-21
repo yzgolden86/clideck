@@ -147,6 +147,14 @@ pub(super) fn encode_key_with_context(
     }
     let mut bytes = match key {
         "tab" if m.shift => b"\x1b[Z".to_vec(), "tab" => vec![b'\t'],
+        "backspace" if m.control && !m.alt => vec![if ctx.win32_powershell
+            && !ctx.alternate_screen
+            && !ctx.bracketed_paste
+        {
+            0x08
+        } else {
+            0x17
+        }],
         "backspace" => vec![if m.control { 8 } else { 127 }], "escape" => vec![27],
         "space" if m.control => vec![0],
         _ if m.control && key.len() == 1 && key.as_bytes()[0].is_ascii_alphabetic() => vec![key.as_bytes()[0].to_ascii_uppercase() - b'@'],
@@ -259,6 +267,52 @@ mod tests {
         // Herdr / POSIX shells: Shift+Enter is ESC+CR, Ctrl+Enter submits CR.
         assert_eq!(encode_key_with_context("enter", shift, herdr).unwrap(), b"\x1b\r");
         assert_eq!(encode_key_with_context("enter", ctrl, herdr).unwrap(), b"\r");
+    }
+
+    #[test]
+    fn ctrl_backspace_encodes_bs_for_native_powershell_and_ctrl_w_for_tui_and_bash() {
+        let ctrl_backspace = KeyModifiers {
+            control: true,
+            ..Default::default()
+        };
+        let native_powershell = KeyEncodingContext {
+            win32_powershell: true,
+            ..Default::default()
+        };
+        let bash = KeyEncodingContext::default();
+        let tui = KeyEncodingContext {
+            alternate_screen: true,
+            win32_powershell: true,
+            ..Default::default()
+        };
+
+        assert_eq!(
+            encode_key_with_context("backspace", ctrl_backspace, native_powershell),
+            Some(vec![0x08])
+        );
+        assert_eq!(
+            encode_key_with_context("backspace", ctrl_backspace, bash),
+            Some(vec![0x17])
+        );
+        assert_eq!(
+            encode_key_with_context("backspace", ctrl_backspace, tui),
+            Some(vec![0x17])
+        );
+        assert_eq!(
+            encode_key_with_context("backspace", KeyModifiers::default(), bash),
+            Some(vec![127])
+        );
+        assert_eq!(
+            encode_key_with_context(
+                "backspace",
+                KeyModifiers {
+                    alt: true,
+                    ..Default::default()
+                },
+                bash,
+            ),
+            Some(b"\x1b\x7f".to_vec())
+        );
     }
 
     #[test]

@@ -230,6 +230,32 @@ fn lookup(locale: Locale, zh: &str) -> Option<&'static str> {
         "已重置终端状态" => ("Terminal state reset", "已重設終端機狀態", "ターミナル状態をリセットしました"),
         "重新启动" => ("Restart", "重新啟動", "再起動"),
         "清屏" => ("Clear Screen", "清除畫面", "画面をクリア"),
+        "查找选中内容" => ("Find Selected Text", "尋找選取內容", "選択したテキストを検索"),
+        "导出终端输出" => ("Export Terminal Output", "匯出終端機輸出", "ターミナル出力をエクスポート"),
+        "同步输入" => ("Broadcast Input", "同步輸入", "入力を同期"),
+        "同步输入到所有分屏" => (
+            "Broadcast Input to All Splits",
+            "同步輸入至所有分割窗格",
+            "すべての分割ペインに入力を同期",
+        ),
+        "关闭同步输入" => ("Turn Off Broadcast Input", "關閉同步輸入", "入力の同期をオフ"),
+        "已开启多窗格同步输入" => (
+            "Split pane broadcast input enabled",
+            "已開啟多窗格同步輸入",
+            "分割ペインへの入力同期を有効にしました",
+        ),
+        "已关闭多窗格同步输入" => (
+            "Split pane broadcast input disabled",
+            "已關閉多窗格同步輸入",
+            "分割ペインへの入力同期を無効にしました",
+        ),
+        "已导出终端日志：{filename}（路径已复制）" => (
+            "Terminal log exported: {filename} (path copied)",
+            "已匯出終端機記錄：{filename}（路徑已複製）",
+            "ターミナルログをエクスポートしました：{filename}（パスをコピー済み）",
+        ),
+        "终端会话不可用" => ("Terminal session is unavailable", "終端機工作階段無法使用", "ターミナルセッションを利用できません"),
+        "无法创建终端日志文件" => ("Could not create the terminal log file", "無法建立終端機記錄檔", "ターミナルログファイルを作成できませんでした"),
         "复制工作目录" => ("Copy Working Directory", "複製工作目錄", "作業ディレクトリをコピー"),
         "查找输出 (Ctrl+Shift+F)" => ("Find in Terminal (Ctrl+Shift+F)", "尋找輸出 (Ctrl+Shift+F)", "出力を検索 (Ctrl+Shift+F)"),
         "当前终端操作…" => ("Terminal Actions…", "目前終端機操作…", "ターミナル操作…"),
@@ -846,6 +872,33 @@ mod tests {
             assert_eq!(tr("重置终端状态"), reset);
         }
         set_locale("zh-CN");
+    }
+
+    #[test]
+    fn terminal_operation_strings_cover_all_locales() {
+        let labels = [
+            "查找选中内容",
+            "导出终端输出",
+            "同步输入",
+            "同步输入到所有分屏",
+            "关闭同步输入",
+            "已开启多窗格同步输入",
+            "已关闭多窗格同步输入",
+            "清屏",
+            "已导出终端日志：{filename}（路径已复制）",
+            "终端会话不可用",
+            "无法创建终端日志文件",
+        ];
+        for locale in [Locale::En, Locale::ZhTw, Locale::Ja] {
+            for label in labels {
+                let translated = lookup(locale, label)
+                    .unwrap_or_else(|| panic!("missing {locale:?} translation for {label}"));
+                assert!(!translated.is_empty());
+                assert_ne!(translated, label, "{locale:?}: {label}");
+            }
+            let exported = lookup(locale, "已导出终端日志：{filename}（路径已复制）").unwrap();
+            assert!(exported.contains("{filename}"));
+        }
     }
 
     #[test]

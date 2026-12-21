@@ -82,7 +82,7 @@ impl AppView {
                             .items_center()
                             .gap(px(7.))
                             .window_control_area(WindowControlArea::Drag)
-                            .child(clideck_logo(19.))
+                            .child(clideck_logo(20.))
                             .child(
                                 div()
                                     .text_size(px(12.5))

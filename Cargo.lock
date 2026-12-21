@@ -726,7 +726,7 @@ dependencies = [
 
 [[package]]
 name = "cm-app"
-version = "0.3.4"
+version = "0.3.5"
 dependencies = [
  "async-channel 2.5.0",
  "cm-core",
@@ -742,7 +742,7 @@ dependencies = [
 
 [[package]]
 name = "cm-core"
-version = "0.3.4"
+version = "0.3.5"
 dependencies = [
  "chrono",
  "dirs 6.0.0",
@@ -756,14 +756,14 @@ dependencies = [
 
 [[package]]
 name = "cm-pty"
-version = "0.3.4"
+version = "0.3.5"
 dependencies = [
  "windows-sys 0.61.2",
 ]
 
 [[package]]
 name = "cm-terminal"
-version = "0.3.4"
+version = "0.3.5"
 dependencies = [
  "alacritty_terminal",
  "cm-pty",

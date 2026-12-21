@@ -26,6 +26,8 @@ use gpui::{
 };
 use std::{
     fs,
+    hash::{DefaultHasher, Hash, Hasher},
+    io::Write,
     ops::Range,
     path::{Path, PathBuf},
     sync::{
@@ -43,6 +45,9 @@ pub(super) enum TerminalEvent {
     Copied,
     LinkOpened(String),
     PreviewFile { path: PathBuf, session_seq: Option<usize> },
+    FindText(String),
+    BroadcastBytes(Vec<u8>),
+    Zoom(i8),
     Notice(Result<String, String>),
     Command(&'static str),
 }
@@ -66,6 +71,45 @@ fn current_time_label() -> String {
     format!("{:02}:{:02}", minutes / 60, minutes % 60)
 }
 
+fn log_timestamp() -> String {
+    let unix_seconds = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    log_timestamp_from_unix_seconds(unix_seconds)
+}
+
+fn log_timestamp_from_unix_seconds(unix_seconds: u64) -> String {
+    let days = (unix_seconds / 86_400) as i64;
+    let day_seconds = unix_seconds % 86_400;
+    let shifted_days = days + 719_468;
+    let era = if shifted_days >= 0 {
+        shifted_days
+    } else {
+        shifted_days - 146_096
+    } / 146_097;
+    let day_of_era = shifted_days - era * 146_097;
+    let year_of_era = (day_of_era - day_of_era / 1_460 + day_of_era / 36_524
+        - day_of_era / 146_096)
+        / 365;
+    let mut year = year_of_era + era * 400;
+    let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
+    let month_prime = (5 * day_of_year + 2) / 153;
+    let day = day_of_year - (153 * month_prime + 2) / 5 + 1;
+    let month = month_prime + if month_prime < 10 { 3 } else { -9 };
+    year += i64::from(month <= 2);
+    format!(
+        "{year:04}{month:02}{day:02}-{:02}{:02}{:02}",
+        day_seconds / 3_600,
+        day_seconds / 60 % 60,
+        day_seconds % 60
+    )
+}
+
+fn selection_find_query(text: &str) -> Option<String> {
+    text.lines().map(str::trim).find(|line| !line.is_empty()).map(str::to_owned)
+}
+
 #[derive(Clone, Debug, PartialEq, gpui::Action)]
 #[action(namespace = terminal, no_json)]
 struct SendKey {
@@ -74,7 +118,7 @@ struct SendKey {
     alt: bool,
     shift: bool,
 }
-actions!(terminal, [Copy, Paste]);
+actions!(terminal, [Copy, Paste, SelectAll, ClearScrollback]);
 
 pub(super) fn bind_keys(cx: &mut App) {
     let mut bindings = Vec::new();
@@ -166,6 +210,12 @@ pub(super) fn bind_keys(cx: &mut App) {
     bindings.push(KeyBinding::new("ctrl-shift-c", Copy, Some("Terminal")));
     bindings.push(KeyBinding::new("ctrl-insert", Copy, Some("Terminal")));
     bindings.push(KeyBinding::new("ctrl-shift-v", Paste, Some("Terminal")));
+    bindings.push(KeyBinding::new("ctrl-shift-a", SelectAll, Some("Terminal")));
+    bindings.push(KeyBinding::new(
+        "ctrl-shift-k",
+        ClearScrollback,
+        Some("Terminal"),
+    ));
     bindings.push(KeyBinding::new("shift-insert", Paste, Some("Terminal")));
     cx.bind_keys(bindings);
 }
@@ -199,6 +249,40 @@ impl Composition {
     }
 }
 
+struct ResizeHold {
+    snapshot: Arc<RenderSnapshot>,
+    snapshot_generation: u64,
+    held_non_empty: usize,
+    deadline: Instant,
+    entered_blank: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ShapedFrameKey {
+    snapshot_ptr: usize,
+    snapshot_generation: u64,
+    font_family: String,
+    font_size_bits: u32,
+    cell_w_bits: u32,
+    palette_hash: u64,
+    composition_text: String,
+    composition_text_color: Hsla,
+    composition_underline_color: Hsla,
+}
+
+struct CachedShapedFrame {
+    key: ShapedFrameKey,
+    rows: Vec<Vec<(usize, gpui::ShapedLine)>>,
+    composition: Option<gpui::ShapedLine>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ResizeHoldAction {
+    HoldFrozen,
+    PassThroughKeepArmed,
+    Release,
+}
+
 pub(super) struct TerminalView {
     pub focus: FocusHandle,
     pub request: OpenEmbeddedTerminal,
@@ -217,6 +301,8 @@ pub(super) struct TerminalView {
     pub right_click_action: String,
     pub click_move_cursor: String,
     pub layout_dragging: bool,
+    broadcast_available: bool,
+    broadcast_active: bool,
     clipboard_dir: PathBuf,
     pub agent: TabAgentTelemetry,
     pub is_active_tab: bool,
@@ -236,9 +322,11 @@ pub(super) struct TerminalView {
     resize_seq: u64,
     was_layout_dragging: bool,
     cached_snapshot: Option<(u64, Arc<RenderSnapshot>)>,
-    resize_hold: Option<(Arc<RenderSnapshot>, usize, Instant)>,
+    resize_hold: Option<ResizeHold>,
+    shaped_frame_cache: Option<CachedShapedFrame>,
     display_offset: usize,
     selecting: Option<(i32, usize)>,
+    selection_anchor: Option<(i32, usize)>,
     pending_click_cursor: Option<(i32, usize)>,
     menu: Option<Point<Pixels>>,
     wheel_remainder: f32,
@@ -250,24 +338,42 @@ impl EventEmitter<TerminalEvent> for TerminalView {}
 
 impl TerminalView {
     pub(crate) fn paste_raw_text(&mut self, text: &str, cx: &mut Context<Self>) -> bool {
+        self.paste_raw_text_with_broadcast(text, true, cx)
+    }
+
+    pub(crate) fn paste_raw_text_without_broadcast(
+        &mut self,
+        text: &str,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        self.paste_raw_text_with_broadcast(text, false, cx)
+    }
+
+    fn paste_raw_text_with_broadcast(
+        &mut self,
+        text: &str,
+        broadcast: bool,
+        cx: &mut Context<Self>,
+    ) -> bool {
         if text.is_empty() {
             return false;
         }
         let Some(session) = &self.session else {
             return false;
         };
-        let _ = session.clear_selection();
-        let _ = session.scroll_to_bottom();
-        let inserted = match session.paste_text(text) {
-            Ok(()) => true,
+        let payload = match session.prepare_paste_text(text) {
+            Ok(payload) => payload,
             Err(error) => {
                 self.error = Some(error.clone());
                 cx.emit(TerminalEvent::Notice(Err(error)));
-                false
+                return false;
             }
         };
-        cx.notify();
-        inserted
+        if broadcast {
+            self.write(payload.as_bytes(), cx)
+        } else {
+            self.write_local(payload.as_bytes(), cx)
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -333,6 +439,8 @@ impl TerminalView {
                         session.set_theme_colors(this.term_colors.fg_rgb, this.term_colors.bg_rgb);
                         this.pending_resize = None;
                         this.synced_size = None;
+                        this.cached_snapshot = None;
+                        this.shaped_frame_cache = None;
                         this.state = session.state();
                         this.title = session.title();
                         this.session = Some(session);
@@ -409,6 +517,8 @@ impl TerminalView {
             right_click_action,
             click_move_cursor,
             layout_dragging: false,
+            broadcast_available: false,
+            broadcast_active: false,
             clipboard_dir,
             agent: TabAgentTelemetry::default(),
             is_active_tab: true,
@@ -434,8 +544,10 @@ impl TerminalView {
             was_layout_dragging: false,
             cached_snapshot: None,
             resize_hold: None,
+            shaped_frame_cache: None,
             display_offset: 0,
             selecting: None,
+            selection_anchor: None,
             pending_click_cursor: None,
             menu: None,
             wheel_remainder: 0.,
@@ -614,6 +726,120 @@ impl TerminalView {
             self.display_offset = 0;
             cx.notify();
         }
+    }
+
+    pub fn set_broadcast_state(&mut self, available: bool, active: bool) {
+        self.broadcast_available = available;
+        self.broadcast_active = available && active;
+    }
+
+    pub fn write_broadcast_bytes(&mut self, bytes: &[u8], cx: &mut Context<Self>) {
+        self.write_local(bytes, cx);
+    }
+
+    fn write_local(&mut self, bytes: &[u8], cx: &mut Context<Self>) -> bool {
+        self.resize_hold = None;
+        let mut written = false;
+        if let Some(session) = &self.session {
+            let _ = session.scroll_to_bottom();
+            let _ = session.clear_selection();
+            match session.write_bytes(bytes) {
+                Ok(()) => written = true,
+                Err(error) => self.error = Some(error),
+            }
+        }
+        cx.notify();
+        written
+    }
+
+    fn select_all(&mut self, cx: &mut Context<Self>) {
+        let Some(session) = &self.session else {
+            return;
+        };
+        if session.select_all().is_ok() && self.copy_on_select && self.copy(cx) {
+            cx.emit(TerminalEvent::Copied);
+        }
+        cx.notify();
+    }
+
+    fn clear_scrollback(&mut self, cx: &mut Context<Self>) {
+        if let Some(session) = &self.session {
+            let _ = session.clear_screen();
+            self.display_offset = 0;
+            self.selection_anchor = None;
+            self.selecting = None;
+            self.pending_click_cursor = None;
+        }
+        cx.notify();
+    }
+
+    pub fn export_log(&mut self, cx: &mut Context<Self>) {
+        let Some(session) = &self.session else {
+            cx.emit(TerminalEvent::Notice(Err(crate::i18n::tr("终端会话不可用").into())));
+            return;
+        };
+        let text = match session.dump_all_text() {
+            Ok(text) => text,
+            Err(error) => {
+                cx.emit(TerminalEvent::Notice(Err(error)));
+                return;
+            }
+        };
+        let directory = self
+            .request
+            .spec
+            .cwd
+            .as_deref()
+            .filter(|cwd| cwd.is_dir())
+            .map(Path::to_path_buf)
+            .unwrap_or_else(std::env::temp_dir);
+        let timestamp = log_timestamp();
+        let base_name = format!("clideck-log-{timestamp}.txt");
+        let mut saved_path = None;
+        let mut write_error = None;
+        for suffix in 0..1000 {
+            let file_name = if suffix == 0 {
+                base_name.clone()
+            } else {
+                format!("clideck-log-{timestamp}-{suffix}.txt")
+            };
+            let candidate = directory.join(&file_name);
+            match fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&candidate)
+            {
+                Ok(mut file) => match file.write_all(text.as_bytes()) {
+                    Ok(()) => {
+                        saved_path = Some(candidate);
+                        break;
+                    }
+                    Err(error) => {
+                        let _ = fs::remove_file(&candidate);
+                        write_error = Some(error.to_string());
+                        break;
+                    }
+                },
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(error) => {
+                    write_error = Some(error.to_string());
+                    break;
+                }
+            }
+        }
+        let Some(path) = saved_path else {
+            cx.emit(TerminalEvent::Notice(Err(write_error.unwrap_or_else(|| {
+                crate::i18n::tr("无法创建终端日志文件").into()
+            }))));
+            return;
+        };
+        let path_text = path.to_string_lossy().into_owned();
+        let filename = path.file_name().unwrap_or_default().to_string_lossy();
+        cx.write_to_clipboard(ClipboardItem::new_string(path_text));
+        cx.emit(TerminalEvent::Notice(Ok(
+            crate::i18n::tr("已导出终端日志：{filename}（路径已复制）")
+                .replace("{filename}", &filename),
+        )));
     }
 
     /// Move shell/CLI input cursor horizontally to the clicked column on the active cursor line
@@ -797,6 +1023,7 @@ impl TerminalView {
         self.cancelled.store(true, Ordering::Release);
         self.resize_hold = None;
         self.cached_snapshot = None;
+        self.shaped_frame_cache = None;
         if let Some(session) = &self.session {
             session.resize_handle().next_seq();
         }
@@ -845,17 +1072,23 @@ impl TerminalView {
         if let Some(snapshot) = pre_snapshot {
             let non_empty_rows = count_non_empty_rows(&snapshot);
             if non_empty_rows >= 3 {
-                let deadline = Instant::now() + Duration::from_millis(900);
-                self.resize_hold = Some((Arc::clone(&snapshot), non_empty_rows, deadline));
+                let deadline = Instant::now() + Duration::from_millis(1600);
+                self.resize_hold = Some(ResizeHold {
+                    snapshot: Arc::clone(&snapshot),
+                    snapshot_generation: generation,
+                    held_non_empty: non_empty_rows,
+                    deadline,
+                    entered_blank: false,
+                });
                 cx.spawn(async move |this, cx| {
                     cx.background_executor()
-                        .timer(Duration::from_millis(920))
+                        .timer(Duration::from_millis(1620))
                         .await;
                     let _ = this.update(cx, |this, cx| {
                         if this
                             .resize_hold
                             .as_ref()
-                            .is_some_and(|(_, _, deadline)| Instant::now() >= *deadline)
+                            .is_some_and(|hold| Instant::now() >= hold.deadline)
                         {
                             this.resize_hold = None;
                             cx.notify();
@@ -912,7 +1145,7 @@ impl TerminalView {
 
             if verify_width {
                 cx.background_executor()
-                    .timer(Duration::from_millis(180))
+                    .timer(Duration::from_millis(850))
                     .await;
                 let should_nudge = this
                     .update(cx, |this, _| {
@@ -957,6 +1190,8 @@ impl TerminalView {
 
     pub fn reset_terminal(&mut self, cx: &mut Context<Self>) {
         self.resize_hold = None;
+        self.cached_snapshot = None;
+        self.shaped_frame_cache = None;
         let Some(session) = &self.session else {
             return;
         };
@@ -966,6 +1201,7 @@ impl TerminalView {
         }
         self.display_offset = 0;
         self.selecting = None;
+        self.selection_anchor = None;
         self.pending_click_cursor = None;
         self.composition = Composition::default();
         self.highlight_line = None;
@@ -1046,16 +1282,12 @@ impl TerminalView {
     pub fn running(&self) -> bool {
         matches!(self.state, SessionState::Running)
     }
-    fn write(&mut self, bytes: &[u8], cx: &mut Context<Self>) {
-        self.resize_hold = None;
-        if let Some(session) = &self.session {
-            let _ = session.scroll_to_bottom();
-            let _ = session.clear_selection();
-            if let Err(error) = session.write_bytes(bytes) {
-                self.error = Some(error);
-            }
+    fn write(&mut self, bytes: &[u8], cx: &mut Context<Self>) -> bool {
+        let written = self.write_local(bytes, cx);
+        if written && self.broadcast_active && self.is_active_tab {
+            cx.emit(TerminalEvent::BroadcastBytes(bytes.to_vec()));
         }
-        cx.notify();
+        written
     }
     fn send_key(&mut self, key: &SendKey, _: &mut Window, cx: &mut Context<Self>) {
         if !self.composition.text.is_empty() {
@@ -1078,6 +1310,37 @@ impl TerminalView {
         if key.control && key.key == "v" {
             self.paste(cx);
             return;
+        }
+        if key.shift && !key.control && !key.alt {
+            let Some(session) = &self.session else {
+                return;
+            };
+            if !session.modes().alternate_screen {
+                match key.key.as_str() {
+                    "pageup" => {
+                        let _ = session.scroll_display((self.metrics.rows as i32 / 2).max(1));
+                    }
+                    "pagedown" => {
+                        let _ = session.scroll_display(-(self.metrics.rows as i32 / 2).max(1));
+                    }
+                    "home" => {
+                        let _ = session.scroll_to_top();
+                    }
+                    "end" => {
+                        let _ = session.scroll_to_bottom();
+                    }
+                    _ => {}
+                }
+                if matches!(key.key.as_str(), "pageup" | "pagedown" | "home" | "end") {
+                    self.display_offset = session
+                        .snapshot()
+                        .map(|snapshot| snapshot.display_offset)
+                        .unwrap_or(self.display_offset);
+                    cx.stop_propagation();
+                    cx.notify();
+                    return;
+                }
+            }
         }
         if key.key == "enter" && !key.control && !key.alt && !key.shift {
             if let Some(session) = &self.session {
@@ -1125,6 +1388,21 @@ impl TerminalView {
         ) {
             self.write(&bytes, cx);
         }
+        cx.stop_propagation();
+    }
+
+    fn select_all_action(&mut self, _: &SelectAll, _: &mut Window, cx: &mut Context<Self>) {
+        self.select_all(cx);
+        cx.stop_propagation();
+    }
+
+    fn clear_scrollback_action(
+        &mut self,
+        _: &ClearScrollback,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.clear_scrollback(cx);
         cx.stop_propagation();
     }
     pub fn copy(&mut self, cx: &mut Context<Self>) -> bool {
@@ -1367,7 +1645,7 @@ impl TerminalView {
             let just_finished_drag = std::mem::take(&mut self.was_layout_dragging);
             if self.synced_size.is_none() {
                 self.pending_resize = None;
-                if target == self.spawned_size && !just_finished_drag {
+            if target == self.spawned_size {
                     self.synced_size = Some(target);
                 } else if self
                     .session
@@ -1381,7 +1659,7 @@ impl TerminalView {
                 } else {
                     self.synced_size = Some(target);
                 }
-            } else if self.synced_size != Some(target) || just_finished_drag {
+            } else if self.synced_size != Some(target) {
                 if self.pending_resize != Some(target) {
                     self.pending_resize = Some(target);
                     self.resize_seq = self.resize_seq.wrapping_add(1);
@@ -1460,25 +1738,83 @@ impl TerminalView {
             self.cached_snapshot = Some((generation, Arc::clone(&snapshot)));
             snapshot
         };
-        let snapshot = if let Some((held_snapshot, held_rows, deadline)) = self
-            .resize_hold
-            .as_ref()
-            .map(|(snapshot, rows, deadline)| (Arc::clone(snapshot), *rows, *deadline))
-        {
-            let live_rows = count_non_empty_rows(&live_snapshot);
-            if should_hold_resize_frame(
-                held_rows,
+        let live_rows = count_non_empty_rows(&live_snapshot);
+        let hold_action = self.resize_hold.as_mut().map(|hold| {
+            advance_resize_hold(
+                &mut hold.entered_blank,
+                hold.held_non_empty,
                 live_rows,
-                Instant::now() < deadline,
-            ) {
-                held_snapshot
-            } else {
-                self.resize_hold = None;
-                Arc::clone(&live_snapshot)
+                Instant::now() < hold.deadline,
+            )
+        });
+        let (snapshot, snapshot_generation) = match hold_action {
+            Some(ResizeHoldAction::HoldFrozen) => {
+                let hold = self.resize_hold.as_ref().expect("resize hold remains armed");
+                (Arc::clone(&hold.snapshot), hold.snapshot_generation)
             }
-        } else {
-            live_snapshot
+            Some(ResizeHoldAction::PassThroughKeepArmed) => {
+                (Arc::clone(&live_snapshot), generation)
+            }
+            Some(ResizeHoldAction::Release) => {
+                self.resize_hold = None;
+                (Arc::clone(&live_snapshot), generation)
+            }
+            None => (live_snapshot, generation),
         };
+        let frame_key = ShapedFrameKey {
+            snapshot_ptr: Arc::as_ptr(&snapshot) as usize,
+            snapshot_generation,
+            font_family: self.font_family.clone(),
+            font_size_bits: self.font_size.round().max(9.).to_bits(),
+            cell_w_bits: metrics.width.to_bits(),
+            palette_hash: terminal_palette_hash(&self.term_colors),
+            composition_text: self.composition.text.clone(),
+            composition_text_color: self.theme.text,
+            composition_underline_color: self.theme.accent,
+        };
+        if self
+            .shaped_frame_cache
+            .as_ref()
+            .is_none_or(|cached| cached.key != frame_key)
+        {
+            let rows = shape_snapshot_rows(
+                &snapshot,
+                &font,
+                font_size,
+                px(metrics.width),
+                &self.term_colors,
+                window,
+            );
+            let composition = if self.composition.text.is_empty() {
+                None
+            } else {
+                let text: SharedString = self.composition.text.clone().into();
+                let style = TextRun {
+                    len: text.len(),
+                    font: font.clone(),
+                    color: self.theme.text,
+                    background_color: None,
+                    underline: Some(UnderlineStyle {
+                        color: Some(self.theme.accent),
+                        thickness: px(1.),
+                        wavy: false,
+                    }),
+                    strikethrough: None,
+                };
+                Some(window.text_system().shape_line(text, font_size, &[style], None))
+            };
+            self.shaped_frame_cache = Some(CachedShapedFrame {
+                key: frame_key,
+                rows,
+                composition,
+            });
+        }
+        let cached_frame = self
+            .shaped_frame_cache
+            .as_ref()
+            .expect("terminal frame cache was populated");
+        let shaped_rows = &cached_frame.rows;
+        let shaped_composition = cached_frame.composition.as_ref();
         self.display_offset = snapshot.display_offset;
         self.frames += 1;
         let cw = px(metrics.width);
@@ -1572,80 +1908,9 @@ impl TerminalView {
                             ));
                         }
                     }
-                    for run in text_runs(cells) {
-                        let cell = &cells[run.start];
-                        let mut run_font = font.clone();
-                        if cell.bold {
-                            run_font = run_font.bold();
-                        }
-                        if cell.italic {
-                            run_font = run_font.italic();
-                        }
-                        let fg_ansi = if cell.inverse {
-                            cell.bg_ansi
-                        } else {
-                            cell.fg_ansi
-                        };
-                        let fg = resolve_cell_color(
-                            fg_ansi,
-                            colors(cell).0,
-                            &self.term_colors.ansi,
-                            if cell.inverse {
-                                self.term_colors.bg
-                            } else {
-                                self.term_colors.fg
-                            },
-                        );
-                        let text: SharedString = run.text.into();
-                        let style = TextRun {
-                            len: text.len(),
-                            font: run_font,
-                            color: fg,
-                            background_color: None,
-                            underline: cell.underline.then_some(UnderlineStyle {
-                                color: Some(fg),
-                                thickness: px(1.),
-                                wavy: false,
-                            }),
-                            strikethrough: None,
-                        };
-                        let mut line =
-                            window
-                                .text_system()
-                                .shape_line(text, font_size, &[style], None);
-                        // DirectWrite fallback widths vary. Align glyph clusters to the ANSI cell grid,
-                        // keeping combining glyph offsets within their cluster and CJK at two cells.
-                        let mut shaped_runs = line.runs.clone();
-                        for shaped in &mut shaped_runs {
-                            let mut cluster: Option<(usize, Pixels)> = None;
-                            for glyph in &mut shaped.glyphs {
-                                let original = glyph.position.x;
-                                let index = glyph.index;
-                                let slot = run
-                                    .positions
-                                    .partition_point(|(byte, _)| *byte <= index)
-                                    .saturating_sub(1);
-                                let target = cw * run.positions[slot].1 as f32;
-                                let origin = match cluster {
-                                    Some((i, x)) if i == index => x,
-                                    _ => {
-                                        cluster = Some((index, original));
-                                        original
-                                    }
-                                };
-                                glyph.position.x = target + original - origin;
-                            }
-                        }
-                        *line = Arc::new(gpui::LineLayout {
-                            font_size: line.font_size,
-                            width: cw * run.columns as f32,
-                            ascent: line.ascent,
-                            descent: line.descent,
-                            runs: shaped_runs,
-                            len: line.len(),
-                        });
+                    for (start, line) in &shaped_rows[row] {
                         let _ = line.paint(
-                            point(grid_bounds.left() + cw * run.start as f32, y),
+                            point(grid_bounds.left() + cw * *start as f32, y),
                             ch,
                             window,
                             cx,
@@ -1678,22 +1943,8 @@ impl TerminalView {
                 self.cursor_bounds = Some(cursor_bounds);
                 if cursor.visible && cursor.line >= 0 && cursor.line < metrics.rows as i32 {
                     if !self.composition.text.is_empty() {
-                        let text: SharedString = self.composition.text.clone().into();
-                        let style = TextRun {
-                            len: text.len(),
-                            font: font.clone(),
-                            color: self.theme.text,
-                            background_color: None,
-                            underline: Some(UnderlineStyle {
-                                color: Some(self.theme.accent),
-                                thickness: px(1.),
-                                wavy: false,
-                            }),
-                            strikethrough: None,
-                        };
-                        let line = window
-                            .text_system()
-                            .shape_line(text, font_size, &[style], None);
+                        let line = shaped_composition
+                            .expect("nonempty composition has a cached shaped line");
                         let preedit_w = (line.width + px(4.)).max(cw);
                         window.paint_quad(fill(
                             Bounds::new(cursor_bounds.origin, size(preedit_w, ch)),
@@ -1767,7 +2018,34 @@ fn should_hold_resize_frame(
     live_non_empty: usize,
     within_deadline: bool,
 ) -> bool {
-    within_deadline && held_non_empty >= 3 && live_non_empty <= 2
+    if !within_deadline || held_non_empty < 3 {
+        return false;
+    }
+    if held_non_empty >= 6 {
+        live_non_empty < (held_non_empty / 2).max(5)
+    } else {
+        live_non_empty <= 2
+    }
+}
+
+fn advance_resize_hold(
+    entered_blank: &mut bool,
+    held_non_empty: usize,
+    live_non_empty: usize,
+    within_deadline: bool,
+) -> ResizeHoldAction {
+    if !within_deadline {
+        return ResizeHoldAction::Release;
+    }
+    if should_hold_resize_frame(held_non_empty, live_non_empty, true) {
+        *entered_blank = true;
+        return ResizeHoldAction::HoldFrozen;
+    }
+    if *entered_blank {
+        ResizeHoldAction::Release
+    } else {
+        ResizeHoldAction::PassThroughKeepArmed
+    }
 }
 
 fn resize_debounce_ms(just_finished_drag: bool, is_herdr: bool) -> u64 {
@@ -1781,7 +2059,10 @@ fn resize_debounce_ms(just_finished_drag: bool, is_herdr: bool) -> u64 {
 }
 
 fn should_verify_width_redraw(prev_cols: u16, next_cols: u16, is_herdr: bool, is_agy: bool) -> bool {
-    (is_herdr || is_agy) && next_cols > 24 && next_cols.abs_diff(prev_cols) >= 20
+    (is_herdr || is_agy)
+        && next_cols > 24
+        && next_cols > prev_cols
+        && next_cols - prev_cols >= 24
 }
 
 fn key_modifiers(m: Modifiers) -> KeyModifiers {
@@ -1843,6 +2124,103 @@ fn text_runs(cells: &[CellSnapshot]) -> Vec<GridTextRun> {
     }
     runs
 }
+
+fn terminal_palette_hash(colors: &TerminalColors) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    colors.fg.hash(&mut hasher);
+    colors.bg.hash(&mut hasher);
+    colors.ansi.hash(&mut hasher);
+    hasher.finish()
+}
+
+fn shape_snapshot_rows(
+    snapshot: &RenderSnapshot,
+    font: &Font,
+    font_size: Pixels,
+    cell_width: Pixels,
+    term_colors: &TerminalColors,
+    window: &mut Window,
+) -> Vec<Vec<(usize, gpui::ShapedLine)>> {
+    snapshot
+        .cells
+        .iter()
+        .map(|cells| {
+            text_runs(cells)
+                .into_iter()
+                .map(|run| {
+                    let cell = &cells[run.start];
+                    let mut run_font = font.clone();
+                    if cell.bold {
+                        run_font = run_font.bold();
+                    }
+                    if cell.italic {
+                        run_font = run_font.italic();
+                    }
+                    let fg_ansi = if cell.inverse {
+                        cell.bg_ansi
+                    } else {
+                        cell.fg_ansi
+                    };
+                    let foreground = resolve_cell_color(
+                        fg_ansi,
+                        colors(cell).0,
+                        &term_colors.ansi,
+                        if cell.inverse {
+                            term_colors.bg
+                        } else {
+                            term_colors.fg
+                        },
+                    );
+                    let text: SharedString = run.text.into();
+                    let style = TextRun {
+                        len: text.len(),
+                        font: run_font,
+                        color: foreground,
+                        background_color: None,
+                        underline: cell.underline.then_some(UnderlineStyle {
+                            color: Some(foreground),
+                            thickness: px(1.),
+                            wavy: false,
+                        }),
+                        strikethrough: None,
+                    };
+                    let mut line = window.text_system().shape_line(text, font_size, &[style], None);
+                    let mut shaped_runs = line.runs.clone();
+                    for shaped in &mut shaped_runs {
+                        let mut cluster: Option<(usize, Pixels)> = None;
+                        for glyph in &mut shaped.glyphs {
+                            let original = glyph.position.x;
+                            let index = glyph.index;
+                            let slot = run
+                                .positions
+                                .partition_point(|(byte, _)| *byte <= index)
+                                .saturating_sub(1);
+                            let target = cell_width * run.positions[slot].1 as f32;
+                            let origin = match cluster {
+                                Some((cluster_index, x)) if cluster_index == index => x,
+                                _ => {
+                                    cluster = Some((index, original));
+                                    original
+                                }
+                            };
+                            glyph.position.x = target + original - origin;
+                        }
+                    }
+                    *line = Arc::new(gpui::LineLayout {
+                        font_size: line.font_size,
+                        width: cell_width * run.columns as f32,
+                        ascent: line.ascent,
+                        descent: line.descent,
+                        runs: shaped_runs,
+                        len: line.len(),
+                    });
+                    (run.start, line)
+                })
+                .collect()
+        })
+        .collect()
+}
+
 fn paint_scrollbar(
     snapshot: &RenderSnapshot,
     bounds: Bounds<Pixels>,
@@ -1939,7 +2317,7 @@ impl EntityInputHandler for TerminalView {
         _: &mut Window,
         _: &mut Context<Self>,
     ) -> Option<Bounds<Pixels>> {
-        self.cursor_bounds
+        self.cursor_bounds.or(self.bounds)
     }
     fn character_index_for_point(
         &mut self,
@@ -1968,6 +2346,11 @@ impl Render for TerminalView {
             .as_ref()
             .and_then(|s| s.selected_text())
             .is_some_and(|s| !s.is_empty());
+        let selected_find_query = self
+            .session
+            .as_ref()
+            .and_then(|session| session.selected_text())
+            .and_then(|text| selection_find_query(&text));
         let menu = self.menu.map(|position| {
             let sky: Hsla = gpui::rgb(0x38bdf8).into();
             let folder_tint = crate::ui::icons::default_folder_color(t.is_dark);
@@ -2002,6 +2385,7 @@ impl Render for TerminalView {
                 ("paste", "粘贴", "Ctrl+Shift+V", Icon::Clipboard, t.green, false),
                 ("select-all", "全选输出", "", Icon::SelectAll, cyan, false),
                 ("find", "查找终端输出", "Ctrl+Shift+F", Icon::Search, sky, true),
+                ("export-log", "导出终端输出", "", Icon::FileText, sky, false),
                 ("timeline", "实时时间轴", "", Icon::Timeline, violet, false),
                 ("clear", "清屏", "", Icon::Trash, t.muted, false),
                 ("reset-terminal", "重置终端状态", "", Icon::RotateCw, cyan, false),
@@ -2065,6 +2449,20 @@ impl Render for TerminalView {
                     false,
                 ));
             }
+            if self.broadcast_available {
+                items.push((
+                    "broadcast-input",
+                    if self.broadcast_active {
+                        "关闭同步输入"
+                    } else {
+                        "同步输入到所有分屏"
+                    },
+                    "Ctrl+Shift+I",
+                    Icon::Keyboard,
+                    gpui::rgb(0xf59e0b).into(),
+                    true,
+                ));
+            }
 
             for (command, label, shortcut, mark, tint, divider_before) in items {
                 let danger = command == "herdr-kill" || (command == "close" && !is_herdr);
@@ -2109,17 +2507,10 @@ impl Render for TerminalView {
                             cx.emit(TerminalEvent::Copied);
                         }
                         "paste" => this.paste(cx),
-                        "select-all" => {
-                            if let Some(session) = &this.session {
-                                let _ = session.select_all();
-                            }
-                        }
-                        "clear" => {
-                            if let Some(session) = &this.session {
-                                let _ = session.clear_screen();
-                            }
-                        }
+                        "select-all" => this.select_all(cx),
+                        "clear" => this.clear_scrollback(cx),
                         "reset-terminal" => this.reset_terminal(cx),
+                        "export-log" => this.export_log(cx),
                         _ => cx.emit(TerminalEvent::Command(command)),
                     }
                     cx.notify();
@@ -2135,6 +2526,46 @@ impl Render for TerminalView {
                         })
                         .child(row),
                 );
+                if command == "paste"
+                    && let Some(query) = selected_find_query.as_ref()
+                {
+                    let preview_chars: Vec<_> = query.chars().take(32).collect();
+                    let mut preview: String = preview_chars.iter().collect();
+                    if query.chars().count() > preview_chars.len() {
+                        preview.push('…');
+                    }
+                    let find_query = query.clone();
+                    entries = entries.child(
+                        button(
+                            "terminal-menu-find-selection",
+                            "",
+                            ButtonStyle::Ghost,
+                            t,
+                        )
+                        .w_full()
+                        .h(px(28.))
+                        .px(px(8.))
+                        .gap(px(7.))
+                        .rounded(px(7.))
+                        .text_color(t.text_secondary)
+                        .child(icon(Icon::Search, 13.5, sky))
+                        .child(crate::i18n::tr("查找选中内容"))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .overflow_hidden()
+                                .whitespace_nowrap()
+                                .text_size(px(10.))
+                                .text_color(t.muted)
+                                .child(preview),
+                        )
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.menu = None;
+                            cx.emit(TerminalEvent::FindText(find_query.clone()));
+                        })),
+                    );
+                }
             }
             deferred(
                 anchored()
@@ -2162,6 +2593,8 @@ impl Render for TerminalView {
             })
             .overflow_hidden()
             .on_action(cx.listener(Self::send_key))
+            .on_action(cx.listener(Self::select_all_action))
+            .on_action(cx.listener(Self::clear_scrollback_action))
             .on_action(cx.listener(|this, _: &Copy, _, cx| {
                 if this.copy(cx) {
                     cx.emit(TerminalEvent::Copied);
@@ -2208,6 +2641,19 @@ impl Render for TerminalView {
                     this.pending_click_cursor = None;
                     if !this.mouse(event.position, 0, false, event.modifiers) {
                         let cell = this.cell(event.position);
+                        if event.modifiers.shift && event.click_count == 1
+                            && let Some(anchor) = this.selection_anchor
+                            && let Some(session) = &this.session
+                        {
+                            let _ = session.select_cells(anchor, cell);
+                            this.selecting = Some(anchor);
+                            if this.copy_on_select && this.copy(cx) {
+                                cx.emit(TerminalEvent::Copied);
+                            }
+                            cx.stop_propagation();
+                            cx.notify();
+                            return;
+                        }
                         if this.click_move_cursor != "off"
                             && event.modifiers.alt
                             && !event.modifiers.control
@@ -2268,6 +2714,7 @@ impl Render for TerminalView {
                                 }
                             } else {
                                 let _ = session.clear_selection();
+                                this.selection_anchor = Some(cell);
                                 this.selecting = Some(cell);
                                 if this.click_move_cursor == "click"
                                     && !event.modifiers.control
@@ -2310,6 +2757,17 @@ impl Render for TerminalView {
                     }
                 }
                 if let Some(start) = this.selecting {
+                    if let (Some(bounds), Some(session)) = (this.bounds, &this.session) {
+                        if event.position.y < bounds.top() {
+                            let _ = session.scroll_display(2);
+                        } else if event.position.y > bounds.bottom() {
+                            let _ = session.scroll_display(-2);
+                        }
+                        this.display_offset = session
+                            .snapshot()
+                            .map(|snapshot| snapshot.display_offset)
+                            .unwrap_or(this.display_offset);
+                    }
                     let end = this.cell(event.position);
                     if end != start {
                         this.pending_click_cursor = None;
@@ -2429,6 +2887,11 @@ impl Render for TerminalView {
                 let lines = this.wheel_remainder.trunc() as i32;
                 this.wheel_remainder -= lines as f32;
                 if lines == 0 {
+                    return;
+                }
+                if event.modifiers.control && !event.modifiers.alt {
+                    cx.emit(TerminalEvent::Zoom(if lines > 0 { 1 } else { -1 }));
+                    cx.stop_propagation();
                     return;
                 }
                 if this.mouse(
@@ -2692,6 +3155,18 @@ mod tests {
     use super::*;
 
     #[test]
+    fn selected_text_search_uses_one_trimmed_line_and_preserves_internal_spacing() {
+        assert_eq!(selection_find_query(" \r\n  中文  “text” \r\nsecond"), Some("中文  “text”".into()));
+        assert_eq!(selection_find_query(" \t\r\n "), None);
+    }
+
+    #[test]
+    fn terminal_log_timestamp_uses_sortable_filename_safe_calendar_fields() {
+        assert_eq!(log_timestamp_from_unix_seconds(0), "19700101-000000");
+        assert_eq!(log_timestamp_from_unix_seconds(951_782_400), "20000229-000000");
+    }
+
+    #[test]
     fn pty_bounds_reject_minimized_tiny_and_invalid_layouts() {
         assert!(!should_sync_pty_bounds(0., 0.));
         assert!(!should_sync_pty_bounds(80., 40.));
@@ -2714,10 +3189,13 @@ mod tests {
     #[test]
     fn large_width_redraw_verification_is_limited_to_herdr_and_agy() {
         assert!(should_verify_width_redraw(95, 195, true, false));
-        assert!(should_verify_width_redraw(195, 95, false, true));
         assert!(!should_verify_width_redraw(95, 114, true, false));
         assert!(should_verify_width_redraw(20, 45, false, true));
         assert!(!should_verify_width_redraw(5, 24, false, true));
+        assert!(should_verify_width_redraw(100, 124, true, false));
+        assert!(!should_verify_width_redraw(100, 123, true, false));
+        assert!(!should_verify_width_redraw(195, 95, false, true));
+        assert!(!should_verify_width_redraw(95, 71, false, true));
         assert!(!should_verify_width_redraw(80, 140, false, false));
     }
 
@@ -2793,6 +3271,38 @@ mod tests {
         assert!(!should_hold_resize_frame(4, 3, true));
         assert!(!should_hold_resize_frame(4, 1, false));
         assert!(!should_hold_resize_frame(2, 1, true));
+        assert!(should_hold_resize_frame(10, 4, true));
+        assert!(!should_hold_resize_frame(10, 5, true));
+        assert!(!should_hold_resize_frame(10, 4, false));
+    }
+
+    #[test]
+    fn resize_hold_state_machine_passes_through_then_freezes_and_releases() {
+        let mut entered_blank = false;
+        assert_eq!(
+            advance_resize_hold(&mut entered_blank, 10, 8, true),
+            ResizeHoldAction::PassThroughKeepArmed
+        );
+        assert!(!entered_blank);
+        assert_eq!(
+            advance_resize_hold(&mut entered_blank, 10, 4, true),
+            ResizeHoldAction::HoldFrozen
+        );
+        assert!(entered_blank);
+        assert_eq!(
+            advance_resize_hold(&mut entered_blank, 10, 8, true),
+            ResizeHoldAction::Release
+        );
+    }
+
+    #[test]
+    fn resize_hold_state_machine_releases_when_deadline_expires() {
+        let mut entered_blank = false;
+        assert_eq!(
+            advance_resize_hold(&mut entered_blank, 10, 4, false),
+            ResizeHoldAction::Release
+        );
+        assert!(!entered_blank);
     }
 
     #[test]

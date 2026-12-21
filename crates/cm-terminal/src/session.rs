@@ -493,6 +493,11 @@ impl TerminalSession {
     }
 
     pub fn paste_text(&self, text: &str) -> Result<(), String> {
+        self.write_str(&self.prepare_paste_text(text)?)
+    }
+
+    /// Build the exact paste payload, including the active bracketed-paste wrapper.
+    pub fn prepare_paste_text(&self, text: &str) -> Result<String, String> {
         // A pasted ESC must not be able to terminate the bracketed-paste wrapper.
         let text = text.replace('\x1b', "").replace("\r\n", "\n");
         let payload = {
@@ -502,7 +507,7 @@ impl TerminalSession {
                 .map_err(|_| "terminal lock poisoned".to_string())?;
             prepare_paste(&mut terminal, &text)
         };
-        self.write_str(&payload)
+        Ok(payload)
     }
 
     pub fn is_at_windows_shell_prompt(&self) -> bool {
@@ -677,6 +682,24 @@ impl TerminalSession {
             .scroll_display(Scroll::Delta(delta_lines));
         self.content_generation.fetch_add(1, Ordering::Release);
         Ok(())
+    }
+
+    pub fn scroll_to_top(&self) -> Result<(), String> {
+        let mut terminal = self
+            .terminal
+            .lock()
+            .map_err(|_| "terminal lock poisoned".to_string())?;
+        scroll_terminal_to_top(&mut terminal);
+        self.content_generation.fetch_add(1, Ordering::Release);
+        Ok(())
+    }
+
+    pub fn dump_all_text(&self) -> Result<String, String> {
+        let terminal = self
+            .terminal
+            .lock()
+            .map_err(|_| "terminal lock poisoned".to_string())?;
+        Ok(dump_terminal_text(&terminal))
     }
 
     pub fn scroll_to_bottom(&self) -> Result<(), String> {
@@ -1106,6 +1129,39 @@ fn render_snapshot(terminal: &Term<EventProxy>, title: Option<String>) -> Render
     }
 }
 
+fn scroll_terminal_to_top(terminal: &mut Term<EventProxy>) {
+    let history = terminal.grid().history_size().min(i32::MAX as usize) as i32;
+    terminal.scroll_display(Scroll::Delta(history));
+}
+
+fn dump_terminal_text(terminal: &Term<EventProxy>) -> String {
+    let grid = terminal.grid();
+    let history = grid.history_size().min(i32::MAX as usize) as i32;
+    let rows = grid.screen_lines().min(i32::MAX as usize) as i32;
+    let columns = grid.columns();
+    let mut lines = Vec::with_capacity(history as usize + rows as usize);
+    for line_index in -history..rows {
+        let line = Line(line_index);
+        let mut text = String::with_capacity(columns);
+        for column in 0..columns {
+            let cell = &grid[line][Column(column)];
+            if cell
+                .flags
+                .intersects(Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER)
+            {
+                continue;
+            }
+            text.push(cell.c);
+            text.extend(cell.zerowidth().unwrap_or_default().iter().copied());
+        }
+        lines.push(text.trim_end().to_owned());
+    }
+    while lines.last().is_some_and(String::is_empty) {
+        lines.pop();
+    }
+    lines.join("\n")
+}
+
 fn snapshot_cell(cell: &Cell) -> CellSnapshot {
     CellSnapshot {
         character: cell.c,
@@ -1372,6 +1428,46 @@ mod tests {
         );
         parser.advance(&mut terminal, b"\x1b[?1049hALT");
         assert!(render_snapshot(&terminal, None).alternate_screen);
+    }
+
+    #[test]
+    fn dump_all_text_and_scroll_to_top_include_scrollback_and_trim_trailing_whitespace() {
+        let events = Arc::new(Mutex::new(SessionEvents::default()));
+        let proxy = EventProxy {
+            events: Arc::clone(&events),
+            wake: None,
+        };
+        let size = alacritty_terminal::term::test::TermSize::new(24, 4);
+        let mut terminal = Term::new(
+            Config {
+                scrolling_history: 16,
+                ..Config::default()
+            },
+            &size,
+            proxy,
+        );
+        let mut parser: alacritty_terminal::vte::ansi::Processor<
+            alacritty_terminal::vte::ansi::StdSyncHandler,
+        > = alacritty_terminal::vte::ansi::Processor::new();
+        parser.advance(
+            &mut terminal,
+            "first row   \r\n\r\nthird row  \r\nfourth row\r\nfifth row\r\nsixth row 中文 e\u{301}\r\n\r\n".as_bytes(),
+        );
+        assert!(terminal.grid().history_size() > 0);
+
+        let dumped = dump_terminal_text(&terminal);
+        assert!(dumped.contains("first row\n\nthird row"), "{dumped:?}");
+        assert!(dumped.contains("fifth row\nsixth row 中文 e\u{301}"), "{dumped:?}");
+        assert!(!dumped.ends_with('\n'));
+        assert!(!dumped.lines().any(|line| line.ends_with(' ')));
+
+        terminal.scroll_display(Scroll::Bottom);
+        assert_eq!(terminal.grid().display_offset(), 0);
+        scroll_terminal_to_top(&mut terminal);
+        assert_eq!(
+            terminal.grid().display_offset(),
+            terminal.grid().history_size()
+        );
     }
 
     #[test]

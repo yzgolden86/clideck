@@ -1,7 +1,7 @@
 # CliDeck
 
 <p align="left">
-  <img src="assets/clideck.svg" width="64" height="64" alt="CliDeck Icon" />
+  <img src="assets/clideck-256.png" width="72" height="72" alt="CliDeck Icon" />
 </p>
 
 **CliDeck** 是一款基于 **Pure Rust + GPUI（DirectX 11 / DirectWrite）+ 原生 Windows ConPTY** 构建的超轻量、高性能多项目与多 AI CLI 终端工作台（借鉴 [CLI-Manager](https://github.com/dark-hxx/CLI-Manager) 的项目管理理念，彻底以原生 Rust 架构重新打造）。
@@ -10,17 +10,16 @@
 
 ![CliDeck Independent Workspace Split](docs/screenshots/v030-split-workspace.png)
 
-## 实测轻量指标（`v0.3.4` Release `clideck.exe`）
+## 实测轻量指标（`v0.3.5` Release `clideck.exe`）
 
 | 指标 | 实测结果 |
 | --- | --- |
-| Windows 安装包体积 | **~5.8 MB**（Inno Setup 原生安装程序 `CliDeck-Setup-0.3.4-x64.exe`，免管理员权限，支持覆盖升级） |
-| 单文件 Release 体积 | **13.70 MB**（PE32+ AMD64 原生 Windows GUI，无控制台黑框，内嵌高清品牌图标与多语言词库） |
-| 空载常驻内存（Working Set） | **~53 MiB**（单一原生进程，零 WebView2 / 零 Chromium / 零 V8 内存膨胀；空闲零无效重绘） |
-| 实时 Herdr 分屏会话内存 | **~53–59 MiB**（含 2 窗格分屏 + 独立标签实时重连与每标签 4,000 行回滚缓冲） |
-| 拖拽缩放与 TUI 防闪白 | Win32 外框拖动感知 + 代际快照缓存 + 900ms 重排冻结帧兜底，消除 `agy` 等 TUI 缩放闪白与卡顿 |
+| Windows 安装包体积 | **~6.0 MB**（Inno Setup 原生安装程序 `CliDeck-Setup-0.3.5-x64.exe`，免管理员权限，支持覆盖升级） |
+| 单文件 Release 体积 | **13.97 MB**（PE32+ AMD64 原生 Windows GUI，无控制台黑框，内嵌双 LOD 立体品牌 Logo、47 枚超清 3D Fluent 图标与四语词库） |
+| 空载常驻内存（Working Set） | **~53–55 MiB**（单一原生进程，零 WebView2 / 零 Chromium / 零 V8 内存膨胀；空闲零无效重绘） |
+| 拖动渲染与 TUI 防清屏 | DirectWrite 帧级 `ShapedLine` 排版缓存（拖动零重复排版）+ 未变尺寸零 PTY Resize + `ResizeHold` 状态机 1600ms 抗清屏护盾，彻底治理 `agy` / Herdr 拖动卡顿与闪黑 |
 | 关闭终端与退出残留进程 | **0**（Windows Job Object `KILL_ON_JOB_CLOSE` 原子托管；Herdr 编排模式重启自动重连） |
-| 自动化测试 | **228 / 228** 全量通过，`-Dwarnings` 零警告 |
+| 自动化测试 | **240 / 240** 全量通过，`-Dwarnings` 零警告 |
 
 ---
 
@@ -34,16 +33,19 @@
   - **默认零磁盘入侵（方案 A）**：启动 `Claude Code` / `Codex CLI`（自动补齐 `--sandbox workspace-write`）/ `Antigravity CLI` / `WorkBuddy Code` 时自动追加 `--add-dir`，同步注入 `CLIDECK_LINKED_DIRS` 环境变量，并在右侧「文件」抽屉直接浏览、预览与一键 `@` 插入路径。
   - **可选子目录挂载（`.clideck-links`）**：按需开启后免管理员权限创建 NTFS 目录联接点并自动写入本地私有 `.git/info/exclude`（绝不污染 `.gitignore`），兼容任意不支持 `--add-dir` 的 CLI 工具；解绑绝不删除原目录文件。
 
-### 2. 独立工作区标签、自由拖拽分屏与会话持久化
-- **一标签一独立工作区**：每个顶部主标签拥有独立的分屏布局树，切换不同项目时完整占据工作区，多项目与 Herdr 分屏互不串台。
+### 2. 独立工作区标签、多智能体半重叠 Logo 与自由拖拽分屏
+- **一标签一独立工作区 + 精准品牌图标**：每个顶部主标签拥有独立的分屏布局树，切换不同项目时完整占据工作区；单窗格精准显示实际运行的 CLI / Herdr 智能体品牌图标，多智能体协同分屏与底部运行态栏自动聚合展示**半重叠多智能体品牌 Logo 堆叠**，一眼看清正在协同工作的全部智能体。
 - **全自由分屏编排与一键还原**：
   - 拖拽标签或已有分屏的迷你顶栏到任意窗格的上 / 下 / 左 / 右热区即可拆分或重排位置；
+  - 支持 **`Ctrl+Shift+I` 分屏同步输入**（窗格顶栏显示琥珀色「同步输入」标识，可一键向全部分屏广播命令）；
   - 将分屏顶栏拖回顶部主标签栏，或在窗格 `···` 菜单点击 **「拆出为独立标签」 / 「还原全部分屏为独立标签」** 即可恢复为独立标签；
   - 点击主标签或本地分屏 `×` 弹出**原位轻量二次确认气泡**，防止误关运行中的终端。
 - **工作区会话持久化（v2）**：自动记录并可在欢迎页一键恢复上次打开的全部独立标签、分屏比例、焦点窗格及侧边栏折叠状态，也可在设置中开启启动自动恢复。
 
-### 3. 原生 GPU 终端与精细交互打磨
-- **高性能 ConPTY、防乱码加固与锐利中文字体渲染**：基于 `alacritty_terminal` + 原生 Windows ConPTY，网格字号与单元格宽度自动整数像素对齐，内置 `HarmonyOS Sans` / `Noto Sans SC` / `MiSans` 中文回退链；支持 4,000 行低内存回滚缓冲、75ms Resize 防抖与最小化保护、Shell 提示符残留模式自动解防（防止 TUI 异常退出后粘贴乱码）、一键**「重置终端状态」**、终端内查找（`Ctrl+Shift+F`）、`Ctrl+Click` 打开 URL / 本地文件与 `[Image #1]` 预览、中文全角标点 IME 与 `Shift+Enter` 多行软换行。
+### 3. 原生 GPU 终端、深度中文 IME 加固与专业操作套件
+- **高性能 ConPTY、120 FPS 帧缓存与锐利中文字体渲染**：基于 `alacritty_terminal` + 原生 Windows ConPTY，采用 **DirectWrite 帧级 `ShapedLine` 排版缓存**与 `ResizeHold` 状态机抗清屏护盾，窗口拖动与分屏丝滑不闪黑；网格字号整数像素对齐，内置 `HarmonyOS Sans` / `Noto Sans SC` / `MiSans` 中文回退链与 4,000 行低内存回滚缓冲。
+- **深度 Windows 中文 IME 兼容**：底层修复 GPUI 0.2.2 `VK_PACKET` KeyUp 二次翻译、`WM_IME_CHAR` 转发与空结果回退，全面兼容豆包输入法 / 微信输入法 / 搜狗 / 微软拼音稳定输入中文双引号（`“”`）等全角标点。
+- **专业终端交互与操作套件**：支持跨 Shell `Ctrl+Backspace` 删词、`Ctrl+滚轮` 缩放字号、`Shift+PageUp/PageDown/Home/End` 回滚导航、`Ctrl+Shift+A` 全选输出、`Ctrl+Shift+K` 清空回滚、`Shift+左键` 扩展选区、拖选边缘自动滚动、右键 **「查找选中文本」**、一键 **「导出终端输出」**（UTF-8 日志）、一键 **「重置终端状态」**、`Shift+Enter` 多行软换行与 `Ctrl+Click` 打开 URL / 本地文件。
 - **终端点击定位输入光标**：在当前输入行**左键轻点**即可直接移动光标插入/修改文字（精准识别中文双宽字符，不干扰按住左键框选复制与点击输出区），支持在设置中切换为 `左键点击`（默认）/ `Alt + 左键` / `禁用`。
 - **终端历史指令隔离 & 剪贴板图片直贴**：支持按标签页 / 按项目 / 系统全局隔离 PowerShell / Git Bash 的 `↑` 历史命令；`Ctrl+V` / `Alt+V` 原生粘贴剪贴板图片并自动记录到会话素材。
 
@@ -79,7 +81,7 @@
 前置环境：Windows 10/11 + Rust `1.98+`（MSVC 工具链）。
 
 ```powershell
-# 运行全量测试（203 项，-Dwarnings 零警告）
+# 运行全量测试（240 项，-Dwarnings 零警告）
 $env:RUSTFLAGS='-Dwarnings'
 cargo test --workspace
 

@@ -73,7 +73,7 @@ pub(crate) fn icon_button(
         .flex_shrink_0()
         .px(px(0.))
         .gap(px(0.))
-        .child(icon(mark, 14., t.muted))
+        .child(icon(mark, 15., t.text_secondary))
         .when(!tip.is_empty(), |s| {
             s.tooltip(move |_, cx| cx.new(|_| Tip(tip, t)).into())
         })

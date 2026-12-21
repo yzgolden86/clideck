@@ -2,7 +2,8 @@ use super::{Modal, SelectTarget};
 use crate::ui::{
     AppView,
     components::{ButtonStyle, button, field, text_input::TextInput},
-    icons::{Icon, default_folder_color, icon},
+    icons::{Icon, default_folder_color, icon, tinted_icon},
+    theme::color,
 };
 use cm_core::model::Group;
 use gpui::{AnyElement, Context, Entity, Window, div, prelude::*, px};
@@ -118,7 +119,23 @@ impl AppView {
                     .text_color(t.muted)
                     .child(crate::i18n::tr("子项目可继承此目录；未绑定时继续查找父级分组。")),
             )
-            .child(self.color_picker(&f.group.color, false, cx))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(9.))
+                    .child(if f.group.color.trim().is_empty() {
+                        icon(Icon::Folder, 18., default_folder_color(t.is_dark))
+                    } else {
+                        tinted_icon(
+                            Icon::Folder,
+                            18.,
+                            color(&f.group.color, default_folder_color(t.is_dark)),
+                        )
+                        .into_any_element()
+                    })
+                    .child(self.color_picker(&f.group.color, false, cx)),
+            )
             .into_any_element()
     }
     pub fn save_group_form(&mut self, window: &mut Window, cx: &mut Context<Self>) {
