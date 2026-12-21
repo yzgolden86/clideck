@@ -444,62 +444,7 @@ impl AppView {
             .clamp(min_h, max_h)
             .min(natural_h);
         let resizing_now = self.herdr_resizing;
-
-        let mode_bar = div()
-            .id("herdr-group-mode-bar")
-            .h(px(22.))
-            .p(px(2.))
-            .gap(px(2.))
-            .rounded(px(8.))
-            .bg(t.input_bg)
-            .border_1()
-            .border_color(t.border_subtle)
-            .flex()
-            .children(
-                [
-                    (
-                        HerdrGroupMode::Project,
-                        "herdr-group-mode-project",
-                        Icon::Folder,
-                        "按项目",
-                        "按项目分组显示 Herdr 会话",
-                    ),
-                    (
-                        HerdrGroupMode::Agent,
-                        "herdr-group-mode-agent",
-                        Icon::Cpu,
-                        "按智能体",
-                        "按智能体分组显示 Herdr 会话",
-                    ),
-                ]
-                .into_iter()
-                .map(|(target, id, mark, label, tip)| {
-                    let active = target == mode;
-                    button(id, "", ButtonStyle::Ghost, t)
-                        .flex_1()
-                        .h(px(18.))
-                        .px(px(4.))
-                        .gap(px(4.))
-                        .rounded(px(6.))
-                        .text_size(px(10.5))
-                        .when(active, |s| {
-                            s.bg(t.surface)
-                                .border_color(t.border.opacity(0.75))
-                                .text_color(t.accent)
-                        })
-                        .child(icon(mark, 11., if active { t.accent } else { t.muted }))
-                        .child(crate::i18n::tr(label))
-                        .tooltip(move |_, cx| {
-                            cx.new(|_| Tooltip(crate::i18n::tr(tip).into(), t))
-                                .into()
-                        })
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.state.settings.herdr_group_mode = target.as_setting().into();
-                            let _ = this.state.settings.save(this.state.paths.settings_path());
-                            cx.notify();
-                        }))
-                }),
-            );
+        let mode_menu_open = self.workspace.herdr_group_menu.is_some();
 
         let mut sessions = div()
             .id("herdr-sessions-list")
@@ -730,7 +675,7 @@ impl AppView {
             .rounded(px(6.))
             .flex()
             .items_center()
-            .gap(px(5.))
+            .gap(px(4.))
             .cursor_pointer()
             .hover(|s| s.bg(t.surface_hover.opacity(0.65)))
             .on_click(cx.listener(|this, _, _, cx| {
@@ -767,6 +712,81 @@ impl AppView {
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(t.text_secondary)
                     .child(crate::i18n::tr("Herdr 活跃会话")),
+            )
+            .child(
+                div()
+                    .id("herdr-group-mode-trigger")
+                    .h(px(19.))
+                    .px(px(6.))
+                    .gap(px(3.5))
+                    .rounded(px(6.))
+                    .flex_shrink_0()
+                    .bg(if mode_menu_open {
+                        teal.opacity(0.18)
+                    } else {
+                        t.input_bg
+                    })
+                    .border_1()
+                    .border_color(if mode_menu_open {
+                        teal.opacity(0.55)
+                    } else {
+                        teal.opacity(0.28)
+                    })
+                    .flex()
+                    .items_center()
+                    .cursor_pointer()
+                    .hover(|style| {
+                        style
+                            .bg(t.surface_hover)
+                            .border_color(teal.opacity(0.5))
+                    })
+                    .when(!mode_menu_open, |element| {
+                        element.tooltip(move |_, cx| {
+                            cx.new(|_| {
+                                Tooltip(crate::i18n::tr("切换 Herdr 会话分类方式").into(), t)
+                            })
+                            .into()
+                        })
+                    })
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(
+                            |this, event: &gpui::MouseDownEvent, _, cx| {
+                                cx.stop_propagation();
+                                if this.workspace.herdr_group_menu.is_some() {
+                                    this.workspace.herdr_group_menu = None;
+                                } else {
+                                    this.menu = None;
+                                    this.workspace.herdr_menu = None;
+                                    this.workspace.herdr_group_menu = Some(gpui::point(
+                                        (event.position.x - px(40.)).max(px(10.)),
+                                        (event.position.y - px(78.)).max(px(10.)),
+                                    ));
+                                }
+                                cx.notify();
+                            },
+                        ),
+                    )
+                    .on_click(cx.listener(|_, _, _, cx| cx.stop_propagation()))
+                    .child(icon(
+                        if mode == HerdrGroupMode::Project {
+                            Icon::Folder
+                        } else {
+                            Icon::Cpu
+                        },
+                        10.5,
+                        teal,
+                    ))
+                    .child(
+                        div()
+                            .text_size(px(10.))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(t.text_secondary)
+                            .child(crate::i18n::herdr_group_badge(
+                                mode == HerdrGroupMode::Agent,
+                            )),
+                    )
+                    .child(icon(Icon::ChevronDown, 9., t.muted)),
             )
             .child(
                 div()
@@ -865,7 +885,7 @@ impl AppView {
                     .flex_col()
                     .gap(px(4.))
                     .child(header)
-                    .when(!collapsed_section, |s| s.child(mode_bar).child(sessions)),
+                    .when(!collapsed_section, |s| s.child(sessions)),
             )
             .into_any_element()
     }

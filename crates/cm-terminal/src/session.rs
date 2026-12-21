@@ -16,7 +16,10 @@ use cm_pty::shell::PtySpawnSpec;
 use std::io::Read;
 #[cfg(windows)]
 use std::io::Write;
-use std::sync::{Arc, Mutex};
+use std::sync::{
+    Arc, Mutex,
+    atomic::{AtomicU64, Ordering},
+};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -191,12 +194,89 @@ pub struct TerminalSession {
     state: Arc<Mutex<SessionState>>,
     events: Arc<Mutex<SessionEvents>>,
     proxy: EventProxy,
+    resize_seq: Arc<AtomicU64>,
     reader_thread: Option<JoinHandle<()>>,
     monitor_thread: Option<JoinHandle<()>>,
     #[cfg(windows)]
     process_id: u32,
     #[cfg(windows)]
     writer: Arc<Mutex<std::fs::File>>,
+}
+
+#[derive(Clone)]
+pub struct TerminalResizeHandle {
+    terminal: Arc<Mutex<Term<EventProxy>>>,
+    process: Arc<Mutex<Option<PtyProcess>>>,
+    events: Arc<Mutex<SessionEvents>>,
+    proxy: EventProxy,
+    resize_seq: Arc<AtomicU64>,
+}
+
+impl TerminalResizeHandle {
+    pub fn next_seq(&self) -> u64 {
+        self.resize_seq.fetch_add(1, Ordering::AcqRel) + 1
+    }
+
+    pub fn is_latest(&self, seq: u64) -> bool {
+        self.resize_seq.load(Ordering::Acquire) == seq
+    }
+
+    fn resize_to_if_latest(&self, seq: u64, cols: u16, rows: u16) -> Result<bool, String> {
+        if !self.is_latest(seq) {
+            return Ok(false);
+        }
+        if let Ok(mut events) = self.events.lock() {
+            if let Some(size) = events.size.as_mut() {
+                size.num_cols = cols;
+                size.num_lines = rows;
+            }
+        }
+        self.terminal
+            .lock()
+            .map_err(|_| "terminal lock poisoned".to_string())?
+            .resize(alacritty_terminal::term::test::TermSize::new(
+                cols as usize,
+                rows as usize,
+            ));
+        if !self.is_latest(seq) {
+            return Ok(false);
+        }
+        let process = self
+            .process
+            .lock()
+            .map_err(|_| "PTY process lock poisoned".to_string())?;
+        if !self.is_latest(seq) {
+            return Ok(false);
+        }
+        process
+            .as_ref()
+            .ok_or_else(|| "PTY process closed".to_string())?
+            .resize(cols, rows)?;
+        Ok(true)
+    }
+
+    pub fn apply_if_latest(&self, seq: u64, cols: u16, rows: u16) -> Result<bool, String> {
+        if !self.resize_to_if_latest(seq, cols, rows)? {
+            return Ok(false);
+        }
+        self.proxy.send_event(Event::Wakeup);
+        Ok(true)
+    }
+
+    pub fn nudge_if_latest(&self, seq: u64, cols: u16, rows: u16) -> Result<bool, String> {
+        if cols <= 24 || !self.is_latest(seq) {
+            return Ok(false);
+        }
+        if !self.resize_to_if_latest(seq, cols - 1, rows)? {
+            return Ok(false);
+        }
+        std::thread::sleep(Duration::from_millis(45));
+        if !self.resize_to_if_latest(seq, cols, rows)? {
+            return Ok(false);
+        }
+        self.proxy.send_event(Event::Wakeup);
+        Ok(true)
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -375,6 +455,7 @@ impl TerminalSession {
             state,
             events,
             proxy,
+            resize_seq: Arc::new(AtomicU64::new(0)),
             reader_thread: Some(reader_thread),
             monitor_thread: Some(monitor_thread),
             #[cfg(windows)]
@@ -459,22 +540,19 @@ impl TerminalSession {
     }
 
     pub fn resize(&self, cols: u16, rows: u16) -> Result<(), String> {
-        if let Ok(mut events) = self.events.lock() {
-            if let Some(size) = events.size.as_mut() { size.num_cols = cols; size.num_lines = rows; }
+        let handle = self.resize_handle();
+        let seq = handle.next_seq();
+        handle.apply_if_latest(seq, cols, rows).map(|_| ())
+    }
+
+    pub fn resize_handle(&self) -> TerminalResizeHandle {
+        TerminalResizeHandle {
+            terminal: Arc::clone(&self.terminal),
+            process: Arc::clone(&self.process),
+            events: Arc::clone(&self.events),
+            proxy: self.proxy.clone(),
+            resize_seq: Arc::clone(&self.resize_seq),
         }
-        self.terminal
-            .lock()
-            .map_err(|_| "terminal lock poisoned".to_string())?
-            .resize(alacritty_terminal::term::test::TermSize::new(
-                cols as usize,
-                rows as usize,
-            ));
-        self.process
-            .lock()
-            .map_err(|_| "PTY process lock poisoned".to_string())?
-            .as_ref()
-            .ok_or_else(|| "PTY process closed".to_string())?
-            .resize(cols, rows)
     }
 
     pub fn set_cell_size(&self, width: u16, height: u16) {
@@ -1139,6 +1217,28 @@ fn indexed_color(index: u8) -> ColorSnapshot {
 mod tests {
     use super::*;
     use cm_pty::shell::PtySpawnSpec;
+
+    #[test]
+    fn terminal_resize_handle_is_send_and_sync() {
+        fn assert_send_sync<T: Send + Sync>() {}
+        assert_send_sync::<TerminalResizeHandle>();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn terminal_resize_handle_skips_stale_sequences_and_applies_latest() {
+        let session = TerminalSession::spawn(PtySpawnSpec::new("cmd.exe"), 80, 24).unwrap();
+        let handle = session.resize_handle();
+        let stale = handle.next_seq();
+        let latest = handle.next_seq();
+
+        assert!(!handle.is_latest(stale));
+        assert!(!handle.apply_if_latest(stale, 90, 27).unwrap());
+        assert!(handle.is_latest(latest));
+        assert!(handle.apply_if_latest(latest, 90, 27).unwrap());
+        let snapshot = session.snapshot().unwrap();
+        assert_eq!((snapshot.columns, snapshot.rows), (90, 27));
+    }
 
     #[cfg(windows)]
     #[test]

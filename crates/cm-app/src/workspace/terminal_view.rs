@@ -14,7 +14,9 @@ use crate::ui::{
     icons::{Icon, icon},
     theme::{TerminalColors, Theme},
 };
-use cm_terminal::{CellSnapshot, RenderSnapshot, SessionState, TerminalSession};
+use cm_terminal::{
+    CellSnapshot, RenderSnapshot, SessionState, TerminalResizeHandle, TerminalSession,
+};
 use gpui::{
     App, Bounds, ClipboardItem, ContentMask, Context, CursorStyle, ElementInputHandler,
     EntityInputHandler, EventEmitter, FocusHandle, Focusable, Font, FontFallbacks, FontFeatures,
@@ -214,6 +216,7 @@ pub(super) struct TerminalView {
     pub copy_on_select: bool,
     pub right_click_action: String,
     pub click_move_cursor: String,
+    pub layout_dragging: bool,
     clipboard_dir: PathBuf,
     pub agent: TabAgentTelemetry,
     pub is_active_tab: bool,
@@ -231,6 +234,7 @@ pub(super) struct TerminalView {
     synced_size: Option<(u16, u16)>,
     pending_resize: Option<(u16, u16)>,
     resize_seq: u64,
+    was_layout_dragging: bool,
     display_offset: usize,
     selecting: Option<(i32, usize)>,
     pending_click_cursor: Option<(i32, usize)>,
@@ -402,6 +406,7 @@ impl TerminalView {
             copy_on_select,
             right_click_action,
             click_move_cursor,
+            layout_dragging: false,
             clipboard_dir,
             agent: TabAgentTelemetry::default(),
             is_active_tab: true,
@@ -424,6 +429,7 @@ impl TerminalView {
             synced_size: None,
             pending_resize: None,
             resize_seq: 0,
+            was_layout_dragging: false,
             display_offset: 0,
             selecting: None,
             pending_click_cursor: None,
@@ -458,6 +464,7 @@ impl TerminalView {
     }
 
     pub fn sync_herdr_status(&mut self, herdr_status: AgentStatus, cx: &mut Context<Self>) -> bool {
+        self.agent.herdr_controlled = true;
         if self.agent.hook_controlled {
             return false;
         }
@@ -784,8 +791,103 @@ impl TerminalView {
     }
     pub fn shutdown(&mut self) {
         self.cancelled.store(true, Ordering::Release);
+        if let Some(session) = &self.session {
+            session.resize_handle().next_seq();
+        }
         self.session.take();
         self.state = SessionState::Exited(None);
+    }
+
+    fn dispatch_resize(
+        &mut self,
+        target: (u16, u16),
+        previous: (u16, u16),
+        handle: TerminalResizeHandle,
+        handle_seq: u64,
+        cx: &mut Context<Self>,
+    ) {
+        if self.cancelled.load(Ordering::Acquire)
+            || self.layout_dragging
+            || !handle.is_latest(handle_seq)
+            || (self.metrics.columns, self.metrics.rows) != target
+        {
+            return;
+        }
+        let Some(session) = self
+            .session
+            .as_ref()
+            .filter(|session| matches!(session.state(), SessionState::Running))
+        else {
+            return;
+        };
+
+        let output_bytes_before = session.activity().output_bytes;
+        let is_herdr = self.request.herdr_address.is_some();
+        let is_agy = cm_core::presets::find_preset(&self.request.cli_tool)
+            .is_some_and(|preset| preset.id == "agy");
+        let verify_width = should_verify_width_redraw(previous.0, target.0, is_herdr, is_agy);
+        let view_seq = self.resize_seq;
+        let cancelled = self.cancelled.clone();
+        let worker_cancelled = cancelled.clone();
+        let verify_handle = handle.clone();
+        self.pending_resize = None;
+        self.synced_size = Some(target);
+
+        let resize = cx
+            .background_executor()
+            .spawn(async move {
+                if worker_cancelled.load(Ordering::Acquire) || !handle.is_latest(handle_seq) {
+                    return Ok(false);
+                }
+                handle.apply_if_latest(handle_seq, target.0, target.1)
+            });
+        cx.spawn(async move |this, cx| {
+            if !matches!(resize.await, Ok(true)) {
+                return;
+            }
+
+            if verify_width {
+                cx.background_executor()
+                    .timer(Duration::from_millis(180))
+                    .await;
+                let should_nudge = this
+                    .update(cx, |this, _| {
+                        !cancelled.load(Ordering::Acquire)
+                            && !this.cancelled.load(Ordering::Acquire)
+                            && !this.layout_dragging
+                            && this.resize_seq == view_seq
+                            && this.pending_resize.is_none()
+                            && this.synced_size == Some(target)
+                            && (this.metrics.columns, this.metrics.rows) == target
+                            && matches!(this.state, SessionState::Running)
+                            && verify_handle.is_latest(handle_seq)
+                            && this.session.as_ref().is_some_and(|session| {
+                                matches!(session.state(), SessionState::Running)
+                                    && session.activity().output_bytes == output_bytes_before
+                            })
+                    })
+                    .unwrap_or(false);
+                if should_nudge {
+                    let nudge_cancelled = cancelled.clone();
+                    let nudge = cx.background_executor().spawn(async move {
+                        if nudge_cancelled.load(Ordering::Acquire)
+                            || !verify_handle.is_latest(handle_seq)
+                        {
+                            return Ok(false);
+                        }
+                        verify_handle.nudge_if_latest(handle_seq, target.0, target.1)
+                    });
+                    let _ = nudge.await;
+                }
+            }
+
+            let _ = this.update(cx, |this, cx| {
+                if !this.cancelled.load(Ordering::Acquire) && this.resize_seq == view_seq {
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
     }
 
     pub fn reset_terminal(&mut self, cx: &mut Context<Self>) {
@@ -808,40 +910,59 @@ impl TerminalView {
         self.pending_resize = None;
         self.resize_seq = self.resize_seq.wrapping_add(1);
 
-        if matches!(session.state(), SessionState::Running) {
+        if matches!(session.state(), SessionState::Running) && !self.layout_dragging {
             let (cols, rows) = self.synced_size.unwrap_or(self.spawned_size);
             if cols > 24 {
                 self.synced_size = Some((cols, rows));
-                let _ = session.resize(cols - 1, rows);
                 let cancelled = self.cancelled.clone();
                 let target = (cols, rows);
-                let resize_seq = self.resize_seq;
+                let view_seq = self.resize_seq;
+                let handle = session.resize_handle();
+                let handle_seq = handle.next_seq();
                 cx.spawn(async move |this, cx| {
                     cx.background_executor()
                         .timer(Duration::from_millis(35))
                         .await;
-                    let _ = this.update(cx, |this, cx| {
-                        if cancelled.load(Ordering::Acquire)
-                            || this.synced_size != Some(target)
-                            || this.resize_seq != resize_seq
-                            || this.pending_resize.is_some()
-                            || (this.metrics.columns, this.metrics.rows) != target
-                            || !this.bounds.is_some_and(|bounds| {
-                                should_sync_pty_bounds(
-                                    f32::from(bounds.size.width) + 24.,
-                                    f32::from(bounds.size.height) + 18.,
-                                )
-                            })
-                        {
-                            return;
-                        }
-                        if let Some(session) = &this.session
-                            && matches!(session.state(), SessionState::Running)
-                        {
-                            let _ = session.resize(target.0, target.1);
-                        }
-                        cx.notify();
-                    });
+                    let should_nudge = this
+                        .update(cx, |this, _| {
+                            !cancelled.load(Ordering::Acquire)
+                                && !this.cancelled.load(Ordering::Acquire)
+                                && !this.layout_dragging
+                                && this.synced_size == Some(target)
+                                && this.resize_seq == view_seq
+                                && this.pending_resize.is_none()
+                                && (this.metrics.columns, this.metrics.rows) == target
+                                && handle.is_latest(handle_seq)
+                                && this.session.as_ref().is_some_and(|session| {
+                                    matches!(session.state(), SessionState::Running)
+                                })
+                                && this.bounds.is_some_and(|bounds| {
+                                    should_sync_pty_bounds(
+                                        f32::from(bounds.size.width) + 24.,
+                                        f32::from(bounds.size.height) + 18.,
+                                    )
+                                })
+                        })
+                        .unwrap_or(false);
+                    if should_nudge {
+                        let nudge_cancelled = cancelled.clone();
+                        let worker = cx.background_executor().spawn(async move {
+                            if nudge_cancelled.load(Ordering::Acquire)
+                                || !handle.is_latest(handle_seq)
+                            {
+                                return Ok(false);
+                            }
+                            handle.nudge_if_latest(handle_seq, target.0, target.1)
+                        });
+                        let _ = worker.await;
+                        let _ = this.update(cx, |this, cx| {
+                            if !this.cancelled.load(Ordering::Acquire)
+                                && this.resize_seq == view_seq
+                            {
+                                cx.notify();
+                            }
+                        });
+                    }
                 })
                 .detach();
             }
@@ -1149,54 +1270,106 @@ impl TerminalView {
             window.paint_quad(fill(bounds, self.term_colors.bg));
         }
         self.metrics = metrics;
-        if let Some(session) = &self.session {
-            if should_sync_pty_bounds(
-                f32::from(bounds.size.width),
-                f32::from(bounds.size.height),
-            ) {
-                let target = (metrics.columns, metrics.rows);
+        let bounds_valid = should_sync_pty_bounds(
+            f32::from(bounds.size.width),
+            f32::from(bounds.size.height),
+        );
+        if self.layout_dragging {
+            if let Some(session) = &self.session {
+                if bounds_valid {
+                    session.set_cell_size(width.round() as u16, height.round() as u16);
+                }
+                if !self.was_layout_dragging {
+                    session.resize_handle().next_seq();
+                }
+            }
+            self.was_layout_dragging = true;
+            if self.pending_resize.take().is_some() {
+                self.resize_seq = self.resize_seq.wrapping_add(1);
+            }
+        } else if self.session.is_some() && bounds_valid {
+            let target = (metrics.columns, metrics.rows);
+            if let Some(session) = &self.session {
                 session.set_cell_size(width.round() as u16, height.round() as u16);
-                if self.synced_size.is_none() {
-                    if matches!(session.state(), SessionState::Running) {
-                        let _ = session.resize(target.0, target.1);
-                    }
-                    self.pending_resize = None;
+            }
+            let just_finished_drag = std::mem::take(&mut self.was_layout_dragging);
+            if self.synced_size.is_none() {
+                self.pending_resize = None;
+                if target == self.spawned_size && !just_finished_drag {
                     self.synced_size = Some(target);
-                } else if self.synced_size != Some(target) {
-                    if self.pending_resize != Some(target) {
-                        self.pending_resize = Some(target);
-                        self.resize_seq = self.resize_seq.wrapping_add(1);
-                        let seq = self.resize_seq;
-                        let cancelled = self.cancelled.clone();
-                        cx.spawn(async move |this, cx| {
-                            cx.background_executor()
-                                .timer(Duration::from_millis(75))
-                                .await;
-                            let _ = this.update(cx, |this, cx| {
-                                if cancelled.load(Ordering::Acquire)
-                                    || this.resize_seq != seq
-                                    || this.pending_resize != Some(target)
-                                {
-                                    return;
-                                }
-                                this.pending_resize = None;
-                                if this.synced_size != Some(target)
-                                    && let Some(session) = &this.session
-                                    && matches!(session.state(), SessionState::Running)
-                                {
-                                    let _ = session.resize(target.0, target.1);
-                                    this.synced_size = Some(target);
-                                    cx.notify();
-                                }
-                            });
-                        })
-                        .detach();
-                    }
-                } else if self.pending_resize.take().is_some() {
+                } else if self
+                    .session
+                    .as_ref()
+                    .is_some_and(|session| matches!(session.state(), SessionState::Running))
+                {
                     self.resize_seq = self.resize_seq.wrapping_add(1);
+                    let handle = self.session.as_ref().unwrap().resize_handle();
+                    let handle_seq = handle.next_seq();
+                    self.dispatch_resize(target, self.spawned_size, handle, handle_seq, cx);
+                } else {
+                    self.synced_size = Some(target);
+                }
+            } else if self.synced_size != Some(target) || just_finished_drag {
+                if self.pending_resize != Some(target) {
+                    self.pending_resize = Some(target);
+                    self.resize_seq = self.resize_seq.wrapping_add(1);
+                    let view_seq = self.resize_seq;
+                    let previous = self.synced_size.unwrap_or(self.spawned_size);
+                    let handle = self.session.as_ref().unwrap().resize_handle();
+                    let handle_seq = handle.next_seq();
+                    let cancelled = self.cancelled.clone();
+                    let delay = resize_debounce_ms(
+                        just_finished_drag,
+                        self.request.herdr_address.is_some(),
+                    );
+                    cx.spawn(async move |this, cx| {
+                        cx.background_executor()
+                            .timer(Duration::from_millis(delay))
+                            .await;
+                        let _ = this.update(cx, |this, cx| {
+                            let valid = !cancelled.load(Ordering::Acquire)
+                                && !this.cancelled.load(Ordering::Acquire)
+                                && this.resize_seq == view_seq
+                                && handle.is_latest(handle_seq)
+                                && !this.layout_dragging
+                                && this.pending_resize == Some(target)
+                                && (this.metrics.columns, this.metrics.rows) == target
+                                && this.bounds.is_some_and(|bounds| {
+                                    should_sync_pty_bounds(
+                                        f32::from(bounds.size.width) + 24.,
+                                        f32::from(bounds.size.height) + 18.,
+                                    )
+                                })
+                                && this.session.as_ref().is_some_and(|session| {
+                                    matches!(session.state(), SessionState::Running)
+                                });
+                            if !valid {
+                                if this.resize_seq == view_seq
+                                    && this.pending_resize == Some(target)
+                                {
+                                    this.pending_resize = None;
+                                    this.resize_seq = this.resize_seq.wrapping_add(1);
+                                    if let Some(session) = &this.session {
+                                        session.resize_handle().next_seq();
+                                    }
+                                }
+                                return;
+                            }
+                            this.dispatch_resize(target, previous, handle, handle_seq, cx);
+                        });
+                    })
+                    .detach();
                 }
             } else if self.pending_resize.take().is_some() {
                 self.resize_seq = self.resize_seq.wrapping_add(1);
+                if let Some(session) = &self.session {
+                    session.resize_handle().next_seq();
+                }
+            }
+        } else if self.pending_resize.take().is_some() {
+            self.resize_seq = self.resize_seq.wrapping_add(1);
+            if let Some(session) = &self.session {
+                session.resize_handle().next_seq();
             }
         }
         let Some(snapshot) = self.session.as_ref().and_then(|s| s.snapshot().ok()) else {
@@ -1471,6 +1644,20 @@ impl TerminalView {
 
 fn should_sync_pty_bounds(width: f32, height: f32) -> bool {
     width.is_finite() && height.is_finite() && width >= 120. && height >= 60.
+}
+
+fn resize_debounce_ms(just_finished_drag: bool, is_herdr: bool) -> u64 {
+    if just_finished_drag {
+        20
+    } else if is_herdr {
+        200
+    } else {
+        110
+    }
+}
+
+fn should_verify_width_redraw(prev_cols: u16, next_cols: u16, is_herdr: bool, is_agy: bool) -> bool {
+    (is_herdr || is_agy) && next_cols > 24 && next_cols.abs_diff(prev_cols) >= 20
 }
 
 fn key_modifiers(m: Modifiers) -> KeyModifiers {
@@ -2390,6 +2577,24 @@ mod tests {
         assert!(!should_sync_pty_bounds(640., f32::INFINITY));
         assert!(should_sync_pty_bounds(120., 60.));
         assert!(should_sync_pty_bounds(640., 400.));
+    }
+
+    #[test]
+    fn terminal_resize_debounce_prioritizes_drag_release_then_herdr() {
+        assert_eq!(resize_debounce_ms(true, true), 20);
+        assert_eq!(resize_debounce_ms(true, false), 20);
+        assert_eq!(resize_debounce_ms(false, true), 200);
+        assert_eq!(resize_debounce_ms(false, false), 110);
+    }
+
+    #[test]
+    fn large_width_redraw_verification_is_limited_to_herdr_and_agy() {
+        assert!(should_verify_width_redraw(95, 195, true, false));
+        assert!(should_verify_width_redraw(195, 95, false, true));
+        assert!(!should_verify_width_redraw(95, 114, true, false));
+        assert!(should_verify_width_redraw(20, 45, false, true));
+        assert!(!should_verify_width_redraw(5, 24, false, true));
+        assert!(!should_verify_width_redraw(80, 140, false, false));
     }
 
     #[test]

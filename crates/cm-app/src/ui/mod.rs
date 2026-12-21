@@ -670,6 +670,7 @@ impl AppView {
         self.dropdown = None;
         self.menu = None;
         self.workspace.herdr_menu = None;
+        self.workspace.herdr_group_menu = None;
         self.form_subscriptions.clear();
         self.sync_theme(cx);
         window.focus(&self.focus);
@@ -692,7 +693,9 @@ impl AppView {
         cx.notify();
     }
     fn escape(&mut self, _: &Escape, window: &mut Window, cx: &mut Context<Self>) {
-        if self.workspace.find_open {
+        if self.workspace.herdr_group_menu.take().is_some() {
+            cx.notify();
+        } else if self.workspace.find_open {
             self.close_terminal_find(window, cx);
         } else if self.dropdown.take().is_some()
             || self.menu.take().is_some()
@@ -702,6 +705,37 @@ impl AppView {
             cx.notify();
         } else {
             self.close_modal(window, cx);
+        }
+    }
+
+    fn finish_layout_resizes(&mut self, cx: &mut Context<Self>) {
+        let mut changed = false;
+        let mut settings_changed = false;
+        if self.herdr_resizing {
+            self.herdr_resizing = false;
+            changed = true;
+        }
+        if self.resizing {
+            self.resizing = false;
+            changed = true;
+            settings_changed = true;
+        }
+        if self.right_resizing {
+            self.right_resizing = false;
+            changed = true;
+            settings_changed = true;
+        }
+        if settings_changed
+            && let Err(error) = self
+                .state
+                .settings
+                .save(self.state.paths.settings_path())
+                .map_err(|error| error.to_string())
+        {
+            self.message(Err(error), cx);
+        }
+        if changed {
+            cx.notify();
         }
     }
     fn new_project_action(&mut self, _: &NewProject, window: &mut Window, cx: &mut Context<Self>) {
@@ -913,6 +947,7 @@ impl Render for AppView {
         let modal = self.render_modal(window, cx);
         let menu = self.render_context_menu(cx);
         let herdr_menu = self.render_herdr_context_menu(cx);
+        let herdr_group_menu = self.render_herdr_group_menu(cx);
         let dropdown = self.render_dropdown(window, cx);
         div()
             .id("app")
@@ -989,33 +1024,14 @@ impl Render for AppView {
                 gpui::MouseButton::Left,
                 cx.listener(|this, _, _, cx| {
                     this.finish_workspace_drag(cx);
-                    if this.herdr_resizing {
-                        this.herdr_resizing = false;
-                        cx.notify();
-                    }
-                    if this.resizing {
-                        this.resizing = false;
-                        let result = this
-                            .state
-                            .settings
-                            .save(this.state.paths.settings_path())
-                            .map_err(|e| e.to_string());
-                        if let Err(e) = result {
-                            this.message(Err(e), cx);
-                        }
-                    }
-                    if this.right_resizing {
-                        this.right_resizing = false;
-                        let result = this
-                            .state
-                            .settings
-                            .save(this.state.paths.settings_path())
-                            .map_err(|e| e.to_string());
-                        if let Err(e) = result {
-                            this.message(Err(e), cx);
-                        }
-                        cx.notify();
-                    }
+                    this.finish_layout_resizes(cx);
+                }),
+            )
+            .on_mouse_up_out(
+                gpui::MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    this.finish_workspace_drag(cx);
+                    this.finish_layout_resizes(cx);
                 }),
             )
             .child(titlebar)
@@ -1032,6 +1048,7 @@ impl Render for AppView {
                     .when_some(modal, |s, modal| s.child(modal))
                     .when_some(menu, |s, menu| s.child(menu))
                     .when_some(herdr_menu, |s, menu| s.child(menu))
+                    .when_some(herdr_group_menu, |s, menu| s.child(menu))
                     .when_some(dropdown, |s, dropdown| s.child(dropdown))
                     .when(self.busy, |s| {
                         s.child(

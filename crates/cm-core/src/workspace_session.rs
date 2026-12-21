@@ -22,6 +22,10 @@ pub struct SavedTab {
     pub title: String,
     #[serde(default)]
     pub shell_only: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub herdr_address: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cli_tool: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -227,12 +231,16 @@ mod tests {
                         cwd: Some("C:/a".into()),
                         title: "A".into(),
                         shell_only: false,
+                        herdr_address: None,
+                        cli_tool: None,
                     },
                     SavedTab {
                         project_id: None,
                         cwd: None,
                         title: "Shell".into(),
                         shell_only: true,
+                        herdr_address: None,
+                        cli_tool: None,
                     },
                 ],
                 active_index: 1,
@@ -246,6 +254,8 @@ mod tests {
                         cwd: Some("C:/b".into()),
                         title: "B".into(),
                         shell_only: true,
+                        herdr_address: None,
+                        cli_tool: None,
                     }],
                     active_index: 0,
                 }),
@@ -274,6 +284,8 @@ mod tests {
                             cwd: Some("C:/c".into()),
                             title: "C".into(),
                             shell_only: false,
+                            herdr_address: Some("herdr-c".into()),
+                            cli_tool: Some("agy".into()),
                         }],
                         active_index: 0,
                     },
@@ -312,6 +324,53 @@ mod tests {
         assert!(loaded.root.is_none());
         loaded.save(&path).unwrap();
         assert_eq!(WorkspaceSessionSnapshot::load(&path), Some(loaded));
+    }
+
+    #[test]
+    fn legacy_tabs_default_herdr_metadata_and_v2_round_trips_it() {
+        let legacy = serde_json::json!({
+            "version": 2,
+            "workspaces": [{
+                "root": {
+                    "kind": "leaf",
+                    "tabs": [{
+                        "project_id": null,
+                        "cwd": "C:/legacy",
+                        "title": "Legacy",
+                        "shell_only": false
+                    }],
+                    "active_index": 0
+                },
+                "focused_pane_index": 0
+            }],
+            "saved_at": "then"
+        });
+        let decoded: WorkspaceSessionSnapshot = serde_json::from_value(legacy).unwrap();
+        let SavedPaneNode::Leaf { tabs, .. } = &decoded.workspaces[0].root else {
+            panic!("expected a leaf pane");
+        };
+        assert_eq!(tabs[0].herdr_address, None);
+        assert_eq!(tabs[0].cli_tool, None);
+
+        let with_herdr = WorkspaceSessionSnapshot::new(SavedPaneNode::Leaf {
+            tabs: vec![SavedTab {
+                project_id: Some("agy-project".into()),
+                cwd: Some("C:/agy-project".into()),
+                title: "agy-project".into(),
+                shell_only: false,
+                herdr_address: Some("t1x".into()),
+                cli_tool: Some("agy".into()),
+            }],
+            active_index: 0,
+        });
+        let encoded = serde_json::to_value(&with_herdr).unwrap();
+        let saved_tab = &encoded["workspaces"][0]["root"]["tabs"][0];
+        assert_eq!(saved_tab["herdr_address"], "t1x");
+        assert_eq!(saved_tab["cli_tool"], "agy");
+        assert_eq!(
+            serde_json::from_value::<WorkspaceSessionSnapshot>(encoded).unwrap(),
+            with_herdr
+        );
     }
 
     #[test]

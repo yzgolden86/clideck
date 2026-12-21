@@ -39,7 +39,7 @@ use gpui::{
     anchored, canvas, deferred, div, hsla, img, linear_color_stop, linear_gradient, point,
     prelude::*, px, relative, rgb,
 };
-use herdr_bridge::{HerdrServerInfo, HerdrTerminalInfo, HerdrUpdateState};
+use herdr_bridge::{HerdrGroupMode, HerdrServerInfo, HerdrTerminalInfo, HerdrUpdateState};
 use history_timeline::{HistoricalTimelineResult, load_recent_history};
 use process_memory::{current_process_memory_bytes, format_memory_label};
 use std::{
@@ -315,6 +315,57 @@ pub(crate) struct HerdrMenu {
     pub position: Point<Pixels>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum HerdrRestoreAction {
+    Attach {
+        address: String,
+        cwd: Option<String>,
+        cli_tool: String,
+        project_id: String,
+        title: String,
+    },
+    Project {
+        project_id: String,
+        use_herdr: bool,
+    },
+    Shell,
+}
+
+fn resolve_herdr_restore_action(
+    saved: &SavedTab,
+    live: Option<&HerdrTerminalInfo>,
+    project: Option<(&str, bool)>,
+) -> HerdrRestoreAction {
+    if let (Some(address), Some(live)) = (saved.herdr_address.as_ref(), live) {
+        let cli_tool = live
+            .agent
+            .trim()
+            .is_empty()
+            .then(|| saved.cli_tool.clone().unwrap_or_default())
+            .unwrap_or_else(|| live.agent.clone());
+        return HerdrRestoreAction::Attach {
+            address: address.clone(),
+            cwd: live
+                .cwd
+                .as_ref()
+                .filter(|cwd| !cwd.trim().is_empty())
+                .cloned()
+                .or_else(|| saved.cwd.clone()),
+            cli_tool,
+            project_id: saved.project_id.clone().unwrap_or_default(),
+            title: saved.title.clone(),
+        };
+    }
+    if let Some((project_id, use_herdr)) = project {
+        HerdrRestoreAction::Project {
+            project_id: project_id.to_owned(),
+            use_herdr,
+        }
+    } else {
+        HerdrRestoreAction::Shell
+    }
+}
+
 #[derive(Default)]
 enum HistoryTimelineState {
     #[default]
@@ -361,6 +412,7 @@ pub(crate) struct WorkspaceHost {
     pane_menu: Option<PaneMenu>,
     close_confirm: Option<CloseConfirmPopover>,
     pub herdr_menu: Option<HerdrMenu>,
+    pub herdr_group_menu: Option<Point<Pixels>>,
     subagent_drawer_tab: Option<TabId>,
     agents_popover_open: bool,
     pub right_drawer: Option<RightDrawerTab>,
@@ -407,6 +459,7 @@ impl Default for WorkspaceHost {
             pane_menu: None,
             close_confirm: None,
             herdr_menu: None,
+            herdr_group_menu: None,
             subagent_drawer_tab: None,
             agents_popover_open: false,
             right_drawer: None,
@@ -945,11 +998,18 @@ impl AppView {
                 let entry = self.workspace.tabs.get(&tab)?;
                 let view = entry.view.read(cx);
                 let project = self.state.project(&view.request.project_id);
-                let shell_only = project.is_none()
-                    || (view.request.cli_tool.trim().is_empty()
-                        && project.is_some_and(|project| {
-                            project.build_effective_startup_cmd().is_some()
-                        }));
+                let herdr_address = view.request.herdr_address.clone();
+                let cli_tool = (!view.request.cli_tool.trim().is_empty())
+                    .then(|| view.request.cli_tool.clone());
+                let shell_only = if herdr_address.is_some() {
+                    false
+                } else {
+                    project.is_none()
+                        || (view.request.cli_tool.trim().is_empty()
+                            && project.is_some_and(|project| {
+                                project.build_effective_startup_cmd().is_some()
+                            }))
+                };
                 Some(SavedTab {
                     project_id: (!shell_only && !view.request.project_id.is_empty())
                         .then(|| view.request.project_id.clone()),
@@ -964,6 +1024,8 @@ impl AppView {
                         &view.request.title,
                     ),
                     shell_only,
+                    herdr_address,
+                    cli_tool,
                 })
             })
         else {
@@ -988,7 +1050,10 @@ impl AppView {
         let launches = self.workspace.restore_session_layouts(&snapshot);
         self.sidebar_hidden = snapshot.sidebar_hidden;
         self.workspace.restore_in_progress = true;
-        for (pane, tab_id, saved) in launches {
+        let (herdr_launches, ordinary_launches): (Vec<_>, Vec<_>) = launches
+            .into_iter()
+            .partition(|(_, _, saved)| saved.herdr_address.is_some());
+        for (pane, tab_id, saved) in ordinary_launches {
             let project = (!saved.shell_only)
                 .then(|| {
                     saved
@@ -1013,8 +1078,235 @@ impl AppView {
                 }
             }
         }
+        if !herdr_launches.is_empty() {
+            self.restore_herdr_workspace_tabs(herdr_launches, cx);
+            return;
+        }
         self.finish_workspace_restore(cx);
         cx.notify();
+    }
+
+    fn restore_herdr_workspace_tabs(
+        &mut self,
+        launches: Vec<(PaneId, TabId, SavedTab)>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(bin) = self
+            .workspace
+            .herdr_bin
+            .clone()
+            .or_else(herdr_bridge::find_herdr_core)
+        else {
+            for (pane, tab, saved) in launches {
+                self.restore_herdr_fallback(pane, tab, &saved, false, cx);
+            }
+            self.finish_workspace_restore(cx);
+            cx.notify();
+            return;
+        };
+        self.workspace.herdr_bin = Some(bin.clone());
+        let worker_bin = bin.clone();
+        let worker = cx
+            .background_executor()
+            .spawn(async move { herdr_bridge::refresh_herdr_snapshot(Some(&worker_bin)) });
+        cx.spawn(async move |this, cx| {
+            let (server, terminals) = worker.await;
+            let _ = this.update(cx, |this, cx| {
+                this.workspace.herdr_server = server;
+                this.workspace.herdr_terminals = terminals.clone();
+                let live_by_address: HashMap<String, HerdrTerminalInfo> = terminals
+                    .into_iter()
+                    .map(|terminal| (terminal.address.clone(), terminal))
+                    .collect();
+
+                for (fallback_pane, tab, saved) in launches {
+                    if !this.workspace.pending_restore_tabs.contains_key(&tab) {
+                        continue;
+                    }
+                    let target_pane = this
+                        .workspace
+                        .find_tab_group(tab)
+                        .and_then(|index| {
+                            this.workspace.workspaces[index].layout.root().find_tab(tab)
+                        })
+                        .or_else(|| {
+                            this.workspace
+                                .find_pane_group(fallback_pane)
+                                .map(|_| fallback_pane)
+                        });
+                    let Some(target_pane) = target_pane else {
+                        this.fail_restored_tab(tab, "目标分屏已关闭".into(), cx);
+                        continue;
+                    };
+                    let project_target = saved.project_id.as_deref().and_then(|project_id| {
+                        this.state
+                            .project(project_id)
+                            .map(|project| (project.id.as_str(), project.use_herdr))
+                    });
+                    let live = saved
+                        .herdr_address
+                        .as_deref()
+                        .and_then(|address| live_by_address.get(address));
+                    match resolve_herdr_restore_action(&saved, live, project_target) {
+                        HerdrRestoreAction::Attach {
+                            address,
+                            cwd,
+                            cli_tool,
+                            project_id,
+                            title,
+                        } => {
+                            let title = if title.trim().is_empty() {
+                                this.herdr_restore_title(
+                                    cwd.as_deref(),
+                                    &cli_tool,
+                                    &address,
+                                )
+                            } else {
+                                title
+                            };
+                            let request = OpenEmbeddedTerminal {
+                                project_id,
+                                title,
+                                cli_tool,
+                                spec: herdr_bridge::build_attach_spec(
+                                    &bin,
+                                    &address,
+                                    cwd.map(PathBuf::from),
+                                ),
+                                herdr_address: Some(address),
+                            };
+                            this.open_embedded_with_id_in_pane(
+                                tab,
+                                request,
+                                target_pane,
+                                false,
+                                cx,
+                            );
+                        }
+                        HerdrRestoreAction::Project {
+                            project_id,
+                            use_herdr,
+                        } => {
+                            if use_herdr {
+                                this.launch_in_herdr_for_restore(
+                                    &project_id,
+                                    target_pane,
+                                    tab,
+                                    cx,
+                                );
+                            } else if let Some(project) =
+                                this.state.project(&project_id).cloned()
+                            {
+                                match this.project_terminal_request(&project) {
+                                    Ok(request) => this.open_embedded_with_id_in_pane(
+                                        tab,
+                                        request,
+                                        target_pane,
+                                        false,
+                                        cx,
+                                    ),
+                                    Err(error) => this.fail_restored_tab(tab, error, cx),
+                                }
+                            } else {
+                                this.restore_herdr_fallback(
+                                    target_pane,
+                                    tab,
+                                    &saved,
+                                    true,
+                                    cx,
+                                );
+                            }
+                        }
+                        HerdrRestoreAction::Shell => {
+                            this.restore_herdr_fallback(
+                                target_pane,
+                                tab,
+                                &saved,
+                                true,
+                                cx,
+                            );
+                        }
+                    }
+                }
+                this.sync_herdr_tab_statuses(cx);
+                this.finish_workspace_restore(cx);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn restore_herdr_fallback(
+        &mut self,
+        pane: PaneId,
+        tab: TabId,
+        saved: &SavedTab,
+        herdr_available: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let project_target = saved.project_id.as_deref().and_then(|project_id| {
+            self.state
+                .project(project_id)
+                .map(|project| (project.id.as_str(), project.use_herdr))
+        });
+        match resolve_herdr_restore_action(saved, None, project_target) {
+            HerdrRestoreAction::Project {
+                project_id,
+                use_herdr,
+            } if use_herdr && herdr_available => {
+                self.launch_in_herdr_for_restore(&project_id, pane, tab, cx);
+            }
+            HerdrRestoreAction::Project { project_id, .. } => {
+                let request = self
+                    .state
+                    .project(&project_id)
+                    .cloned()
+                    .ok_or_else(|| "项目已删除".to_owned())
+                    .and_then(|project| self.project_terminal_request(&project));
+                match request {
+                    Ok(request) => {
+                        self.open_embedded_with_id_in_pane(tab, request, pane, false, cx);
+                    }
+                    Err(error) => self.fail_restored_tab(tab, error, cx),
+                }
+            }
+            HerdrRestoreAction::Shell | HerdrRestoreAction::Attach { .. } => {
+                match self.saved_shell_request(saved) {
+                    Ok(request) => {
+                        self.open_embedded_with_id_in_pane(tab, request, pane, false, cx);
+                    }
+                    Err(error) => self.fail_restored_tab(tab, error, cx),
+                }
+            }
+        }
+    }
+
+    fn herdr_restore_title(&self, cwd: Option<&str>, cli_tool: &str, address: &str) -> String {
+        let short_agent = herdr_bridge::short_agent_label(cli_tool);
+        let project_specs: Vec<(String, String)> = self
+            .state
+            .projects
+            .iter()
+            .map(|project| (self.state.path(project), project.name.clone()))
+            .collect();
+        let group_specs: Vec<(String, String)> = self
+            .state
+            .groups
+            .iter()
+            .map(|group| (group.bound_path.clone(), group.name.clone()))
+            .collect();
+        let fallback = if short_agent.is_empty() {
+            address
+        } else {
+            short_agent.as_str()
+        };
+        let (_, title, _) = herdr_bridge::resolve_project_group_label(
+            cwd,
+            Some(fallback),
+            &project_specs,
+            &group_specs,
+        );
+        title
     }
 
     fn finish_workspace_restore(&mut self, cx: &mut Context<Self>) {
@@ -1595,7 +1887,10 @@ impl AppView {
                     .as_ref()
                     .map(|path| path.to_string_lossy().into_owned()),
                 title: request.title.clone(),
-                shell_only: request.cli_tool.trim().is_empty(),
+                shell_only: request.herdr_address.is_none() && request.cli_tool.trim().is_empty(),
+                herdr_address: request.herdr_address.clone(),
+                cli_tool: (!request.cli_tool.trim().is_empty())
+                    .then(|| request.cli_tool.clone()),
             });
         self.sync_active_tab_flags(cx);
         if activate {
@@ -1678,20 +1973,51 @@ impl AppView {
         let bin = self.workspace.herdr_bin.as_ref()?;
         let cwd = info.cwd.as_ref().map(PathBuf::from);
         let short_agent = herdr_bridge::short_agent_label(&info.agent);
-        let folder = cwd
+        let project_specs: Vec<(String, String)> = self
+            .state
+            .projects
+            .iter()
+            .map(|project| (self.state.path(project), project.name.clone()))
+            .collect();
+        let group_specs: Vec<(String, String)> = self
+            .state
+            .groups
+            .iter()
+            .map(|group| (group.bound_path.clone(), group.name.clone()))
+            .collect();
+        let (_, resolved_title, _) = herdr_bridge::resolve_project_group_label(
+            info.cwd.as_deref(),
+            Some(short_agent.as_str()).filter(|label| !label.is_empty()),
+            &project_specs,
+            &group_specs,
+        );
+        let title = if info
+            .cwd
             .as_deref()
-            .and_then(|path| path.file_name())
-            .and_then(|name| name.to_str())
-            .unwrap_or("");
-        let title = if !folder.is_empty() {
-            folder.to_owned()
+            .is_some_and(|cwd| !cwd.trim().is_empty())
+            && !resolved_title.trim().is_empty()
+        {
+            resolved_title
         } else if !short_agent.is_empty() {
             short_agent
         } else {
             info.address.clone()
         };
+        let project_id = info.cwd.as_deref().and_then(|cwd| {
+            let cwd = herdr_bridge::normalize_path_key(cwd);
+            let mut matching = self
+                .state
+                .projects
+                .iter()
+                .filter(|project| {
+                    herdr_bridge::normalize_path_key(&self.state.path(project)) == cwd
+                })
+                .map(|project| project.id.as_str());
+            let project_id = matching.next()?;
+            matching.next().is_none().then(|| project_id.to_owned())
+        });
         Some(OpenEmbeddedTerminal {
-            project_id: String::new(),
+            project_id: project_id.unwrap_or_default(),
             title,
             cli_tool: info.agent.clone(),
             spec: herdr_bridge::build_attach_spec(bin, &info.address, cwd),
@@ -1942,6 +2268,81 @@ impl AppView {
                     .position(menu.position)
                     .snap_to_window()
                     .child(items),
+            )
+            .with_priority(3)
+            .into_any_element(),
+        )
+    }
+
+    pub fn render_herdr_group_menu(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let position = self.workspace.herdr_group_menu?;
+        let mode = HerdrGroupMode::from_setting(&self.state.settings.herdr_group_mode);
+        let t = self.t();
+        let teal: Hsla = rgb(0x14b8a6).into();
+        let mut entries = div()
+            .id("herdr-group-mode-menu")
+            .w(px(164.))
+            .p(px(5.))
+            .rounded(px(10.))
+            .bg(t.surface)
+            .border_1()
+            .border_color(t.border_strong)
+            .shadow_lg()
+            .occlude()
+            .on_mouse_down_out(cx.listener(|this, _, _, cx| {
+                this.workspace.herdr_group_menu = None;
+                cx.notify();
+            }));
+
+        for (target, id, mark, label) in [
+            (
+                HerdrGroupMode::Project,
+                "herdr-group-option-project",
+                Icon::Folder,
+                "按项目分类",
+            ),
+            (
+                HerdrGroupMode::Agent,
+                "herdr-group-option-agent",
+                Icon::Cpu,
+                "按智能体分类",
+            ),
+        ] {
+            let selected = target == mode;
+            entries = entries.child(
+                button(id, "", ButtonStyle::Ghost, t)
+                    .w_full()
+                    .h(px(30.))
+                    .px(px(8.))
+                    .rounded(px(7.))
+                    .justify_between()
+                    .text_color(if selected { t.text } else { t.text_secondary })
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(8.))
+                            .child(icon(mark, 13., teal))
+                            .child(crate::i18n::tr(label)),
+                    )
+                    .when(selected, |row| {
+                        row.child(icon(Icon::Check, 12.5, t.green))
+                    })
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.state.settings.herdr_group_mode = target.as_setting().into();
+                        let _ = this.state.settings.save(this.state.paths.settings_path());
+                        this.workspace.herdr_group_menu = None;
+                        cx.notify();
+                    })),
+            );
+        }
+
+        Some(
+            deferred(
+                anchored()
+                    .position(position)
+                    .snap_to_window()
+                    .child(entries),
             )
             .with_priority(3)
             .into_any_element(),
@@ -2703,12 +3104,13 @@ impl AppView {
         }
     }
 
-    pub fn finish_workspace_drag(&mut self, cx: &Context<Self>) {
+    pub fn finish_workspace_drag(&mut self, cx: &mut Context<Self>) {
         let changed = self.workspace.dragging.is_some();
         self.workspace.dragging = None;
         self.workspace.tab_drop = None;
         if changed {
             self.save_workspace_session(cx);
+            cx.notify();
         }
     }
 
@@ -3087,6 +3489,9 @@ impl AppView {
                     let size = (settings.terminal_font_size + self.workspace.zoom).clamp(8., 40.);
                     let line_height = settings.terminal_line_height;
                     let cursor_style = settings.terminal_cursor_style.clone();
+                    let layout_dragging = self.workspace.dragging.is_some()
+                        || self.resizing
+                        || self.right_resizing;
                     view.update(cx, |view, _| {
                         view.theme = t;
                         view.term_colors = term_colors;
@@ -3098,6 +3503,7 @@ impl AppView {
                         view.copy_on_select = settings.copy_on_select;
                         view.right_click_action = settings.right_click_action.clone();
                         view.click_move_cursor = settings.click_move_cursor.clone();
+                        view.layout_dragging = layout_dragging;
                     });
                 }
 
@@ -7889,9 +8295,11 @@ fn find_pane(node: &PaneNode, pane: PaneId) -> Option<&PaneNode> {
 #[cfg(test)]
 mod tests {
     use super::{
-        TabDropZone, WorkspaceHost, collect_pane_tabs, display_tab_title, resolve_drop_zone,
-        restore_pane_layout, right_drawer_bounds, save_pane_node,
+        HerdrRestoreAction, TabDropZone, WorkspaceHost, collect_pane_tabs, display_tab_title,
+        resolve_drop_zone, resolve_herdr_restore_action, restore_pane_layout, right_drawer_bounds,
+        save_pane_node,
     };
+    use super::herdr_bridge::HerdrTerminalInfo;
     use cm_core::workspace_session::{
         SavedPaneNode, SavedSplitAxis, SavedTab, SavedWorkspaceTab, WorkspaceSessionSnapshot,
     };
@@ -7905,6 +8313,8 @@ mod tests {
                 cwd: Some(format!("E:/Dev/{title}")),
                 title: title.into(),
                 shell_only,
+                herdr_address: None,
+                cli_tool: None,
             }],
             active_index: 0,
         }
@@ -7946,6 +8356,61 @@ mod tests {
         assert_eq!(host.maximized(), Some(split_pane));
         assert_eq!(host.find_tab_group(first_tab), Some(first_index));
         assert_ne!(first_id, other_id);
+    }
+
+    #[test]
+    fn live_herdr_restore_reattaches_address_and_preserves_cli_tool() {
+        let saved = SavedTab {
+            project_id: Some("agy-project".into()),
+            cwd: Some("E:/Dev/agy-project".into()),
+            title: "agy-project".into(),
+            shell_only: false,
+            herdr_address: Some("t1x".into()),
+            cli_tool: Some("agy".into()),
+        };
+        let live = HerdrTerminalInfo {
+            address: "t1x".into(),
+            agent: String::new(),
+            cwd: Some("E:/Dev/agy-project".into()),
+            state: "running".into(),
+            status: None,
+            turn: 0,
+            where_label: None,
+        };
+
+        assert_eq!(
+            resolve_herdr_restore_action(&saved, Some(&live), None),
+            HerdrRestoreAction::Attach {
+                address: "t1x".into(),
+                cwd: Some("E:/Dev/agy-project".into()),
+                cli_tool: "agy".into(),
+                project_id: "agy-project".into(),
+                title: "agy-project".into(),
+            }
+        );
+    }
+
+    #[test]
+    fn dead_herdr_restore_falls_back_to_project_or_shell() {
+        let saved = SavedTab {
+            project_id: Some("project-1".into()),
+            cwd: Some("E:/Dev/project-1".into()),
+            title: "project-1".into(),
+            shell_only: false,
+            herdr_address: Some("expired".into()),
+            cli_tool: Some("hermes".into()),
+        };
+        assert_eq!(
+            resolve_herdr_restore_action(&saved, None, Some(("project-1", true))),
+            HerdrRestoreAction::Project {
+                project_id: "project-1".into(),
+                use_herdr: true,
+            }
+        );
+        assert_eq!(
+            resolve_herdr_restore_action(&saved, None, None),
+            HerdrRestoreAction::Shell
+        );
     }
 
     #[test]
@@ -8150,12 +8615,16 @@ mod tests {
                         cwd: Some("E:/Dev/a".into()),
                         title: "项目A".into(),
                         shell_only: false,
+                        herdr_address: None,
+                        cli_tool: None,
                     },
                     SavedTab {
                         project_id: Some("p2".into()),
                         cwd: Some("E:/Dev/b".into()),
                         title: "项目B".into(),
                         shell_only: false,
+                        herdr_address: None,
+                        cli_tool: None,
                     },
                 ],
                 active_index: 1,
@@ -8166,6 +8635,8 @@ mod tests {
                     cwd: Some("E:/Dev/c".into()),
                     title: "Shell".into(),
                     shell_only: true,
+                    herdr_address: None,
+                    cli_tool: None,
                 }],
                 active_index: 0,
             }),

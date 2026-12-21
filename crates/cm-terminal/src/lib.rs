@@ -8,5 +8,5 @@ pub use manager::{
 };
 pub use session::{
     CellSnapshot, ColorSnapshot, CursorSnapshot, RenderSnapshot, SessionActivity, SessionState,
-    TerminalModes, TerminalSession, TimelineJumpResult,
+    TerminalModes, TerminalResizeHandle, TerminalSession, TimelineJumpResult,
 };

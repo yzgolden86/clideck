@@ -285,6 +285,7 @@ pub(crate) struct TabAgentTelemetry {
     pub screen_subagent_count: usize,
     pub seen_running: bool,
     pub hook_controlled: bool,
+    pub herdr_controlled: bool,
     pub last_bell_count: u64,
     pub last_output_bytes: u64,
     pub last_output_seen_at: Option<Instant>,
@@ -608,6 +609,10 @@ impl TabAgentTelemetry {
             }
         }
 
+        if self.hook_controlled || self.herdr_controlled {
+            return;
+        }
+
         let new_bytes = activity.output_bytes > self.last_output_bytes;
         if new_bytes {
             self.last_output_bytes = activity.output_bytes;
@@ -616,10 +621,6 @@ impl TabAgentTelemetry {
         let new_bell = activity.bell_count > self.last_bell_count;
         if new_bell {
             self.last_bell_count = activity.bell_count;
-        }
-
-        if self.hook_controlled {
-            return;
         }
 
         let title_spinning = osc_title.is_some_and(has_spinner_or_active_title);
@@ -633,7 +634,7 @@ impl TabAgentTelemetry {
             .is_some_and(|t| now.duration_since(t) < Duration::from_millis(1600));
         let quiet_long_enough = self
             .last_output_seen_at
-            .is_some_and(|t| now.duration_since(t) >= Duration::from_secs(2));
+            .is_some_and(|t| now.duration_since(t) >= Duration::from_secs(4));
 
         if screen_attention || (new_bell && !tab_focused) {
             self.transition_to(AgentStatus::Attention, now);
@@ -650,7 +651,10 @@ impl TabAgentTelemetry {
             self.transition_to(AgentStatus::Done, now);
             self.seen_running = false;
             self.status_detail = Some("本轮已完成".into());
-        } else if !recent_output && self.status == AgentStatus::Running {
+        } else if !recent_output
+            && (screen_prompt || quiet_long_enough)
+            && self.status == AgentStatus::Running
+        {
             if !tab_focused && self.seen_running {
                 self.transition_to(AgentStatus::Done, now);
                 self.seen_running = false;
@@ -1060,6 +1064,78 @@ mod tests {
         telemetry.transition_to(AgentStatus::Done, started + Duration::from_secs(252));
         assert_eq!(telemetry.duration_label(started + Duration::from_secs(300)).as_deref(), Some("4m12s"));
         assert!(telemetry.run_started_at.is_none());
+    }
+
+    #[test]
+    fn herdr_controlled_status_ignores_terminal_quiet_timeout_but_honors_exit() {
+        let now = Instant::now();
+        let mut telemetry = TabAgentTelemetry {
+            herdr_controlled: true,
+            seen_running: true,
+            last_output_seen_at: Some(now - Duration::from_secs(8)),
+            ..TabAgentTelemetry::default()
+        };
+        telemetry.transition_to(AgentStatus::Running, now - Duration::from_secs(10));
+
+        telemetry.update_from_terminal(
+            SessionState::Running,
+            None,
+            SessionActivity {
+                output_bytes: 1,
+                ..SessionActivity::default()
+            },
+            &[],
+            false,
+            now,
+        );
+        assert_eq!(telemetry.status, AgentStatus::Running);
+
+        telemetry.update_from_terminal(
+            SessionState::Exited(Some(7)),
+            None,
+            SessionActivity::default(),
+            &[],
+            false,
+            now + Duration::from_millis(20),
+        );
+        assert_eq!(telemetry.status, AgentStatus::Failed);
+        assert_eq!(telemetry.status_detail.as_deref(), Some("退出码 7"));
+    }
+
+    #[test]
+    fn terminal_status_keeps_running_through_short_tool_call_pauses() {
+        let now = Instant::now();
+        let mut telemetry = TabAgentTelemetry {
+            seen_running: true,
+            last_output_bytes: 10,
+            last_output_seen_at: Some(now - Duration::from_secs(3)),
+            ..TabAgentTelemetry::default()
+        };
+        telemetry.transition_to(AgentStatus::Running, now - Duration::from_secs(10));
+        let activity = SessionActivity {
+            output_bytes: 10,
+            ..SessionActivity::default()
+        };
+
+        telemetry.update_from_terminal(
+            SessionState::Running,
+            None,
+            activity,
+            &[],
+            false,
+            now,
+        );
+        assert_eq!(telemetry.status, AgentStatus::Running);
+
+        telemetry.update_from_terminal(
+            SessionState::Running,
+            None,
+            activity,
+            &[],
+            false,
+            now + Duration::from_secs(1),
+        );
+        assert_eq!(telemetry.status, AgentStatus::Done);
     }
 
     #[test]

@@ -62,6 +62,19 @@ pub fn current_locale() -> Locale {
     }
 }
 
+pub fn herdr_group_badge(is_agent: bool) -> &'static str {
+    match (current_locale(), is_agent) {
+        (Locale::ZhCn, false) => "项目",
+        (Locale::ZhCn, true) => "智能体",
+        (Locale::En, false) => "Project",
+        (Locale::En, true) => "Agent",
+        (Locale::ZhTw, false) => "專案",
+        (Locale::ZhTw, true) => "智能體",
+        (Locale::Ja, false) => "案件",
+        (Locale::Ja, true) => "AI",
+    }
+}
+
 /// Translate a Simplified Chinese source string into the active locale.
 /// Returns a static `&'static str` with zero heap allocations.
 pub fn tr(zh: &'static str) -> &'static str {
@@ -124,9 +137,16 @@ fn lookup(locale: Locale, zh: &str) -> Option<&'static str> {
         "左右拖动调整宽度 · 双击恢复默认" => ("Drag horizontally to resize · Double-click to reset", "左右拖動調整寬度 · 雙擊恢復預設", "左右ドラッグで幅調整・ダブルクリックで初期化"),
         "上下拖动调整高度 · 双击恢复默认" => ("Drag vertically to resize · Double-click to reset", "上下拖動調整高度 · 雙擊恢復預設", "上下ドラッグで高さ調整・ダブルクリックで初期化"),
         "刷新 Herdr 会话列表" => ("Refresh Herdr sessions", "重新整理 Herdr 工作階段列表", "Herdr セッションを更新"),
-        "Herdr 活跃会话" => ("Active Herdr Sessions", "Herdr 活躍工作階段", "Herdr アクティブセッション"),
+        "Herdr 活跃会话" => ("Herdr Live", "Herdr 活躍會話", "Herdr セッション"),
         "按项目" => ("By Project", "按專案", "プロジェクト別"),
         "按智能体" => ("By Agent", "按智能體", "エージェント別"),
+        "按项目分类" => ("Group by Project", "按專案分類", "プロジェクト別に分類"),
+        "按智能体分类" => ("Group by Agent", "按智能體分類", "エージェント別に分類"),
+        "切换 Herdr 会话分类方式" => (
+            "Switch Herdr session grouping",
+            "切換 Herdr 工作階段分類方式",
+            "Herdr セッション分類を切替",
+        ),
         "按项目分组显示 Herdr 会话" => (
             "Group Herdr sessions by project",
             "按專案分組顯示 Herdr 工作階段",
@@ -827,6 +847,58 @@ mod tests {
             assert_eq!(tr("按项目"), project);
             assert_eq!(tr("按智能体"), agent);
             assert_eq!(tr("重置终端状态"), reset);
+        }
+        set_locale("zh-CN");
+    }
+
+    #[test]
+    fn herdr_group_switcher_strings_cover_all_locales() {
+        let _guard = LOCALE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        for (locale, herdr, group_project, group_agent, switcher, project, agent) in [
+            (
+                "zh-CN",
+                "Herdr 活跃会话",
+                "按项目分类",
+                "按智能体分类",
+                "切换 Herdr 会话分类方式",
+                "项目",
+                "智能体",
+            ),
+            (
+                "en",
+                "Herdr Live",
+                "Group by Project",
+                "Group by Agent",
+                "Switch Herdr session grouping",
+                "Project",
+                "Agent",
+            ),
+            (
+                "zh-TW",
+                "Herdr 活躍會話",
+                "按專案分類",
+                "按智能體分類",
+                "切換 Herdr 工作階段分類方式",
+                "專案",
+                "智能體",
+            ),
+            (
+                "ja",
+                "Herdr セッション",
+                "プロジェクト別に分類",
+                "エージェント別に分類",
+                "Herdr セッション分類を切替",
+                "案件",
+                "AI",
+            ),
+        ] {
+            set_locale(locale);
+            assert_eq!(tr("Herdr 活跃会话"), herdr);
+            assert_eq!(tr("按项目分类"), group_project);
+            assert_eq!(tr("按智能体分类"), group_agent);
+            assert_eq!(tr("切换 Herdr 会话分类方式"), switcher);
+            assert_eq!(herdr_group_badge(false), project);
+            assert_eq!(herdr_group_badge(true), agent);
         }
         set_locale("zh-CN");
     }
