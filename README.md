@@ -10,17 +10,17 @@
 
 ![CliDeck Independent Workspace Split](docs/screenshots/v030-split-workspace.png)
 
-## 实测轻量指标（`v0.3.1` Release `clideck.exe`）
+## 实测轻量指标（`v0.3.2` Release `clideck.exe`）
 
 | 指标 | 实测结果 |
 | --- | --- |
-| Windows 安装包体积 | **5.79 MB**（Inno Setup 原生安装程序 `CliDeck-Setup-0.3.1-x64.exe`，免管理员权限，支持覆盖升级） |
-| 单文件 Release 体积 | **13.51 MB**（PE32+ AMD64 原生 Windows GUI，无控制台黑框，内嵌高清品牌图标与多语言词库） |
-| 空载常驻内存（Working Set） | **~66 MiB**（单一原生进程，零 WebView2 / 零 Chromium / 零 V8 内存膨胀；关闭抽屉/弹窗即刻释放内存） |
-| 双分屏 AI CLI 实时终端内存 | **~80 MiB**（含 2 个实时 ConPTY 会话与本地 Hook 监听） |
+| Windows 安装包体积 | **~5.8 MB**（Inno Setup 原生安装程序 `CliDeck-Setup-0.3.2-x64.exe`，免管理员权限，支持覆盖升级） |
+| 单文件 Release 体积 | **13.60 MB**（PE32+ AMD64 原生 Windows GUI，无控制台黑框，内嵌高清品牌图标与多语言词库） |
+| 空载常驻内存（Working Set） | **~53 MiB**（单一原生进程，零 WebView2 / 零 Chromium / 零 V8 内存膨胀；空闲零无效重绘） |
+| 终端运行态内存 | **~70–80 MiB**（每标签 4,000 行低占用回滚缓冲，长驻多标签显著省内存） |
 | 初始终端满屏尺寸验证 | 启动首帧即按整数像素对齐实际窗格尺寸，中文字体锐利清晰 |
 | 关闭终端与退出残留进程 | **0**（Windows Job Object `KILL_ON_JOB_CLOSE` 原子托管；Herdr 编排模式可按需后台保活） |
-| 自动化测试 | **203 / 203** 全量通过，`-Dwarnings` 零警告 |
+| 自动化测试 | **215 / 215** 全量通过，`-Dwarnings` 零警告 |
 
 ---
 
@@ -43,7 +43,7 @@
 - **工作区会话持久化（v2）**：自动记录并可在欢迎页一键恢复上次打开的全部独立标签、分屏比例、焦点窗格及侧边栏折叠状态，也可在设置中开启启动自动恢复。
 
 ### 3. 原生 GPU 终端与精细交互打磨
-- **高性能 ConPTY + 锐利中文字体渲染**：基于 `alacritty_terminal` + 原生 Windows ConPTY，网格字号与单元格宽度自动整数像素对齐，内置 `HarmonyOS Sans` / `Noto Sans SC` / `MiSans` 中文回退链；支持 10,000 行回滚缓冲、终端内查找（`Ctrl+Shift+F`）、`Ctrl+Click` 打开 URL / 本地文件与 `[Image #1]` 预览、中文全角标点 IME 与 `Shift+Enter` 多行软换行。
+- **高性能 ConPTY、防乱码加固与锐利中文字体渲染**：基于 `alacritty_terminal` + 原生 Windows ConPTY，网格字号与单元格宽度自动整数像素对齐，内置 `HarmonyOS Sans` / `Noto Sans SC` / `MiSans` 中文回退链；支持 4,000 行低内存回滚缓冲、75ms Resize 防抖与最小化保护、Shell 提示符残留模式自动解防（防止 TUI 异常退出后粘贴乱码）、一键**「重置终端状态」**、终端内查找（`Ctrl+Shift+F`）、`Ctrl+Click` 打开 URL / 本地文件与 `[Image #1]` 预览、中文全角标点 IME 与 `Shift+Enter` 多行软换行。
 - **终端点击定位输入光标**：在当前输入行**左键轻点**即可直接移动光标插入/修改文字（精准识别中文双宽字符，不干扰按住左键框选复制与点击输出区），支持在设置中切换为 `左键点击`（默认）/ `Alt + 左键` / `禁用`。
 - **终端历史指令隔离 & 剪贴板图片直贴**：支持按标签页 / 按项目 / 系统全局隔离 PowerShell / Git Bash 的 `↑` 历史命令；`Ctrl+V` / `Alt+V` 原生粘贴剪贴板图片并自动记录到会话素材。
 
@@ -55,7 +55,7 @@
   - 时间轴支持纯内存实时节点追踪（点击跳转回滚行并高亮），并可按需读取 Codex / Claude Code 会话尾部 3MB「近期历史」提问。
 
 ### 5. Herdr Core 多智能体编排 & Prompt 片段库
-- **Herdr Core 按需集成**：支持项目级开关或右键以 Herdr 编排模式启动，实现关闭标签仅断开视图、后台持续运行与多智能体互通分屏；侧边栏可折叠/调高管理全部活跃 Herdr 会话，并支持客户端内一键热更新 `herdr-core`。
+- **Herdr Core 按需集成与会话分类**：支持项目级开关或右键以 Herdr 编排模式启动，实现关闭标签仅断开视图、后台持续运行与多智能体互通分屏；侧边栏「Herdr 活跃会话」支持**按项目（默认）/ 按智能体**即时切换分类与子分组折叠展开、拖拽调高，并支持客户端内一键热更新 `herdr-core`。
 - **Prompt 片段库（`Ctrl+Shift+P`）**：支持分类筛选、置顶、关键词搜索、一键填入当前终端或**群发同步填入当前可见的全部分屏**。
 
 ### 6. 四语即时切换 & 4 栏导航式设置中心（`Ctrl+,`）

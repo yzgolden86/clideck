@@ -229,6 +229,8 @@ pub(super) struct TerminalView {
     metrics: GridMetrics,
     spawned_size: (u16, u16),
     synced_size: Option<(u16, u16)>,
+    pending_resize: Option<(u16, u16)>,
+    resize_seq: u64,
     display_offset: usize,
     selecting: Option<(i32, usize)>,
     pending_click_cursor: Option<(i32, usize)>,
@@ -291,16 +293,22 @@ impl TerminalView {
         let cancellation = cancelled.clone();
         let fg_rgb = term_colors.fg_rgb;
         let bg_rgb = term_colors.bg_rgb;
+        let suppress_initial_replies = request
+            .herdr_address
+            .is_some()
+            .then_some(Duration::from_millis(350))
+            .unwrap_or(Duration::ZERO);
         let worker = cx.background_executor().spawn(async move {
             if cancellation.load(Ordering::Acquire) {
                 return Err("terminal closed".into());
             }
-            let session = TerminalSession::spawn_with_scrollback(
+            let session = TerminalSession::spawn_with_options(
                 spec,
                 spawn_cols,
                 spawn_rows,
-                10_000,
+                4_000,
                 Some(wake),
+                suppress_initial_replies,
             )?;
             session.set_theme_colors(fg_rgb, bg_rgb);
             if cancellation.load(Ordering::Acquire) {
@@ -317,19 +325,8 @@ impl TerminalView {
                 match session {
                     Ok(session) => {
                         session.set_theme_colors(this.term_colors.fg_rgb, this.term_colors.bg_rgb);
-                        if this.bounds.is_some() {
-                            session.set_cell_size(
-                                this.metrics.width.round() as u16,
-                                this.metrics.height.round() as u16,
-                            );
-                            let measured = (this.metrics.columns, this.metrics.rows);
-                            if measured != this.spawned_size
-                                && matches!(session.state(), SessionState::Running)
-                            {
-                                let _ = session.resize(measured.0, measured.1);
-                            }
-                            this.synced_size = Some(measured);
-                        }
+                        this.pending_resize = None;
+                        this.synced_size = None;
                         this.state = session.state();
                         this.title = session.title();
                         this.session = Some(session);
@@ -425,6 +422,8 @@ impl TerminalView {
             ),
             spawned_size: (spawn_cols, spawn_rows),
             synced_size: None,
+            pending_resize: None,
+            resize_seq: 0,
             display_offset: 0,
             selecting: None,
             pending_click_cursor: None,
@@ -458,11 +457,12 @@ impl TerminalView {
         cx.notify();
     }
 
-    pub fn sync_herdr_status(&mut self, herdr_status: AgentStatus, cx: &mut Context<Self>) {
+    pub fn sync_herdr_status(&mut self, herdr_status: AgentStatus, cx: &mut Context<Self>) -> bool {
         if self.agent.hook_controlled {
-            return;
+            return false;
         }
         let previous = self.agent.status;
+        let previous_detail = self.agent.status_detail.clone();
         let effectively_focused =
             self.is_active_tab && super::agent_monitor::is_app_window_foreground();
         let next = match herdr_status {
@@ -512,8 +512,13 @@ impl TerminalView {
             ) {
                 cx.emit(TerminalEvent::NeedsAttention);
             }
+        }
+        if next != previous || self.agent.status_detail != previous_detail {
             cx.emit(TerminalEvent::Changed);
             cx.notify();
+            true
+        } else {
+            false
         }
     }
 
@@ -782,6 +787,71 @@ impl TerminalView {
         self.session.take();
         self.state = SessionState::Exited(None);
     }
+
+    pub fn reset_terminal(&mut self, cx: &mut Context<Self>) {
+        let Some(session) = &self.session else {
+            return;
+        };
+        if let Err(error) = session.reset_terminal_state() {
+            cx.emit(TerminalEvent::Notice(Err(error)));
+            return;
+        }
+        self.display_offset = 0;
+        self.selecting = None;
+        self.pending_click_cursor = None;
+        self.composition = Composition::default();
+        self.highlight_line = None;
+        self.hovered_link = None;
+        self.search_matches.clear();
+        self.search_index = 0;
+        self.wheel_remainder = 0.;
+        self.pending_resize = None;
+        self.resize_seq = self.resize_seq.wrapping_add(1);
+
+        if matches!(session.state(), SessionState::Running) {
+            let (cols, rows) = self.synced_size.unwrap_or(self.spawned_size);
+            if cols > 24 {
+                self.synced_size = Some((cols, rows));
+                let _ = session.resize(cols - 1, rows);
+                let cancelled = self.cancelled.clone();
+                let target = (cols, rows);
+                let resize_seq = self.resize_seq;
+                cx.spawn(async move |this, cx| {
+                    cx.background_executor()
+                        .timer(Duration::from_millis(35))
+                        .await;
+                    let _ = this.update(cx, |this, cx| {
+                        if cancelled.load(Ordering::Acquire)
+                            || this.synced_size != Some(target)
+                            || this.resize_seq != resize_seq
+                            || this.pending_resize.is_some()
+                            || (this.metrics.columns, this.metrics.rows) != target
+                            || !this.bounds.is_some_and(|bounds| {
+                                should_sync_pty_bounds(
+                                    f32::from(bounds.size.width) + 24.,
+                                    f32::from(bounds.size.height) + 18.,
+                                )
+                            })
+                        {
+                            return;
+                        }
+                        if let Some(session) = &this.session
+                            && matches!(session.state(), SessionState::Running)
+                        {
+                            let _ = session.resize(target.0, target.1);
+                        }
+                        cx.notify();
+                    });
+                })
+                .detach();
+            }
+        }
+        cx.emit(TerminalEvent::Notice(Ok(
+            crate::i18n::tr("已重置终端状态").into(),
+        )));
+        cx.notify();
+    }
+
     pub fn running(&self) -> bool {
         matches!(self.state, SessionState::Running)
     }
@@ -828,6 +898,19 @@ impl TerminalView {
             .as_ref()
             .map(|s| s.modes())
             .unwrap_or_default();
+        let stale_windows_shell_prompt = self
+            .session
+            .as_ref()
+            .is_some_and(|session| {
+                modes.kitty_keyboard
+                    && !modes.alternate_screen
+                    && session.is_at_windows_shell_prompt()
+            });
+        if stale_windows_shell_prompt {
+            if let Some(session) = &self.session {
+                let _ = session.disarm_stale_input_modes();
+            }
+        }
         let win32_powershell = self.request.herdr_address.is_none()
             && matches!(
                 detect_shell_kind(&self.request.spec.exe),
@@ -841,9 +924,9 @@ impl TerminalView {
                 shift: key.shift,
             },
             KeyEncodingContext {
-                app_cursor: modes.app_cursor,
-                kitty_keyboard: modes.kitty_keyboard,
-                bracketed_paste: modes.bracketed_paste,
+                app_cursor: modes.app_cursor && !stale_windows_shell_prompt,
+                kitty_keyboard: modes.kitty_keyboard && !stale_windows_shell_prompt,
+                bracketed_paste: modes.bracketed_paste && !stale_windows_shell_prompt,
                 alternate_screen: modes.alternate_screen,
                 win32_powershell,
             },
@@ -1067,14 +1150,53 @@ impl TerminalView {
         }
         self.metrics = metrics;
         if let Some(session) = &self.session {
-            let target = (metrics.columns, metrics.rows);
-            let current = self.synced_size.unwrap_or(self.spawned_size);
-            if target != current || self.synced_size.is_none() {
+            if should_sync_pty_bounds(
+                f32::from(bounds.size.width),
+                f32::from(bounds.size.height),
+            ) {
+                let target = (metrics.columns, metrics.rows);
                 session.set_cell_size(width.round() as u16, height.round() as u16);
-                if target != current && matches!(session.state(), SessionState::Running) {
-                    let _ = session.resize(metrics.columns, metrics.rows);
+                if self.synced_size.is_none() {
+                    if matches!(session.state(), SessionState::Running) {
+                        let _ = session.resize(target.0, target.1);
+                    }
+                    self.pending_resize = None;
+                    self.synced_size = Some(target);
+                } else if self.synced_size != Some(target) {
+                    if self.pending_resize != Some(target) {
+                        self.pending_resize = Some(target);
+                        self.resize_seq = self.resize_seq.wrapping_add(1);
+                        let seq = self.resize_seq;
+                        let cancelled = self.cancelled.clone();
+                        cx.spawn(async move |this, cx| {
+                            cx.background_executor()
+                                .timer(Duration::from_millis(75))
+                                .await;
+                            let _ = this.update(cx, |this, cx| {
+                                if cancelled.load(Ordering::Acquire)
+                                    || this.resize_seq != seq
+                                    || this.pending_resize != Some(target)
+                                {
+                                    return;
+                                }
+                                this.pending_resize = None;
+                                if this.synced_size != Some(target)
+                                    && let Some(session) = &this.session
+                                    && matches!(session.state(), SessionState::Running)
+                                {
+                                    let _ = session.resize(target.0, target.1);
+                                    this.synced_size = Some(target);
+                                    cx.notify();
+                                }
+                            });
+                        })
+                        .detach();
+                    }
+                } else if self.pending_resize.take().is_some() {
+                    self.resize_seq = self.resize_seq.wrapping_add(1);
                 }
-                self.synced_size = Some(target);
+            } else if self.pending_resize.take().is_some() {
+                self.resize_seq = self.resize_seq.wrapping_add(1);
             }
         }
         let Some(snapshot) = self.session.as_ref().and_then(|s| s.snapshot().ok()) else {
@@ -1347,6 +1469,10 @@ impl TerminalView {
     }
 }
 
+fn should_sync_pty_bounds(width: f32, height: f32) -> bool {
+    width.is_finite() && height.is_finite() && width >= 120. && height >= 60.
+}
+
 fn key_modifiers(m: Modifiers) -> KeyModifiers {
     KeyModifiers {
         control: m.control,
@@ -1567,6 +1693,7 @@ impl Render for TerminalView {
                 ("find", "查找终端输出", "Ctrl+Shift+F", Icon::Search, sky, true),
                 ("timeline", "实时时间轴", "", Icon::Timeline, violet, false),
                 ("clear", "清屏", "", Icon::Trash, t.muted, false),
+                ("reset-terminal", "重置终端状态", "", Icon::RotateCw, cyan, false),
                 (
                     "split-right",
                     "向右分屏",
@@ -1681,6 +1808,7 @@ impl Render for TerminalView {
                                 let _ = session.clear_screen();
                             }
                         }
+                        "reset-terminal" => this.reset_terminal(cx),
                         _ => cx.emit(TerminalEvent::Command(command)),
                     }
                     cx.notify();
@@ -2251,6 +2379,19 @@ fn strip_line_col_suffix(raw: &str) -> &str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pty_bounds_reject_minimized_tiny_and_invalid_layouts() {
+        assert!(!should_sync_pty_bounds(0., 0.));
+        assert!(!should_sync_pty_bounds(80., 40.));
+        assert!(!should_sync_pty_bounds(640., 59.));
+        assert!(!should_sync_pty_bounds(119., 400.));
+        assert!(!should_sync_pty_bounds(f32::NAN, 400.));
+        assert!(!should_sync_pty_bounds(640., f32::INFINITY));
+        assert!(should_sync_pty_bounds(120., 60.));
+        assert!(should_sync_pty_bounds(640., 400.));
+    }
+
     #[test]
     fn composition_surrogate_ranges_and_replacement_never_split_utf8() {
         let mut c = Composition::default();

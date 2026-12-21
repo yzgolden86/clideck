@@ -2,7 +2,7 @@ use super::agent_monitor::AgentStatus;
 use cm_pty::shell::PtySpawnSpec;
 use serde_json::Value;
 use std::{
-    collections::HashMap,
+    collections::{BTreeSet, HashMap},
     env,
     path::{Path, PathBuf},
     process::{Command, Output},
@@ -29,6 +29,180 @@ pub(crate) struct HerdrTerminalInfo {
     pub status: Option<String>,
     pub turn: u64,
     pub where_label: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum HerdrGroupMode {
+    Project,
+    Agent,
+}
+
+impl HerdrGroupMode {
+    pub fn from_setting(value: &str) -> Self {
+        match value.trim() {
+            "agent" => Self::Agent,
+            _ => Self::Project,
+        }
+    }
+
+    pub fn as_setting(self) -> &'static str {
+        match self {
+            Self::Project => "project",
+            Self::Agent => "agent",
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct HerdrSessionGroup {
+    pub key: String,
+    pub title: String,
+    pub tooltip: Option<String>,
+    pub brand_key: Option<String>,
+    pub sessions: Vec<HerdrTerminalInfo>,
+}
+
+pub(crate) fn normalize_path_key(path: &str) -> String {
+    let raw = path.trim();
+    let windows_style = raw.as_bytes().get(1) == Some(&b':') || raw.contains('\\');
+    let mut key = raw.replace('/', "\\");
+    while key.ends_with('\\') && key.len() > 1 {
+        let drive_root = key.len() == 3
+            && key.as_bytes()[0].is_ascii_alphabetic()
+            && key.as_bytes()[1] == b':';
+        if drive_root {
+            break;
+        }
+        key.pop();
+    }
+    if cfg!(windows) || windows_style {
+        key.make_ascii_lowercase();
+    }
+    key
+}
+
+pub(crate) fn resolve_project_group_label(
+    cwd: Option<&str>,
+    where_label: Option<&str>,
+    projects: &[(String, String)],
+    groups: &[(String, String)],
+) -> (String, String, Option<String>) {
+    if let Some(raw) = cwd.map(str::trim).filter(|path| !path.is_empty()) {
+        let norm = normalize_path_key(raw);
+        let names: BTreeSet<&str> = projects
+            .iter()
+            .filter(|(path, _)| normalize_path_key(path) == norm)
+            .map(|(_, name)| name.trim())
+            .filter(|name| !name.is_empty())
+            .collect();
+        let group_name = groups
+            .iter()
+            .filter(|(path, name)| {
+                !path.trim().is_empty()
+                    && !name.trim().is_empty()
+                    && normalize_path_key(path) == norm
+            })
+            .map(|(_, name)| name.trim())
+            .min();
+        // Split both separators so Windows paths also resolve correctly in non-Windows tests.
+        let basename = raw
+            .trim_end_matches(['\\', '/'])
+            .rsplit(['\\', '/'])
+            .next()
+            .filter(|name| !name.is_empty() && !name.ends_with(':'));
+        let title = if names.len() == 1 {
+            names.first().copied().unwrap_or(raw)
+        } else {
+            group_name.or(basename).unwrap_or(raw)
+        };
+        return (format!("proj:{norm}"), title.into(), Some(raw.into()));
+    }
+    if let Some(label) = where_label.map(str::trim).filter(|label| !label.is_empty()) {
+        return (format!("where:{}", label.to_lowercase()), label.into(), None);
+    }
+    (
+        "proj:__unassigned".into(),
+        crate::i18n::tr("未分类项目").into(),
+        None,
+    )
+}
+
+pub(crate) fn resolve_agent_display(agent: &str) -> (String, String, String) {
+    let short = short_agent_label(agent);
+    if let Some(preset) = cm_core::presets::find_preset(&short) {
+        if !preset.id.is_empty() {
+            return (
+                format!("agent:{}", preset.id),
+                preset.label.into(),
+                preset.id.into(),
+            );
+        }
+    }
+    if short.is_empty()
+        || matches!(
+            short.to_ascii_lowercase().as_str(),
+            "shell" | "pwsh" | "powershell" | "cmd" | "bash" | "zsh" | "sh" | "nu"
+                | "fish" | "wsl"
+        )
+    {
+        ("agent:shell".into(), "Shell".into(), String::new())
+    } else {
+        (format!("agent:{}", short.to_ascii_lowercase()), short.clone(), short)
+    }
+}
+
+pub(crate) fn group_herdr_terminals(
+    terminals: &[HerdrTerminalInfo],
+    mode: HerdrGroupMode,
+    projects: &[(String, String)],
+    groups: &[(String, String)],
+) -> Vec<HerdrSessionGroup> {
+    let mut sorted: Vec<_> = terminals.iter().collect();
+    sorted.sort_by(|left, right| {
+        // Herdr addresses have a fixed `t` prefix and a base36 counter.
+        left.address
+            .len()
+            .cmp(&right.address.len())
+            .then_with(|| left.address.cmp(&right.address))
+    });
+    let mut by_key: HashMap<String, HerdrSessionGroup> = HashMap::new();
+    for terminal in sorted {
+        let (key, title, tooltip, brand_key) = match mode {
+            HerdrGroupMode::Project => {
+                let (key, title, tooltip) = resolve_project_group_label(
+                    terminal.cwd.as_deref(),
+                    terminal.where_label.as_deref(),
+                    projects,
+                    groups,
+                );
+                (key, title, tooltip, None)
+            }
+            HerdrGroupMode::Agent => {
+                let (key, title, brand) = resolve_agent_display(&terminal.agent);
+                (key, title, None, Some(brand))
+            }
+        };
+        by_key
+            .entry(key.clone())
+            .or_insert_with(|| HerdrSessionGroup {
+                key,
+                title,
+                tooltip,
+                brand_key,
+                sessions: Vec::new(),
+            })
+            .sessions
+            .push(terminal.clone());
+    }
+    let mut result: Vec<_> = by_key.into_values().collect();
+    result.sort_by_cached_key(|group| {
+        (
+            matches!(group.key.as_str(), "proj:__unassigned" | "agent:shell"),
+            group.title.to_lowercase(),
+            group.key.clone(),
+        )
+    });
+    result
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -84,7 +258,7 @@ pub(crate) fn short_agent_label(agent: &str) -> String {
         .rsplit(['\\', '/'])
         .next()
         .unwrap_or_default();
-    if name.len() >= 4 && name[name.len() - 4..].eq_ignore_ascii_case(".exe") {
+    if name.len() >= 4 && name.as_bytes()[name.len() - 4..].eq_ignore_ascii_case(b".exe") {
         name[..name.len() - 4].to_string()
     } else {
         name.to_string()
@@ -561,6 +735,125 @@ mod tests {
         );
         assert_eq!(short_agent_label("codex"), "codex");
         assert_eq!(short_agent_label("/usr/local/bin/CODEX.EXE"), "CODEX");
+    }
+
+    fn terminal(address: &str, agent: &str, cwd: Option<&str>) -> HerdrTerminalInfo {
+        HerdrTerminalInfo {
+            address: address.into(),
+            agent: agent.into(),
+            cwd: cwd.map(str::to_owned),
+            state: "live".into(),
+            status: Some("working".into()),
+            turn: 1,
+            where_label: None,
+        }
+    }
+
+    #[test]
+    fn groups_realistic_herdr_terminals_by_project_and_agent() {
+        let cli_deck = r"E:\Dev\tools\cli-managerv2";
+        let coral = r"E:\Dev\projects\coral-kg";
+        let terminals = [
+            terminal("t1x", "codex", Some(cli_deck)),
+            terminal("t22", "agy", Some(cli_deck)),
+            terminal("t1z", "agy", Some(coral)),
+            terminal("t20", "codex", Some(coral)),
+        ];
+        let projects = vec![
+            (cli_deck.into(), "clideck".into()),
+            (coral.into(), "coral Knowledge Graph".into()),
+        ];
+
+        let project_groups =
+            group_herdr_terminals(&terminals, HerdrGroupMode::Project, &projects, &[]);
+        assert_eq!(project_groups.len(), 2);
+        assert_eq!(project_groups[0].title, "clideck");
+        assert_eq!(
+            project_groups[0]
+                .sessions
+                .iter()
+                .map(|s| s.address.as_str())
+                .collect::<Vec<_>>(),
+            ["t1x", "t22"]
+        );
+        assert_eq!(project_groups[1].title, "coral Knowledge Graph");
+        assert_eq!(
+            project_groups[1]
+                .sessions
+                .iter()
+                .map(|s| s.address.as_str())
+                .collect::<Vec<_>>(),
+            ["t1z", "t20"]
+        );
+
+        let agent_groups = group_herdr_terminals(&terminals, HerdrGroupMode::Agent, &projects, &[]);
+        assert_eq!(agent_groups.len(), 2);
+        assert_eq!(agent_groups[0].title, "Antigravity CLI");
+        assert_eq!(
+            agent_groups[0]
+                .sessions
+                .iter()
+                .map(|s| s.address.as_str())
+                .collect::<Vec<_>>(),
+            ["t1z", "t22"]
+        );
+        assert_eq!(agent_groups[1].title, "Codex CLI");
+        assert_eq!(
+            agent_groups[1]
+                .sessions
+                .iter()
+                .map(|s| s.address.as_str())
+                .collect::<Vec<_>>(),
+            ["t1x", "t20"]
+        );
+
+        let with_shell = [terminals[0].clone(), terminal("t30", "pwsh.exe", Some(cli_deck))];
+        let shell_groups =
+            group_herdr_terminals(&with_shell, HerdrGroupMode::Agent, &projects, &[]);
+        assert_eq!(shell_groups.last().map(|group| group.key.as_str()), Some("agent:shell"));
+        assert_eq!(shell_groups.last().map(|group| group.title.as_str()), Some("Shell"));
+        assert_eq!(
+            resolve_agent_display("pwsh.exe"),
+            ("agent:shell".into(), "Shell".into(), String::new())
+        );
+    }
+
+    #[test]
+    fn project_label_falls_back_to_folder_and_normalizes_windows_paths() {
+        let projects = vec![(r"E:\Dev\tools\cli-managerv2\".into(), "clideck".into())];
+        let normalized = resolve_project_group_label(
+            Some("e:/dev/tools/cli-managerv2"),
+            None,
+            &projects,
+            &[],
+        );
+        assert_eq!(normalized.0, r"proj:e:\dev\tools\cli-managerv2");
+        assert_eq!(normalized.1, "clideck");
+
+        let fallback = resolve_project_group_label(
+            Some(r"E:\Dev\scratch\unmatched-project\"),
+            None,
+            &projects,
+            &[],
+        );
+        assert_eq!(fallback.1, "unmatched-project");
+        assert_eq!(
+            normalize_path_key(r"E:\Dev\tools\cli-managerv2\"),
+            normalize_path_key("e:/dev/tools/cli-managerv2")
+        );
+        assert_eq!(normalize_path_key("E:\\"), "e:\\");
+    }
+
+    #[test]
+    fn project_group_prefers_a_bound_group_when_project_names_are_ambiguous() {
+        let path = r"E:\Dev\shared";
+        let label = resolve_project_group_label(
+            Some(path),
+            None,
+            &[(path.into(), "one".into()), (path.into(), "two".into())],
+            &[(path.into(), "Shared Workspace".into())],
+        );
+        assert_eq!(label.1, "Shared Workspace");
     }
 
     #[test]

@@ -125,6 +125,26 @@ fn lookup(locale: Locale, zh: &str) -> Option<&'static str> {
         "上下拖动调整高度 · 双击恢复默认" => ("Drag vertically to resize · Double-click to reset", "上下拖動調整高度 · 雙擊恢復預設", "上下ドラッグで高さ調整・ダブルクリックで初期化"),
         "刷新 Herdr 会话列表" => ("Refresh Herdr sessions", "重新整理 Herdr 工作階段列表", "Herdr セッションを更新"),
         "Herdr 活跃会话" => ("Active Herdr Sessions", "Herdr 活躍工作階段", "Herdr アクティブセッション"),
+        "按项目" => ("By Project", "按專案", "プロジェクト別"),
+        "按智能体" => ("By Agent", "按智能體", "エージェント別"),
+        "按项目分组显示 Herdr 会话" => (
+            "Group Herdr sessions by project",
+            "按專案分組顯示 Herdr 工作階段",
+            "プロジェクト別に Herdr セッションを分類",
+        ),
+        "按智能体分组显示 Herdr 会话" => (
+            "Group Herdr sessions by agent",
+            "按智能體分組顯示 Herdr 工作階段",
+            "エージェント別に Herdr セッションを分類",
+        ),
+        "未分类项目" => ("Unassigned", "未分類專案", "未分類プロジェクト"),
+        "目录" => ("Directory", "目錄", "ディレクトリ"),
+        "状态" => ("Status", "狀態", "状態"),
+        "左键接入 · 右键管理/终止" => (
+            "Left-click to attach · right-click to manage/terminate",
+            "左鍵接入 · 右鍵管理/終止",
+            "左クリックで接続 · 右クリックで管理/終了",
+        ),
 
         // ── Sidebar Context Menus ──
         "在内置终端启动" => ("Open in Embedded Terminal", "在內建終端機啟動", "内蔵ターミナルで開く"),
@@ -189,6 +209,8 @@ fn lookup(locale: Locale, zh: &str) -> Option<&'static str> {
         "将已有运行中标签拆分为分屏" => ("Split Existing Tab", "將已有執行中分頁拆分為分割", "既存タブを分割へ移動"),
         "重新连接 Herdr 视图" => ("Reconnect Herdr View", "重新連線 Herdr 檢視", "Herdr ビューを再接続"),
         "重新启动终端" => ("Restart Terminal", "重新啟動終端機", "ターミナルを再起動"),
+        "重置终端状态" => ("Reset Terminal State", "重設終端機狀態", "ターミナル状態をリセット"),
+        "已重置终端状态" => ("Terminal state reset", "已重設終端機狀態", "ターミナル状態をリセットしました"),
         "重新启动" => ("Restart", "重新啟動", "再起動"),
         "清屏" => ("Clear Screen", "清除畫面", "画面をクリア"),
         "复制工作目录" => ("Copy Working Directory", "複製工作目錄", "作業ディレクトリをコピー"),
@@ -766,9 +788,13 @@ fn lookup(locale: Locale, zh: &str) -> Option<&'static str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Mutex;
+
+    static LOCALE_TEST_LOCK: Mutex<()> = Mutex::new(());
 
     #[test]
     fn locale_switch_translates_core_strings_across_all_languages() {
+        let _guard = LOCALE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         set_locale("zh-CN");
         assert_eq!(tr("项目"), "项目");
 
@@ -785,6 +811,23 @@ mod tests {
         assert_eq!(tr("项目"), "プロジェクト");
         assert_eq!(tr("设置"), "設定");
 
+        set_locale("zh-CN");
+    }
+
+    #[test]
+    fn herdr_grouping_and_terminal_reset_strings_cover_all_locales() {
+        let _guard = LOCALE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        for (locale, project, agent, reset) in [
+            ("zh-CN", "按项目", "按智能体", "重置终端状态"),
+            ("en", "By Project", "By Agent", "Reset Terminal State"),
+            ("zh-TW", "按專案", "按智能體", "重設終端機狀態"),
+            ("ja", "プロジェクト別", "エージェント別", "ターミナル状態をリセット"),
+        ] {
+            set_locale(locale);
+            assert_eq!(tr("按项目"), project);
+            assert_eq!(tr("按智能体"), agent);
+            assert_eq!(tr("重置终端状态"), reset);
+        }
         set_locale("zh-CN");
     }
 }

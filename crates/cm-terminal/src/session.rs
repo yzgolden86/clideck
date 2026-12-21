@@ -6,7 +6,10 @@ use alacritty_terminal::index::{Column, Line, Point, Side};
 use alacritty_terminal::selection::{Selection, SelectionType};
 use alacritty_terminal::term::cell::{Cell, Flags};
 use alacritty_terminal::term::{Config, Term, TermMode};
-use alacritty_terminal::vte::ansi::{Color, NamedColor, Rgb};
+use alacritty_terminal::vte::ansi::{
+    Color, Handler, KeyboardModes, KeyboardModesApplyBehavior, NamedColor, NamedPrivateMode,
+    PrivateMode, Rgb,
+};
 pub use alacritty_terminal::vte::ansi::CursorShape;
 use cm_pty::conpty::PtyProcess;
 use cm_pty::shell::PtySpawnSpec;
@@ -110,6 +113,21 @@ struct SessionEvents {
     bell_count: u64,
 }
 
+impl SessionEvents {
+    fn take_replies(
+        &mut self,
+        elapsed: Duration,
+        suppress_initial_replies: Duration,
+    ) -> Vec<String> {
+        if elapsed < suppress_initial_replies {
+            self.replies.clear();
+            Vec::new()
+        } else {
+            std::mem::take(&mut self.replies)
+        }
+    }
+}
+
 #[derive(Clone)]
 struct EventProxy {
     events: Arc<Mutex<SessionEvents>>,
@@ -172,6 +190,7 @@ pub struct TerminalSession {
     process: Arc<Mutex<Option<PtyProcess>>>,
     state: Arc<Mutex<SessionState>>,
     events: Arc<Mutex<SessionEvents>>,
+    proxy: EventProxy,
     reader_thread: Option<JoinHandle<()>>,
     monitor_thread: Option<JoinHandle<()>>,
     #[cfg(windows)]
@@ -189,7 +208,7 @@ pub struct TimelineJumpResult {
 
 impl TerminalSession {
     pub fn spawn(spec: PtySpawnSpec, cols: u16, rows: u16) -> Result<Self, String> {
-        Self::spawn_with_scrollback(spec, cols, rows, 10_000, None)
+        Self::spawn_with_options(spec, cols, rows, 4_000, None, Duration::ZERO)
     }
 
     pub fn spawn_with_scrollback(
@@ -198,6 +217,17 @@ impl TerminalSession {
         rows: u16,
         scrollback: usize,
         wake: Option<Arc<dyn Fn() + Send + Sync>>,
+    ) -> Result<Self, String> {
+        Self::spawn_with_options(spec, cols, rows, scrollback, wake, Duration::ZERO)
+    }
+
+    pub fn spawn_with_options(
+        spec: PtySpawnSpec,
+        cols: u16,
+        rows: u16,
+        scrollback: usize,
+        wake: Option<Arc<dyn Fn() + Send + Sync>>,
+        suppress_initial_replies: Duration,
     ) -> Result<Self, String> {
         let mut process = PtyProcess::spawn(&spec, cols, rows)?;
         #[cfg(windows)]
@@ -238,6 +268,7 @@ impl TerminalSession {
             .name("cm-terminal-reader".into())
             .spawn(move || {
                 let mut reader = reader;
+                let started_at = Instant::now();
                 let mut parser: alacritty_terminal::vte::ansi::Processor<
                     alacritty_terminal::vte::ansi::StdSyncHandler,
                 > = alacritty_terminal::vte::ansi::Processor::new();
@@ -257,7 +288,12 @@ impl TerminalSession {
                             let replies = proxy_for_thread
                                 .events
                                 .lock()
-                                .map(|mut events| std::mem::take(&mut events.replies))
+                                .map(|mut events| {
+                                    events.take_replies(
+                                        started_at.elapsed(),
+                                        suppress_initial_replies,
+                                    )
+                                })
                                 .unwrap_or_default();
                             if !replies.is_empty() {
                                 #[cfg(windows)]
@@ -338,6 +374,7 @@ impl TerminalSession {
             process,
             state,
             events,
+            proxy,
             reader_thread: Some(reader_thread),
             monitor_thread: Some(monitor_thread),
             #[cfg(windows)]
@@ -370,17 +407,55 @@ impl TerminalSession {
     pub fn paste_text(&self, text: &str) -> Result<(), String> {
         // A pasted ESC must not be able to terminate the bracketed-paste wrapper.
         let text = text.replace('\x1b', "").replace("\r\n", "\n");
-        let bracketed = self
+        let payload = {
+            let mut terminal = self
+                .terminal
+                .lock()
+                .map_err(|_| "terminal lock poisoned".to_string())?;
+            prepare_paste(&mut terminal, &text)
+        };
+        self.write_str(&payload)
+    }
+
+    pub fn is_at_windows_shell_prompt(&self) -> bool {
+        let Ok(terminal) = self.terminal.lock() else {
+            return false;
+        };
+        !terminal.mode().contains(TermMode::ALT_SCREEN)
+            && looks_like_windows_shell_prompt(&cursor_line(&terminal))
+    }
+
+    pub fn disarm_stale_input_modes(&self) -> Result<(), String> {
+        let mut terminal = self
             .terminal
             .lock()
-            .map_err(|_| "terminal lock poisoned".to_string())?
-            .mode()
-            .contains(TermMode::BRACKETED_PASTE);
-        if bracketed {
-            self.write_bytes(format!("\x1b[200~{text}\x1b[201~").as_bytes())
-        } else {
-            self.write_str(&text.replace('\n', "\r"))
+            .map_err(|_| "terminal lock poisoned".to_string())?;
+        let should_disarm = !terminal.mode().contains(TermMode::ALT_SCREEN)
+            && looks_like_windows_shell_prompt(&cursor_line(&terminal));
+        if should_disarm {
+            disarm_stale_input_modes(&mut terminal);
         }
+        drop(terminal);
+        if should_disarm {
+            self.proxy.send_event(Event::Wakeup);
+        }
+        Ok(())
+    }
+
+    pub fn reset_terminal_state(&self) -> Result<(), String> {
+        let mut terminal = self
+            .terminal
+            .lock()
+            .map_err(|_| "terminal lock poisoned".to_string())?;
+        <Term<EventProxy> as Handler>::reset_state(&mut *terminal);
+        self.events
+            .lock()
+            .map_err(|_| "terminal event lock poisoned".to_string())?
+            .replies
+            .clear();
+        drop(terminal);
+        self.proxy.send_event(Event::Wakeup);
+        Ok(())
     }
 
     pub fn resize(&self, cols: u16, rows: u16) -> Result<(), String> {
@@ -789,6 +864,76 @@ impl TerminalSession {
     }
 }
 
+pub fn looks_like_windows_shell_prompt(line: &str) -> bool {
+    let trimmed = line.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    if trimmed.starts_with("PS ") && trimmed.contains('>') {
+        return true;
+    }
+    if trimmed.starts_with("PS>") {
+        return true;
+    }
+    let bytes = trimmed.as_bytes();
+    bytes.len() >= 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && matches!(bytes[2], b'\\' | b'/')
+        && trimmed.contains('>')
+}
+
+fn cursor_line(terminal: &Term<EventProxy>) -> String {
+    let grid = terminal.grid();
+    let line = grid.cursor.point.line;
+    let mut text = String::with_capacity(grid.columns());
+    for col in 0..grid.columns() {
+        let cell = &grid[line][Column(col)];
+        if cell
+            .flags
+            .intersects(Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER)
+        {
+            continue;
+        }
+        text.push(cell.c);
+    }
+    text.trim().to_string()
+}
+
+fn disarm_stale_input_modes(terminal: &mut Term<EventProxy>) {
+    <Term<EventProxy> as Handler>::pop_keyboard_modes(terminal, u16::MAX);
+    <Term<EventProxy> as Handler>::set_keyboard_mode(
+        terminal,
+        KeyboardModes::NO_MODE,
+        KeyboardModesApplyBehavior::Replace,
+    );
+    for mode in [
+        NamedPrivateMode::CursorKeys,
+        NamedPrivateMode::BracketedPaste,
+        NamedPrivateMode::ReportMouseClicks,
+        NamedPrivateMode::ReportCellMouseMotion,
+        NamedPrivateMode::ReportAllMouseMotion,
+        NamedPrivateMode::Utf8Mouse,
+        NamedPrivateMode::SgrMouse,
+    ] {
+        <Term<EventProxy> as Handler>::unset_private_mode(terminal, PrivateMode::from(mode));
+    }
+}
+
+fn prepare_paste(terminal: &mut Term<EventProxy>, text: &str) -> String {
+    if terminal.mode().contains(TermMode::BRACKETED_PASTE)
+        && !terminal.mode().contains(TermMode::ALT_SCREEN)
+        && looks_like_windows_shell_prompt(&cursor_line(terminal))
+    {
+        disarm_stale_input_modes(terminal);
+    }
+    if terminal.mode().contains(TermMode::BRACKETED_PASTE) {
+        format!("\x1b[200~{text}\x1b[201~")
+    } else {
+        text.replace('\n', "\r")
+    }
+}
+
 fn terminal_modes(mode: TermMode) -> TerminalModes {
     TerminalModes {
         app_cursor: mode.contains(TermMode::APP_CURSOR),
@@ -1103,6 +1248,120 @@ mod tests {
         assert!(modes.alternate_screen);
         assert!(modes.kitty_keyboard);
         assert!(!modes.kitty_report_all_keys);
+    }
+
+    #[test]
+    fn recognizes_windows_shell_prompts_and_rejects_tui_prompts() {
+        for prompt in [
+            r"PS E:\Dev\tools\cli-managerv2>",
+            r" PS C:\Users\foo> dir ",
+            "PS>",
+            r"C:\Users\foo>",
+            "E:/Dev> cargo test",
+        ] {
+            assert!(looks_like_windows_shell_prompt(prompt), "{prompt:?}");
+        }
+        for prompt in ["", "PS", "> ", "❯ ", "› ", "> quote", "PSReadLine> ", "C:foo>"] {
+            assert!(!looks_like_windows_shell_prompt(prompt), "{prompt:?}");
+        }
+    }
+
+    #[test]
+    fn paste_wrapper_is_disarmed_at_a_bare_windows_shell_prompt() {
+        let events = Arc::new(Mutex::new(SessionEvents::default()));
+        let proxy = EventProxy {
+            events: Arc::clone(&events),
+            wake: None,
+        };
+        let size = alacritty_terminal::term::test::TermSize::new(50, 6);
+        let mut terminal = Term::new(
+            Config {
+                scrolling_history: 8,
+                kitty_keyboard: true,
+                ..Config::default()
+            },
+            &size,
+            proxy,
+        );
+        let mut parser: alacritty_terminal::vte::ansi::Processor<
+            alacritty_terminal::vte::ansi::StdSyncHandler,
+        > = alacritty_terminal::vte::ansi::Processor::new();
+        parser.advance(
+            &mut terminal,
+            b"PS E:\\Dev\\cli>\x1b[?2004h\x1b[?1000h\x1b[?1h\x1b[>1u",
+        );
+        assert!(terminal.mode().contains(TermMode::BRACKETED_PASTE));
+        assert!(terminal.mode().intersects(TermMode::KITTY_KEYBOARD_PROTOCOL));
+        assert!(terminal.mode().intersects(TermMode::MOUSE_MODE));
+        assert!(terminal.mode().contains(TermMode::APP_CURSOR));
+
+        let payload = prepare_paste(&mut terminal, "line one\nline two");
+        assert_eq!(payload, "line one\rline two");
+        assert!(!terminal.mode().contains(TermMode::BRACKETED_PASTE));
+        assert!(!terminal.mode().intersects(TermMode::KITTY_KEYBOARD_PROTOCOL));
+        assert!(!terminal.mode().intersects(TermMode::MOUSE_MODE));
+        assert!(!terminal.mode().contains(TermMode::APP_CURSOR));
+    }
+
+    #[test]
+    fn terminal_reset_clears_alt_screen_input_modes_and_selection() {
+        let events = Arc::new(Mutex::new(SessionEvents::default()));
+        let proxy = EventProxy {
+            events: Arc::clone(&events),
+            wake: None,
+        };
+        let size = alacritty_terminal::term::test::TermSize::new(50, 6);
+        let mut terminal = Term::new(
+            Config {
+                scrolling_history: 8,
+                kitty_keyboard: true,
+                ..Config::default()
+            },
+            &size,
+            proxy,
+        );
+        let mut parser: alacritty_terminal::vte::ansi::Processor<
+            alacritty_terminal::vte::ansi::StdSyncHandler,
+        > = alacritty_terminal::vte::ansi::Processor::new();
+        parser.advance(
+            &mut terminal,
+            b"screen text\x1b[?1049h\x1b[?2004h\x1b[?1000h\x1b[?1002h\x1b[?1003h\x1b[?1006h\x1b[?1h\x1b[>1u",
+        );
+        terminal.selection = Some(Selection::new(
+            SelectionType::Simple,
+            Point::new(Line(0), Column(0)),
+            Side::Left,
+        ));
+        assert!(terminal.mode().contains(TermMode::ALT_SCREEN));
+        assert!(terminal.selection.is_some());
+
+        <Term<EventProxy> as Handler>::reset_state(&mut terminal);
+
+        assert!(!terminal.mode().contains(TermMode::ALT_SCREEN));
+        assert!(!terminal.mode().contains(TermMode::BRACKETED_PASTE));
+        assert!(!terminal.mode().contains(TermMode::APP_CURSOR));
+        assert!(!terminal.mode().intersects(TermMode::MOUSE_MODE));
+        assert!(!terminal.mode().intersects(TermMode::KITTY_KEYBOARD_PROTOCOL));
+        assert!(terminal.selection.is_none());
+    }
+
+    #[test]
+    fn initial_reply_suppression_drains_replies_without_replay() {
+        let mut events = SessionEvents {
+            replies: vec!["old reply".into()],
+            ..SessionEvents::default()
+        };
+        assert!(
+            events
+                .take_replies(Duration::from_millis(100), Duration::from_millis(350))
+                .is_empty()
+        );
+        assert!(events.replies.is_empty());
+        events.replies.push("live reply".into());
+        assert_eq!(
+            events.take_replies(Duration::from_millis(351), Duration::from_millis(350)),
+            ["live reply"]
+        );
     }
 
     #[test]

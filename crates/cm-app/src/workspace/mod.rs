@@ -385,6 +385,7 @@ pub(crate) struct WorkspaceHost {
     pub herdr_server: HerdrServerInfo,
     pub herdr_terminals: Vec<HerdrTerminalInfo>,
     pub herdr_section_collapsed: bool,
+    pub herdr_collapsed_groups: HashSet<String>,
     pub herdr_update_state: HerdrUpdateState,
     zoom: f32,
     focus_pending: bool,
@@ -430,6 +431,7 @@ impl Default for WorkspaceHost {
             herdr_server: HerdrServerInfo::default(),
             herdr_terminals: Vec::new(),
             herdr_section_collapsed: false,
+            herdr_collapsed_groups: HashSet::new(),
             herdr_update_state: HerdrUpdateState::Idle,
             zoom: 0.,
             focus_pending: false,
@@ -1237,6 +1239,7 @@ impl AppView {
                 "close" => this.close_terminal(tab, cx),
                 "herdr-kill" => this.kill_herdr_tab(tab, cx),
                 "restart" => this.restart_terminal(tab, cx),
+                "reset-terminal" => this.reset_terminal(tab, cx),
                 "external" => this.external_terminal(tab, cx),
                 "split-right" => this.split_terminal(SplitAxis::Horizontal, cx),
                 "split-down" => this.split_terminal(SplitAxis::Vertical, cx),
@@ -1453,10 +1456,14 @@ impl AppView {
         cx.spawn(async move |this, cx| {
             let (server, terminals) = worker.await;
             let _ = this.update(cx, |this, cx| {
+                let changed = this.workspace.herdr_server != server
+                    || this.workspace.herdr_terminals != terminals;
                 this.workspace.herdr_server = server;
                 this.workspace.herdr_terminals = terminals;
-                this.sync_herdr_tab_statuses(cx);
-                cx.notify();
+                let status_changed = this.sync_herdr_tab_statuses(cx);
+                if changed || status_changed {
+                    cx.notify();
+                }
             });
         })
         .detach();
@@ -1485,7 +1492,7 @@ impl AppView {
         })
     }
 
-    fn sync_herdr_tab_statuses(&mut self, cx: &mut Context<Self>) {
+    fn sync_herdr_tab_statuses(&mut self, cx: &mut Context<Self>) -> bool {
         let by_addr: HashMap<&str, AgentStatus> = self
             .workspace
             .herdr_terminals
@@ -1507,9 +1514,11 @@ impl AppView {
                 Some((entry.view.clone(), status))
             })
             .collect();
+        let mut changed = false;
         for (view, status) in updates {
-            view.update(cx, |v, cx| v.sync_herdr_status(status, cx));
+            changed |= view.update(cx, |v, cx| v.sync_herdr_status(status, cx));
         }
+        changed
     }
 
     fn ensure_herdr_binary(&mut self, cx: &mut Context<Self>) -> bool {
@@ -2072,6 +2081,13 @@ impl AppView {
         };
         entry.view.update(cx, |view, _| view.shutdown());
         self.open_embedded_with_id_in_pane(tab, request, pane, true, cx);
+    }
+
+    fn reset_terminal(&mut self, tab: TabId, cx: &mut Context<Self>) {
+        if let Some(entry) = self.workspace.tabs.get(&tab) {
+            entry.view.update(cx, |view, cx| view.reset_terminal(cx));
+        }
+        self.restore_terminal_focus(cx);
     }
 
     fn external_terminal(&mut self, tab: TabId, cx: &mut Context<Self>) {
@@ -3601,6 +3617,7 @@ impl AppView {
             ("tab-find", "查找输出 (Ctrl+Shift+F)", Icon::Search, false),
             ("tab-copy-cwd", "复制工作目录", Icon::Copy, false),
             ("tab-external", "在外部终端打开", Icon::ExternalLink, false),
+            ("tab-reset-terminal", "重置终端状态", Icon::RotateCw, false),
             (
                 "tab-restart",
                 if is_herdr_tab {
@@ -3636,7 +3653,13 @@ impl AppView {
                     .w_full()
                     .justify_start()
                     .text_color(if danger { t.danger } else { t.text_secondary })
-                    .child(icon(mark, 13., if danger { t.danger } else { t.muted }))
+                    .child(icon(mark, 13., if danger {
+                        t.danger
+                    } else if id == "tab-reset-terminal" {
+                        rgb(0x22d3ee).into()
+                    } else {
+                        t.muted
+                    }))
                     .child(crate::i18n::tr(label))
                     .on_click(cx.listener(move |this, _, window, cx| {
                         this.workspace.tab_menu = None;
@@ -3659,6 +3682,7 @@ impl AppView {
                                 }
                             }
                             "tab-external" => this.external_terminal(menu.tab, cx),
+                            "tab-reset-terminal" => this.reset_terminal(menu.tab, cx),
                             "tab-restart" => this.restart_terminal(menu.tab, cx),
                             "tab-herdr-kill" => this.kill_herdr_tab(menu.tab, cx),
                             _ => this.close_terminal(menu.tab, cx),
@@ -3822,6 +3846,20 @@ impl AppView {
                         cx.notify();
                     },
                 )),
+            );
+            items = items.child(
+                menu_row(
+                    "pane-menu-reset-terminal",
+                    Icon::RotateCw,
+                    rgb(0x22d3ee).into(),
+                    "重置终端状态",
+                    None,
+                    false,
+                )
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.workspace.pane_menu = None;
+                    this.reset_terminal(tab, cx);
+                })),
             );
         }
 

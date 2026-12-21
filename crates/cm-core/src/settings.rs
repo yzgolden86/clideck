@@ -54,6 +54,7 @@ pub struct AppSettings {
     pub auto_restore_workspace: bool,
     pub cli_preset_order: Vec<String>,
     pub show_git_branch: bool,
+    pub herdr_group_mode: String,
 }
 
 impl Default for AppSettings {
@@ -90,6 +91,7 @@ impl Default for AppSettings {
             auto_restore_workspace: false,
             cli_preset_order: Vec::new(),
             show_git_branch: true,
+            herdr_group_mode: "project".into(),
         }
     }
 }
@@ -227,6 +229,11 @@ impl AppSettings {
                 "close_action must be ask, minimize, or exit".into(),
             ));
         }
+        if !matches!(self.herdr_group_mode.as_str(), "project" | "agent") {
+            return Err(CoreError::InvalidInput(
+                "herdr_group_mode must be project or agent".into(),
+            ));
+        }
         if !self.terminal_line_height.is_finite()
             || !(1.0..=2.2).contains(&self.terminal_line_height)
         {
@@ -360,6 +367,39 @@ mod tests {
         settings.right_preview_width = 720.0;
         settings.save(&path).unwrap();
         assert_eq!(AppSettings::load(&path).unwrap(), settings);
+    }
+
+    #[test]
+    fn legacy_settings_default_to_project_herdr_grouping() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("settings.toml");
+        fs::write(&path, "theme = 'dark'\n").unwrap();
+
+        let settings = AppSettings::load(&path).unwrap();
+        assert_eq!(settings.herdr_group_mode, "project");
+    }
+
+    #[test]
+    fn herdr_group_mode_round_trips_for_project_and_agent() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("settings.toml");
+        for mode in ["project", "agent"] {
+            let settings = AppSettings {
+                herdr_group_mode: mode.into(),
+                ..AppSettings::default()
+            };
+            settings.save(&path).unwrap();
+            assert_eq!(AppSettings::load(&path).unwrap(), settings);
+        }
+    }
+
+    #[test]
+    fn invalid_herdr_group_mode_fails_validation() {
+        let settings = AppSettings {
+            herdr_group_mode: "unknown".into(),
+            ..AppSettings::default()
+        };
+        assert!(matches!(settings.validate(), Err(CoreError::InvalidInput(_))));
     }
 }
 

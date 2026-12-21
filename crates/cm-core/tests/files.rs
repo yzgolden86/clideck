@@ -181,6 +181,7 @@ fn settings_round_trip_all_fields_and_replace_existing_files() {
         auto_restore_workspace: true,
         cli_preset_order: vec!["codex".into(), "claude".into()],
         show_git_branch: false,
+        herdr_group_mode: "agent".into(),
     };
     settings.save(&path).unwrap();
     assert_eq!(AppSettings::load(&path).unwrap(), settings);
@@ -203,6 +204,7 @@ fn partial_older_settings_receive_new_field_defaults() {
     assert!(settings.taskbar_flash_on_notify);
     assert_eq!(settings.terminal_history_mode, "session");
     assert_eq!(settings.click_move_cursor, "click");
+    assert_eq!(settings.herdr_group_mode, "project");
 }
 
 #[test]
