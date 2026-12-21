@@ -16,6 +16,8 @@ mod windows_impl {
 
     const GWLP_WNDPROC: i32 = -4;
     const WM_NCDESTROY: u32 = 0x0082;
+    const WM_ENTERSIZEMOVE: u32 = 0x0231;
+    const WM_EXITSIZEMOVE: u32 = 0x0232;
     const WM_KEYDOWN: u32 = 0x0100;
     const WM_CHAR: u32 = 0x0102;
     const WM_UNICHAR: u32 = 0x0109;
@@ -30,6 +32,7 @@ mod windows_impl {
     static SUBCLASSED_HWND: AtomicIsize = AtomicIsize::new(0);
     static ORIGINAL_WNDPROC: AtomicIsize = AtomicIsize::new(0);
     static HAS_IME_COMPSTR: AtomicBool = AtomicBool::new(false);
+    static WINDOW_SIZING: AtomicBool = AtomicBool::new(false);
 
     #[repr(C)]
     struct Point {
@@ -66,6 +69,7 @@ mod windows_impl {
             lparam: isize,
         ) -> isize;
         fn DefWindowProcW(hwnd: isize, msg: u32, wparam: usize, lparam: isize) -> isize;
+        fn InvalidateRect(hwnd: isize, rect: *const u8, erase: i32) -> i32;
     }
 
     #[link(name = "kernel32")]
@@ -127,7 +131,21 @@ mod windows_impl {
             return 0;
         }
 
+        if let Some(is_sizing) = window_sizing_after_message(msg) {
+            WINDOW_SIZING.store(is_sizing, Ordering::Release);
+        }
+
         match msg {
+            WM_ENTERSIZEMOVE => {
+                call_orig(msg, wparam, lparam)
+            }
+            WM_EXITSIZEMOVE => {
+                let res = call_orig(msg, wparam, lparam);
+                unsafe {
+                    InvalidateRect(hwnd, std::ptr::null(), 0);
+                }
+                res
+            }
             WM_IME_COMPOSITION => {
                 if lparam == 0 || (lparam & GCS_RESULTSTR) != 0 {
                     HAS_IME_COMPSTR.store(false, Ordering::Relaxed);
@@ -172,6 +190,18 @@ mod windows_impl {
         msg == WM_KEYDOWN && (wparam & 0xFFFF) == VK_PROCESSKEY
     }
 
+    pub(super) fn window_sizing_after_message(msg: u32) -> Option<bool> {
+        match msg {
+            WM_ENTERSIZEMOVE => Some(true),
+            WM_EXITSIZEMOVE | WM_NCDESTROY => Some(false),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn is_window_sizing() -> bool {
+        WINDOW_SIZING.load(Ordering::Acquire)
+    }
+
     pub(super) fn unichar_to_utf16_units(wparam: usize) -> Option<Vec<u16>> {
         let cp = u32::try_from(wparam).ok()?;
         let ch = char::from_u32(cp)?;
@@ -209,12 +239,24 @@ pub(crate) fn install_on_current_window() {
     windows_impl::install_on_current_window();
 }
 
+#[cfg(target_os = "windows")]
+pub(crate) fn is_window_sizing() -> bool {
+    windows_impl::is_window_sizing()
+}
+
 #[cfg(not(target_os = "windows"))]
 pub(crate) fn install_on_current_window() {}
 
+#[cfg(not(target_os = "windows"))]
+pub(crate) fn is_window_sizing() -> bool {
+    false
+}
+
 #[cfg(all(test, target_os = "windows"))]
 mod tests {
-    use super::windows_impl::{is_ime_process_keydown, unichar_to_utf16_units};
+    use super::windows_impl::{
+        is_ime_process_keydown, unichar_to_utf16_units, window_sizing_after_message,
+    };
 
     #[test]
     fn vk_processkey_keydown_is_intercepted_for_ime_translation() {
@@ -231,5 +273,13 @@ mod tests {
             unichar_to_utf16_units('🚀' as usize),
             Some(vec![0xD83D, 0xDE80])
         );
+    }
+
+    #[test]
+    fn window_size_move_messages_toggle_sizing_state() {
+        assert_eq!(window_sizing_after_message(0x0231), Some(true));
+        assert_eq!(window_sizing_after_message(0x0232), Some(false));
+        assert_eq!(window_sizing_after_message(0x0082), Some(false));
+        assert_eq!(window_sizing_after_message(0x0100), None);
     }
 }

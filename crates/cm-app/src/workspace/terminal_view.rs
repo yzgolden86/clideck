@@ -235,6 +235,8 @@ pub(super) struct TerminalView {
     pending_resize: Option<(u16, u16)>,
     resize_seq: u64,
     was_layout_dragging: bool,
+    cached_snapshot: Option<(u64, Arc<RenderSnapshot>)>,
+    resize_hold: Option<(Arc<RenderSnapshot>, usize, Instant)>,
     display_offset: usize,
     selecting: Option<(i32, usize)>,
     pending_click_cursor: Option<(i32, usize)>,
@@ -430,6 +432,8 @@ impl TerminalView {
             pending_resize: None,
             resize_seq: 0,
             was_layout_dragging: false,
+            cached_snapshot: None,
+            resize_hold: None,
             display_offset: 0,
             selecting: None,
             pending_click_cursor: None,
@@ -791,6 +795,8 @@ impl TerminalView {
     }
     pub fn shutdown(&mut self) {
         self.cancelled.store(true, Ordering::Release);
+        self.resize_hold = None;
+        self.cached_snapshot = None;
         if let Some(session) = &self.session {
             session.resize_handle().next_seq();
         }
@@ -807,10 +813,17 @@ impl TerminalView {
         cx: &mut Context<Self>,
     ) {
         if self.cancelled.load(Ordering::Acquire)
-            || self.layout_dragging
             || !handle.is_latest(handle_seq)
             || (self.metrics.columns, self.metrics.rows) != target
         {
+            return;
+        }
+        if self.layout_dragging || crate::win_ime::is_window_sizing() {
+            self.was_layout_dragging = true;
+            if self.pending_resize == Some(target) {
+                self.pending_resize = None;
+                self.resize_seq = self.resize_seq.wrapping_add(1);
+            }
             return;
         }
         let Some(session) = self
@@ -822,6 +835,36 @@ impl TerminalView {
         };
 
         let output_bytes_before = session.activity().output_bytes;
+        let generation = session.generation();
+        let pre_snapshot = self
+            .cached_snapshot
+            .as_ref()
+            .filter(|(cached_generation, _)| *cached_generation == generation)
+            .map(|(_, snapshot)| Arc::clone(snapshot))
+            .or_else(|| session.snapshot().ok().map(Arc::new));
+        if let Some(snapshot) = pre_snapshot {
+            let non_empty_rows = count_non_empty_rows(&snapshot);
+            if non_empty_rows >= 3 {
+                let deadline = Instant::now() + Duration::from_millis(900);
+                self.resize_hold = Some((Arc::clone(&snapshot), non_empty_rows, deadline));
+                cx.spawn(async move |this, cx| {
+                    cx.background_executor()
+                        .timer(Duration::from_millis(920))
+                        .await;
+                    let _ = this.update(cx, |this, cx| {
+                        if this
+                            .resize_hold
+                            .as_ref()
+                            .is_some_and(|(_, _, deadline)| Instant::now() >= *deadline)
+                        {
+                            this.resize_hold = None;
+                            cx.notify();
+                        }
+                    });
+                })
+                .detach();
+            }
+        }
         let is_herdr = self.request.herdr_address.is_some();
         let is_agy = cm_core::presets::find_preset(&self.request.cli_tool)
             .is_some_and(|preset| preset.id == "agy");
@@ -837,12 +880,33 @@ impl TerminalView {
             .background_executor()
             .spawn(async move {
                 if worker_cancelled.load(Ordering::Acquire) || !handle.is_latest(handle_seq) {
-                    return Ok(false);
+                    return (Ok(false), false);
                 }
-                handle.apply_if_latest(handle_seq, target.0, target.1)
+                if crate::win_ime::is_window_sizing() {
+                    return (Ok(false), true);
+                }
+                (handle.apply_if_latest(handle_seq, target.0, target.1), false)
             });
         cx.spawn(async move |this, cx| {
-            if !matches!(resize.await, Ok(true)) {
+            let (resize_result, deferred_for_window_drag) = resize.await;
+            if deferred_for_window_drag {
+                let _ = this.update(cx, |this, cx| {
+                    if !cancelled.load(Ordering::Acquire)
+                        && !this.cancelled.load(Ordering::Acquire)
+                        && this.resize_seq == view_seq
+                        && verify_handle.is_latest(handle_seq)
+                        && this.synced_size == Some(target)
+                    {
+                        this.synced_size = Some(previous);
+                        this.pending_resize = None;
+                        this.was_layout_dragging = true;
+                        this.resize_hold = None;
+                        cx.notify();
+                    }
+                });
+                return;
+            }
+            if !matches!(resize_result, Ok(true)) {
                 return;
             }
 
@@ -855,6 +919,7 @@ impl TerminalView {
                         !cancelled.load(Ordering::Acquire)
                             && !this.cancelled.load(Ordering::Acquire)
                             && !this.layout_dragging
+                            && !crate::win_ime::is_window_sizing()
                             && this.resize_seq == view_seq
                             && this.pending_resize.is_none()
                             && this.synced_size == Some(target)
@@ -891,6 +956,7 @@ impl TerminalView {
     }
 
     pub fn reset_terminal(&mut self, cx: &mut Context<Self>) {
+        self.resize_hold = None;
         let Some(session) = &self.session else {
             return;
         };
@@ -910,7 +976,10 @@ impl TerminalView {
         self.pending_resize = None;
         self.resize_seq = self.resize_seq.wrapping_add(1);
 
-        if matches!(session.state(), SessionState::Running) && !self.layout_dragging {
+        if matches!(session.state(), SessionState::Running)
+            && !self.layout_dragging
+            && !crate::win_ime::is_window_sizing()
+        {
             let (cols, rows) = self.synced_size.unwrap_or(self.spawned_size);
             if cols > 24 {
                 self.synced_size = Some((cols, rows));
@@ -928,6 +997,7 @@ impl TerminalView {
                             !cancelled.load(Ordering::Acquire)
                                 && !this.cancelled.load(Ordering::Acquire)
                                 && !this.layout_dragging
+                                && !crate::win_ime::is_window_sizing()
                                 && this.synced_size == Some(target)
                                 && this.resize_seq == view_seq
                                 && this.pending_resize.is_none()
@@ -977,6 +1047,7 @@ impl TerminalView {
         matches!(self.state, SessionState::Running)
     }
     fn write(&mut self, bytes: &[u8], cx: &mut Context<Self>) {
+        self.resize_hold = None;
         if let Some(session) = &self.session {
             let _ = session.scroll_to_bottom();
             let _ = session.clear_selection();
@@ -1274,7 +1345,8 @@ impl TerminalView {
             f32::from(bounds.size.width),
             f32::from(bounds.size.height),
         );
-        if self.layout_dragging {
+        let actively_dragging = self.layout_dragging || crate::win_ime::is_window_sizing();
+        if actively_dragging {
             if let Some(session) = &self.session {
                 if bounds_valid {
                     session.set_cell_size(width.round() as u16, height.round() as u16);
@@ -1332,6 +1404,7 @@ impl TerminalView {
                                 && this.resize_seq == view_seq
                                 && handle.is_latest(handle_seq)
                                 && !this.layout_dragging
+                                && !crate::win_ime::is_window_sizing()
                                 && this.pending_resize == Some(target)
                                 && (this.metrics.columns, this.metrics.rows) == target
                                 && this.bounds.is_some_and(|bounds| {
@@ -1372,8 +1445,39 @@ impl TerminalView {
                 session.resize_handle().next_seq();
             }
         }
-        let Some(snapshot) = self.session.as_ref().and_then(|s| s.snapshot().ok()) else {
+        let Some(session) = self.session.as_ref() else {
             return;
+        };
+        let generation = session.generation();
+        let live_snapshot = if let Some((cached_generation, snapshot)) = &self.cached_snapshot
+            && *cached_generation == generation
+        {
+            Arc::clone(snapshot)
+        } else {
+            let Some(snapshot) = session.snapshot().ok().map(Arc::new) else {
+                return;
+            };
+            self.cached_snapshot = Some((generation, Arc::clone(&snapshot)));
+            snapshot
+        };
+        let snapshot = if let Some((held_snapshot, held_rows, deadline)) = self
+            .resize_hold
+            .as_ref()
+            .map(|(snapshot, rows, deadline)| (Arc::clone(snapshot), *rows, *deadline))
+        {
+            let live_rows = count_non_empty_rows(&live_snapshot);
+            if should_hold_resize_frame(
+                held_rows,
+                live_rows,
+                Instant::now() < deadline,
+            ) {
+                held_snapshot
+            } else {
+                self.resize_hold = None;
+                Arc::clone(&live_snapshot)
+            }
+        } else {
+            live_snapshot
         };
         self.display_offset = snapshot.display_offset;
         self.frames += 1;
@@ -1644,6 +1748,26 @@ impl TerminalView {
 
 fn should_sync_pty_bounds(width: f32, height: f32) -> bool {
     width.is_finite() && height.is_finite() && width >= 120. && height >= 60.
+}
+
+fn count_non_empty_rows(snapshot: &RenderSnapshot) -> usize {
+    snapshot
+        .cells
+        .iter()
+        .filter(|row| {
+            row.iter().any(|cell| {
+                !cell.wide_char_spacer && !cell.character.is_whitespace()
+            })
+        })
+        .count()
+}
+
+fn should_hold_resize_frame(
+    held_non_empty: usize,
+    live_non_empty: usize,
+    within_deadline: bool,
+) -> bool {
+    within_deadline && held_non_empty >= 3 && live_non_empty <= 2
 }
 
 fn resize_debounce_ms(just_finished_drag: bool, is_herdr: bool) -> u64 {
@@ -2595,6 +2719,80 @@ mod tests {
         assert!(should_verify_width_redraw(20, 45, false, true));
         assert!(!should_verify_width_redraw(5, 24, false, true));
         assert!(!should_verify_width_redraw(80, 140, false, false));
+    }
+
+    fn snapshot_with_lines(lines: &[&str]) -> RenderSnapshot {
+        let columns = lines.iter().map(|line| line.chars().count()).max().unwrap_or(0);
+        let cells = lines
+            .iter()
+            .map(|line| {
+                let mut row: Vec<_> = line
+                    .chars()
+                    .map(|character| CellSnapshot {
+                        character,
+                        combining: Vec::new(),
+                        wide: false,
+                        foreground: None,
+                        background: None,
+                        fg_ansi: None,
+                        bg_ansi: None,
+                        wide_char_spacer: false,
+                        bold: false,
+                        italic: false,
+                        underline: false,
+                        inverse: false,
+                    })
+                    .collect();
+                row.resize_with(columns, || CellSnapshot {
+                    character: ' ',
+                    combining: Vec::new(),
+                    wide: false,
+                    foreground: None,
+                    background: None,
+                    fg_ansi: None,
+                    bg_ansi: None,
+                    wide_char_spacer: false,
+                    bold: false,
+                    italic: false,
+                    underline: false,
+                    inverse: false,
+                });
+                row
+            })
+            .collect::<Vec<_>>();
+        RenderSnapshot {
+            columns,
+            rows: cells.len(),
+            cells,
+            cursor: cm_terminal::CursorSnapshot {
+                column: 0,
+                line: 0,
+                shape: cm_terminal::session::CursorShape::Block,
+                visible: false,
+            },
+            title: None,
+            alternate_screen: false,
+            display_offset: 0,
+            scrollback_lines: 0,
+            selection: None,
+            selection_range: None,
+        }
+    }
+
+    #[test]
+    fn resize_frame_hold_waits_for_redraw_but_releases_on_content_or_timeout() {
+        let held = snapshot_with_lines(&["header", "body", "details", "footer"]);
+        let short = snapshot_with_lines(&["footer", ""]);
+        let redrawn = snapshot_with_lines(&["header", "body", "details"]);
+        assert_eq!(count_non_empty_rows(&held), 4);
+        assert_eq!(count_non_empty_rows(&short), 1);
+        assert_eq!(count_non_empty_rows(&redrawn), 3);
+
+        assert!(should_hold_resize_frame(4, 1, true));
+        assert!(should_hold_resize_frame(4, 2, true));
+        assert!(!should_hold_resize_frame(4, 3, true));
+        assert!(!should_hold_resize_frame(4, 1, false));
+        assert!(!should_hold_resize_frame(2, 1, true));
     }
 
     #[test]

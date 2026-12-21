@@ -715,37 +715,44 @@ impl AppView {
             )
             .child(
                 div()
-                    .id("herdr-group-mode-trigger")
-                    .h(px(19.))
+                    .h(px(17.))
                     .px(px(6.))
-                    .gap(px(3.5))
-                    .rounded(px(6.))
+                    .rounded_full()
+                    .bg(t.surface)
+                    .border_1()
+                    .border_color(teal.opacity(0.32))
+                    .flex()
+                    .items_center()
+                    .text_size(px(9.5))
+                    .text_color(teal)
+                    .child(count.to_string()),
+            )
+            .child(
+                div()
+                    .id("herdr-group-mode-trigger")
+                    .w(px(20.))
+                    .h(px(20.))
+                    .rounded(px(5.))
                     .flex_shrink_0()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .cursor_pointer()
                     .bg(if mode_menu_open {
                         teal.opacity(0.18)
                     } else {
-                        t.input_bg
+                        gpui::transparent_black()
                     })
-                    .border_1()
-                    .border_color(if mode_menu_open {
-                        teal.opacity(0.55)
-                    } else {
-                        teal.opacity(0.28)
-                    })
-                    .flex()
-                    .items_center()
-                    .cursor_pointer()
-                    .hover(|style| {
-                        style
-                            .bg(t.surface_hover)
-                            .border_color(teal.opacity(0.5))
-                    })
+                    .hover(|style| style.bg(t.surface_hover))
                     .when(!mode_menu_open, |element| {
                         element.tooltip(move |_, cx| {
-                            cx.new(|_| {
-                                Tooltip(crate::i18n::tr("切换 Herdr 会话分类方式").into(), t)
-                            })
-                            .into()
+                            let text = if mode == HerdrGroupMode::Project {
+                                "当前：按项目分类 · 点击切换"
+                            } else {
+                                "当前：按智能体分类 · 点击切换"
+                            };
+                            cx.new(|_| Tooltip(crate::i18n::tr(text).into(), t))
+                                .into()
                         })
                     })
                     .on_mouse_down(
@@ -774,33 +781,9 @@ impl AppView {
                         } else {
                             Icon::Cpu
                         },
-                        10.5,
-                        teal,
-                    ))
-                    .child(
-                        div()
-                            .text_size(px(10.))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(t.text_secondary)
-                            .child(crate::i18n::herdr_group_badge(
-                                mode == HerdrGroupMode::Agent,
-                            )),
-                    )
-                    .child(icon(Icon::ChevronDown, 9., t.muted)),
-            )
-            .child(
-                div()
-                    .h(px(17.))
-                    .px(px(6.))
-                    .rounded_full()
-                    .bg(t.surface)
-                    .border_1()
-                    .border_color(teal.opacity(0.32))
-                    .flex()
-                    .items_center()
-                    .text_size(px(9.5))
-                    .text_color(teal)
-                    .child(count.to_string()),
+                        12.5,
+                        if mode_menu_open { teal } else { t.muted },
+                    )),
             )
             .child(
                 icon_button("herdr-sidebar-refresh", Icon::RotateCw, "刷新 Herdr 会话列表", t)

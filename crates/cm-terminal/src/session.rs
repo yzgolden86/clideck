@@ -195,6 +195,7 @@ pub struct TerminalSession {
     events: Arc<Mutex<SessionEvents>>,
     proxy: EventProxy,
     resize_seq: Arc<AtomicU64>,
+    content_generation: Arc<AtomicU64>,
     reader_thread: Option<JoinHandle<()>>,
     monitor_thread: Option<JoinHandle<()>>,
     #[cfg(windows)]
@@ -210,6 +211,7 @@ pub struct TerminalResizeHandle {
     events: Arc<Mutex<SessionEvents>>,
     proxy: EventProxy,
     resize_seq: Arc<AtomicU64>,
+    content_generation: Arc<AtomicU64>,
 }
 
 impl TerminalResizeHandle {
@@ -238,6 +240,7 @@ impl TerminalResizeHandle {
                 cols as usize,
                 rows as usize,
             ));
+        self.content_generation.fetch_add(1, Ordering::Release);
         if !self.is_latest(seq) {
             return Ok(false);
         }
@@ -340,6 +343,8 @@ impl TerminalSession {
         let process = Arc::new(Mutex::new(Some(process)));
         let terminal_for_thread = Arc::clone(&terminal);
         let proxy_for_thread = proxy.clone();
+        let content_generation = Arc::new(AtomicU64::new(1));
+        let content_generation_for_reader = Arc::clone(&content_generation);
         #[cfg(not(windows))]
         let process_for_reader = Arc::clone(&process);
         #[cfg(windows)]
@@ -364,6 +369,7 @@ impl TerminalSession {
                             }
                             if let Ok(mut terminal) = terminal_for_thread.lock() {
                                 parser.advance(&mut *terminal, &buffer[..count]);
+                                content_generation_for_reader.fetch_add(1, Ordering::Release);
                             }
                             let replies = proxy_for_thread
                                 .events
@@ -456,6 +462,7 @@ impl TerminalSession {
             events,
             proxy,
             resize_seq: Arc::new(AtomicU64::new(0)),
+            content_generation,
             reader_thread: Some(reader_thread),
             monitor_thread: Some(monitor_thread),
             #[cfg(windows)]
@@ -535,6 +542,7 @@ impl TerminalSession {
             .replies
             .clear();
         drop(terminal);
+        self.content_generation.fetch_add(1, Ordering::Release);
         self.proxy.send_event(Event::Wakeup);
         Ok(())
     }
@@ -552,7 +560,12 @@ impl TerminalSession {
             events: Arc::clone(&self.events),
             proxy: self.proxy.clone(),
             resize_seq: Arc::clone(&self.resize_seq),
+            content_generation: Arc::clone(&self.content_generation),
         }
+    }
+
+    pub fn generation(&self) -> u64 {
+        self.content_generation.load(Ordering::Acquire)
     }
 
     pub fn set_cell_size(&self, width: u16, height: u16) {
@@ -619,6 +632,7 @@ impl TerminalSession {
         let mut terminal = self.terminal.lock().map_err(|e| e.to_string())?;
         terminal.selection = Some(Selection::new(SelectionType::Semantic,
             Point::new(Line(line), Column(column)), Side::Left));
+        self.content_generation.fetch_add(1, Ordering::Release);
         Ok(())
     }
 
@@ -629,6 +643,7 @@ impl TerminalSession {
             Point::new(Line(line), Column(0)),
             Side::Left,
         ));
+        self.content_generation.fetch_add(1, Ordering::Release);
         Ok(())
     }
 
@@ -649,6 +664,7 @@ impl TerminalSession {
         );
         selection.update(Point::new(Line(rows), Column(last_col)), Side::Right);
         terminal.selection = Some(selection);
+        self.content_generation.fetch_add(1, Ordering::Release);
         Ok(())
     }
 
@@ -659,6 +675,7 @@ impl TerminalSession {
             .lock()
             .map_err(|_| "terminal lock poisoned".to_string())?
             .scroll_display(Scroll::Delta(delta_lines));
+        self.content_generation.fetch_add(1, Ordering::Release);
         Ok(())
     }
 
@@ -667,6 +684,7 @@ impl TerminalSession {
             .lock()
             .map_err(|_| "terminal lock poisoned".to_string())?
             .scroll_display(Scroll::Bottom);
+        self.content_generation.fetch_add(1, Ordering::Release);
         Ok(())
     }
 
@@ -683,6 +701,7 @@ impl TerminalSession {
         let delta = desired_offset as i32 - current_offset;
         if delta != 0 {
             terminal.scroll_display(Scroll::Delta(delta));
+            self.content_generation.fetch_add(1, Ordering::Release);
         }
         Ok(())
     }
@@ -764,6 +783,7 @@ impl TerminalSession {
         let delta = desired_offset as i32 - current_offset;
         if delta != 0 {
             terminal.scroll_display(Scroll::Delta(delta));
+            self.content_generation.fetch_add(1, Ordering::Release);
         }
         Ok(TimelineJumpResult {
             target_line,
@@ -871,6 +891,7 @@ impl TerminalSession {
         if let Some(selection) = terminal.selection.as_mut() {
             selection.update(end, Side::Right);
         }
+        self.content_generation.fetch_add(1, Ordering::Release);
         Ok(())
     }
 
@@ -879,6 +900,7 @@ impl TerminalSession {
             .lock()
             .map_err(|_| "terminal lock poisoned".to_string())?
             .selection = None;
+        self.content_generation.fetch_add(1, Ordering::Release);
         Ok(())
     }
 
@@ -1222,6 +1244,33 @@ mod tests {
     fn terminal_resize_handle_is_send_and_sync() {
         fn assert_send_sync<T: Send + Sync>() {}
         assert_send_sync::<TerminalResizeHandle>();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn content_generation_advances_for_selection_scroll_reset_and_resize() {
+        let session = TerminalSession::spawn(PtySpawnSpec::new("cmd.exe"), 80, 24).unwrap();
+        let mut generation = session.generation();
+
+        session
+            .set_selection(
+                Point::new(Line(0), Column(0)),
+                Point::new(Line(0), Column(4)),
+            )
+            .unwrap();
+        assert!(session.generation() > generation);
+        generation = session.generation();
+
+        session.scroll_display(1).unwrap();
+        assert!(session.generation() > generation);
+        generation = session.generation();
+
+        session.reset_terminal_state().unwrap();
+        assert!(session.generation() > generation);
+        generation = session.generation();
+
+        session.resize(82, 25).unwrap();
+        assert!(session.generation() > generation);
     }
 
     #[cfg(windows)]

@@ -1113,6 +1113,13 @@ impl AppView {
             let (server, terminals) = worker.await;
             let _ = this.update(cx, |this, cx| {
                 this.workspace.herdr_server = server;
+                let terminals = if terminals.is_empty()
+                    && !this.workspace.herdr_terminals.is_empty()
+                {
+                    this.workspace.herdr_terminals.clone()
+                } else {
+                    terminals
+                };
                 this.workspace.herdr_terminals = terminals.clone();
                 let live_by_address: HashMap<String, HerdrTerminalInfo> = terminals
                     .into_iter()
@@ -8359,17 +8366,17 @@ mod tests {
     }
 
     #[test]
-    fn live_herdr_restore_reattaches_address_and_preserves_cli_tool() {
+    fn live_herdr_restore_prefers_address_when_project_and_address_are_saved() {
         let saved = SavedTab {
             project_id: Some("agy-project".into()),
             cwd: Some("E:/Dev/agy-project".into()),
             title: "agy-project".into(),
             shell_only: false,
-            herdr_address: Some("t1x".into()),
+            herdr_address: Some("t22".into()),
             cli_tool: Some("agy".into()),
         };
         let live = HerdrTerminalInfo {
-            address: "t1x".into(),
+            address: "t22".into(),
             agent: String::new(),
             cwd: Some("E:/Dev/agy-project".into()),
             state: "running".into(),
@@ -8379,9 +8386,9 @@ mod tests {
         };
 
         assert_eq!(
-            resolve_herdr_restore_action(&saved, Some(&live), None),
+            resolve_herdr_restore_action(&saved, Some(&live), Some(("agy-project", true))),
             HerdrRestoreAction::Attach {
-                address: "t1x".into(),
+                address: "t22".into(),
                 cwd: Some("E:/Dev/agy-project".into()),
                 cli_tool: "agy".into(),
                 project_id: "agy-project".into(),
