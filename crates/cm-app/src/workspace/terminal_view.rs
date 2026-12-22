@@ -47,6 +47,7 @@ pub(super) enum TerminalEvent {
     PreviewFile { path: PathBuf, session_seq: Option<usize> },
     FindText(String),
     BroadcastBytes(Vec<u8>),
+    BroadcastText(String),
     Zoom(i8),
     Notice(Result<String, String>),
     Command(&'static str),
@@ -253,6 +254,8 @@ struct ResizeHold {
     snapshot: Arc<RenderSnapshot>,
     snapshot_generation: u64,
     held_non_empty: usize,
+    hold_initial_reflow: bool,
+    settle_deadline: Instant,
     deadline: Instant,
     entered_blank: bool,
 }
@@ -322,7 +325,10 @@ pub(super) struct TerminalView {
     resize_seq: u64,
     was_layout_dragging: bool,
     cached_snapshot: Option<(u64, Arc<RenderSnapshot>)>,
+    last_populated_frame: Option<(Arc<RenderSnapshot>, u64, usize)>,
+    blank_flash_hold: Option<(Arc<RenderSnapshot>, u64, Instant)>,
     resize_hold: Option<ResizeHold>,
+    last_telemetry_scan: Option<Instant>,
     shaped_frame_cache: Option<CachedShapedFrame>,
     display_offset: usize,
     selecting: Option<(i32, usize)>,
@@ -543,7 +549,10 @@ impl TerminalView {
             resize_seq: 0,
             was_layout_dragging: false,
             cached_snapshot: None,
+            last_populated_frame: None,
+            blank_flash_hold: None,
             resize_hold: None,
+            last_telemetry_scan: None,
             shaped_frame_cache: None,
             display_offset: 0,
             selecting: None,
@@ -737,8 +746,18 @@ impl TerminalView {
         self.write_local(bytes, cx);
     }
 
+    pub fn write_broadcast_text(&mut self, text: &str, cx: &mut Context<Self>) {
+        let payload = self
+            .session
+            .as_ref()
+            .and_then(|s| s.prepare_text_input(text).ok())
+            .unwrap_or_else(|| text.to_owned());
+        self.write_local(payload.as_bytes(), cx);
+    }
+
     fn write_local(&mut self, bytes: &[u8], cx: &mut Context<Self>) -> bool {
         self.resize_hold = None;
+        self.blank_flash_hold = None;
         let mut written = false;
         if let Some(session) = &self.session {
             let _ = session.scroll_to_bottom();
@@ -763,6 +782,9 @@ impl TerminalView {
     }
 
     fn clear_scrollback(&mut self, cx: &mut Context<Self>) {
+        self.resize_hold = None;
+        self.blank_flash_hold = None;
+        self.last_populated_frame = None;
         if let Some(session) = &self.session {
             let _ = session.clear_screen();
             self.display_offset = 0;
@@ -989,20 +1011,30 @@ impl TerminalView {
         let title = session.title();
         let prev_status = self.agent.status;
         let prev_subs = self.agent.active_subagents();
-        let activity = session.activity();
-        let lines = session.visible_lines();
-        let effectively_focused =
-            self.is_active_tab && super::agent_monitor::is_app_window_foreground();
-        self.agent.update_from_terminal(
-            state,
-            title.as_deref(),
-            activity,
-            &lines,
-            effectively_focused,
-            Instant::now(),
-        );
-        let changed = self.state != state
-            || self.title != title
+        let state_or_title_changed = self.state != state || self.title != title;
+        let now = Instant::now();
+        let dragging = self.layout_dragging || crate::win_ime::is_window_sizing();
+        let should_scan_lines = state_or_title_changed
+            || (!dragging
+                && self
+                    .last_telemetry_scan
+                    .is_none_or(|t| now.saturating_duration_since(t) >= Duration::from_millis(200)));
+        if should_scan_lines {
+            let activity = session.activity();
+            let lines = session.visible_lines();
+            let effectively_focused =
+                self.is_active_tab && super::agent_monitor::is_app_window_foreground();
+            self.agent.update_from_terminal(
+                state,
+                title.as_deref(),
+                activity,
+                &lines,
+                effectively_focused,
+                now,
+            );
+            self.last_telemetry_scan = Some(now);
+        }
+        let changed = state_or_title_changed
             || self.agent.status != prev_status
             || self.agent.active_subagents() != prev_subs;
         self.state = state;
@@ -1022,6 +1054,8 @@ impl TerminalView {
     pub fn shutdown(&mut self) {
         self.cancelled.store(true, Ordering::Release);
         self.resize_hold = None;
+        self.blank_flash_hold = None;
+        self.last_populated_frame = None;
         self.cached_snapshot = None;
         self.shaped_frame_cache = None;
         if let Some(session) = &self.session {
@@ -1062,24 +1096,67 @@ impl TerminalView {
         };
 
         let output_bytes_before = session.activity().output_bytes;
+        let is_herdr = self.request.herdr_address.is_some();
+        let is_agy = cm_core::presets::find_preset(&self.request.cli_tool)
+            .is_some_and(|preset| preset.id == "agy");
+        let modes = session.modes();
+        let hold_initial_reflow = is_herdr
+            || is_agy
+            || modes.bracketed_paste
+            || modes.kitty_keyboard
+            || modes.alternate_screen;
         let generation = session.generation();
-        let pre_snapshot = self
+        let current_snapshot = self
             .cached_snapshot
             .as_ref()
             .filter(|(cached_generation, _)| *cached_generation == generation)
-            .map(|(_, snapshot)| Arc::clone(snapshot))
-            .or_else(|| session.snapshot().ok().map(Arc::new));
-        if let Some(snapshot) = pre_snapshot {
+            .map(|(_, snapshot)| (Arc::clone(snapshot), generation))
+            .or_else(|| session.snapshot().ok().map(|s| (Arc::new(s), generation)));
+        let pre_snapshot = current_snapshot
+            .filter(|(snap, _)| count_non_empty_rows(snap) >= 3)
+            .or_else(|| {
+                self.last_populated_frame
+                    .as_ref()
+                    .map(|(snap, snap_gen, _)| (Arc::clone(snap), *snap_gen))
+            });
+        if let Some((snapshot, snap_gen)) = pre_snapshot {
             let non_empty_rows = count_non_empty_rows(&snapshot);
             if non_empty_rows >= 3 {
-                let deadline = Instant::now() + Duration::from_millis(1600);
+                let now = Instant::now();
+                let settle_ms = if is_herdr { 340 } else { 260 };
+                let settle_deadline = now + Duration::from_millis(settle_ms);
+                let deadline = now + Duration::from_millis(1600);
+                self.blank_flash_hold = None;
                 self.resize_hold = Some(ResizeHold {
                     snapshot: Arc::clone(&snapshot),
-                    snapshot_generation: generation,
+                    snapshot_generation: snap_gen,
                     held_non_empty: non_empty_rows,
+                    hold_initial_reflow,
+                    settle_deadline,
                     deadline,
                     entered_blank: false,
                 });
+                if hold_initial_reflow {
+                    cx.spawn(async move |this, cx| {
+                        cx.background_executor()
+                            .timer(Duration::from_millis(settle_ms + 15))
+                            .await;
+                        let _ = this.update(cx, |this, cx| {
+                            if this
+                                .resize_hold
+                                .as_ref()
+                                .is_some_and(|hold| {
+                                    hold.hold_initial_reflow
+                                        && !hold.entered_blank
+                                        && Instant::now() >= hold.settle_deadline
+                                })
+                            {
+                                cx.notify();
+                            }
+                        });
+                    })
+                    .detach();
+                }
                 cx.spawn(async move |this, cx| {
                     cx.background_executor()
                         .timer(Duration::from_millis(1620))
@@ -1098,9 +1175,6 @@ impl TerminalView {
                 .detach();
             }
         }
-        let is_herdr = self.request.herdr_address.is_some();
-        let is_agy = cm_core::presets::find_preset(&self.request.cli_tool)
-            .is_some_and(|preset| preset.id == "agy");
         let verify_width = should_verify_width_redraw(previous.0, target.0, is_herdr, is_agy);
         let view_seq = self.resize_seq;
         let cancelled = self.cancelled.clone();
@@ -1190,6 +1264,8 @@ impl TerminalView {
 
     pub fn reset_terminal(&mut self, cx: &mut Context<Self>) {
         self.resize_hold = None;
+        self.blank_flash_hold = None;
+        self.last_populated_frame = None;
         self.cached_snapshot = None;
         self.shaped_frame_cache = None;
         let Some(session) = &self.session else {
@@ -1726,25 +1802,36 @@ impl TerminalView {
         let Some(session) = self.session.as_ref() else {
             return;
         };
-        let generation = session.generation();
-        let live_snapshot = if let Some((cached_generation, snapshot)) = &self.cached_snapshot
-            && *cached_generation == generation
+        let (live_snapshot, generation) = if actively_dragging
+            && let Some((cached_generation, snapshot)) = &self.cached_snapshot
         {
-            Arc::clone(snapshot)
+            // Keep split/window drags locked to cached GPU/DirectWrite frames instead of
+            // locking the PTY grid and re-shaping 40+ rows on every mouse-move tick.
+            (Arc::clone(snapshot), *cached_generation)
         } else {
-            let Some(snapshot) = session.snapshot().ok().map(Arc::new) else {
-                return;
-            };
-            self.cached_snapshot = Some((generation, Arc::clone(&snapshot)));
-            snapshot
+            let generation = session.generation();
+            if let Some((cached_generation, snapshot)) = &self.cached_snapshot
+                && *cached_generation == generation
+            {
+                (Arc::clone(snapshot), generation)
+            } else {
+                let Some(snapshot) = session.snapshot().ok().map(Arc::new) else {
+                    return;
+                };
+                self.cached_snapshot = Some((generation, Arc::clone(&snapshot)));
+                (snapshot, generation)
+            }
         };
+        let now = Instant::now();
         let live_rows = count_non_empty_rows(&live_snapshot);
         let hold_action = self.resize_hold.as_mut().map(|hold| {
             advance_resize_hold(
                 &mut hold.entered_blank,
+                hold.hold_initial_reflow,
                 hold.held_non_empty,
                 live_rows,
-                Instant::now() < hold.deadline,
+                now < hold.settle_deadline,
+                now < hold.deadline,
             )
         });
         let (snapshot, snapshot_generation) = match hold_action {
@@ -1758,6 +1845,59 @@ impl TerminalView {
             Some(ResizeHoldAction::Release) => {
                 self.resize_hold = None;
                 (Arc::clone(&live_snapshot), generation)
+            }
+            None if !actively_dragging => {
+                if live_rows == 0 {
+                    if let Some((held_snap, held_gen, deadline)) = &self.blank_flash_hold {
+                        if now < *deadline {
+                            (Arc::clone(held_snap), *held_gen)
+                        } else {
+                            self.blank_flash_hold = None;
+                            self.last_populated_frame = None;
+                            (live_snapshot, generation)
+                        }
+                    } else if let Some((prev_snap, prev_gen, prev_rows)) =
+                        &self.last_populated_frame
+                        && *prev_rows >= 4
+                    {
+                        // Coalesce unsynchronized ED2(2J)/ED3(3J) full-screen clears
+                        // (e.g. agy redraws without DEC 2026 sync) for up to 110ms so
+                        // the user never sees a brief black flash before the new frame.
+                        let deadline = now + Duration::from_millis(110);
+                        let held_snap = Arc::clone(prev_snap);
+                        let held_gen = *prev_gen;
+                        self.blank_flash_hold = Some((Arc::clone(&held_snap), held_gen, deadline));
+                        cx.spawn(async move |this, cx| {
+                            cx.background_executor()
+                                .timer(Duration::from_millis(120))
+                                .await;
+                            let _ = this.update(cx, |this, cx| {
+                                if this
+                                    .blank_flash_hold
+                                    .as_ref()
+                                    .is_some_and(|(_, _, deadline)| Instant::now() >= *deadline)
+                                {
+                                    this.blank_flash_hold = None;
+                                    this.last_populated_frame = None;
+                                    cx.notify();
+                                }
+                            });
+                        })
+                        .detach();
+                        (held_snap, held_gen)
+                    } else {
+                        (live_snapshot, generation)
+                    }
+                } else {
+                    self.blank_flash_hold = None;
+                    if live_rows >= 4 {
+                        self.last_populated_frame =
+                            Some((Arc::clone(&live_snapshot), generation, live_rows));
+                    } else {
+                        self.last_populated_frame = None;
+                    }
+                    (live_snapshot, generation)
+                }
             }
             None => (live_snapshot, generation),
         };
@@ -2030,8 +2170,10 @@ fn should_hold_resize_frame(
 
 fn advance_resize_hold(
     entered_blank: &mut bool,
+    hold_initial_reflow: bool,
     held_non_empty: usize,
     live_non_empty: usize,
+    before_settle_deadline: bool,
     within_deadline: bool,
 ) -> ResizeHoldAction {
     if !within_deadline {
@@ -2042,10 +2184,15 @@ fn advance_resize_hold(
         return ResizeHoldAction::HoldFrozen;
     }
     if *entered_blank {
-        ResizeHoldAction::Release
-    } else {
-        ResizeHoldAction::PassThroughKeepArmed
+        return ResizeHoldAction::Release;
     }
+    if hold_initial_reflow && before_settle_deadline {
+        return ResizeHoldAction::HoldFrozen;
+    }
+    if hold_initial_reflow {
+        return ResizeHoldAction::Release;
+    }
+    ResizeHoldAction::PassThroughKeepArmed
 }
 
 fn resize_debounce_ms(just_finished_drag: bool, is_herdr: bool) -> u64 {
@@ -2297,7 +2444,15 @@ impl EntityInputHandler for TerminalView {
             }
             return;
         }
-        self.write(text.as_bytes(), cx);
+        let payload = self
+            .session
+            .as_ref()
+            .and_then(|s| s.prepare_text_input(text).ok())
+            .unwrap_or_else(|| text.to_owned());
+        let written = self.write_local(payload.as_bytes(), cx);
+        if written && self.broadcast_active && self.is_active_tab {
+            cx.emit(TerminalEvent::BroadcastText(text.to_owned()));
+        }
     }
     fn replace_and_mark_text_in_range(
         &mut self,
@@ -3278,19 +3433,53 @@ mod tests {
 
     #[test]
     fn resize_hold_state_machine_passes_through_then_freezes_and_releases() {
+        // Plain shell (hold_initial_reflow = false): passes through immediately, freezes only on blank.
         let mut entered_blank = false;
         assert_eq!(
-            advance_resize_hold(&mut entered_blank, 10, 8, true),
+            advance_resize_hold(&mut entered_blank, false, 10, 8, true, true),
             ResizeHoldAction::PassThroughKeepArmed
         );
         assert!(!entered_blank);
         assert_eq!(
-            advance_resize_hold(&mut entered_blank, 10, 4, true),
+            advance_resize_hold(&mut entered_blank, false, 10, 4, true, true),
             ResizeHoldAction::HoldFrozen
         );
         assert!(entered_blank);
         assert_eq!(
-            advance_resize_hold(&mut entered_blank, 10, 8, true),
+            advance_resize_hold(&mut entered_blank, false, 10, 8, true, true),
+            ResizeHoldAction::Release
+        );
+    }
+
+    #[test]
+    fn resize_hold_tui_hides_conpty_reflow_until_clear_redraw_or_settle() {
+        // TUI that clears & redraws (e.g. agy): freezes across ConPTY's immediate garbled reflow
+        // dump, stays frozen during ED2(2J) blank, and releases atomically on the clean redraw.
+        let mut entered_blank = false;
+        assert_eq!(
+            advance_resize_hold(&mut entered_blank, true, 12, 16, true, true),
+            ResizeHoldAction::HoldFrozen
+        );
+        assert!(!entered_blank);
+        assert_eq!(
+            advance_resize_hold(&mut entered_blank, true, 12, 0, true, true),
+            ResizeHoldAction::HoldFrozen
+        );
+        assert!(entered_blank);
+        assert_eq!(
+            advance_resize_hold(&mut entered_blank, true, 12, 12, true, true),
+            ResizeHoldAction::Release
+        );
+
+        // TUI that redraws in-place without clearing (e.g. codex): freezes during settle window,
+        // then releases cleanly once settle_deadline passes.
+        let mut in_place_blank = false;
+        assert_eq!(
+            advance_resize_hold(&mut in_place_blank, true, 12, 12, true, true),
+            ResizeHoldAction::HoldFrozen
+        );
+        assert_eq!(
+            advance_resize_hold(&mut in_place_blank, true, 12, 12, false, true),
             ResizeHoldAction::Release
         );
     }
@@ -3299,7 +3488,7 @@ mod tests {
     fn resize_hold_state_machine_releases_when_deadline_expires() {
         let mut entered_blank = false;
         assert_eq!(
-            advance_resize_hold(&mut entered_blank, 10, 4, false),
+            advance_resize_hold(&mut entered_blank, true, 10, 4, false, false),
             ResizeHoldAction::Release
         );
         assert!(!entered_blank);

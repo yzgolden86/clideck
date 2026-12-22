@@ -29,7 +29,7 @@ pub const CLI_PRESETS: &[CliPreset] = &[
         command: "codex",
         label: "Codex CLI",
         badge: "CX",
-        accent_hex: "#F8FAFC",
+        accent_hex: "#7A9DFF",
     },
     CliPreset {
         id: "agy",

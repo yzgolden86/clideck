@@ -150,6 +150,22 @@ impl AppView {
         window.on_next_frame(|_, _| {
             crate::win_ime::install_on_current_window();
         });
+        let sizing_exit_rx = crate::win_ime::subscribe_window_sizing_exit();
+        cx.spawn(async move |this, cx| {
+            while sizing_exit_rx.recv().await.is_ok() {
+                while sizing_exit_rx.try_recv().is_ok() {}
+                if this
+                    .update(cx, |this, cx| {
+                        this.notify_visible_terminals(cx);
+                        cx.notify();
+                    })
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        })
+        .detach();
         subscriptions.push(cx.on_app_quit(|this, cx| {
             this.shutdown_terminals(cx);
             async {}
@@ -735,6 +751,7 @@ impl AppView {
             self.message(Err(error), cx);
         }
         if changed {
+            self.notify_visible_terminals(cx);
             cx.notify();
         }
     }

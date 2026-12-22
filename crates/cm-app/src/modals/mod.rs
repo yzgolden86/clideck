@@ -1083,8 +1083,13 @@ impl AppView {
                         .child(
                             div()
                                 .id("modal-body")
+                                .flex_1()
+                                .w_full()
+                                .min_w_0()
                                 .min_h_0()
                                 .overflow_y_scroll()
+                                .flex()
+                                .flex_col()
                                 .p(px(24.))
                                 .child(content),
                         )

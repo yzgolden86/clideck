@@ -265,11 +265,15 @@ impl AppView {
         let folder_tint = default_folder_color(t.is_dark);
         let shell_tint = cli_brand_style("", t.is_dark).accent;
         div()
+            .w_full()
+            .min_w_0()
             .flex()
             .flex_col()
             .gap(px(13.))
             .child(
                 div()
+                    .w_full()
+                    .min_w_0()
                     .grid()
                     .grid_cols(2)
                     .gap(px(12.))
@@ -301,16 +305,23 @@ impl AppView {
             )
             .child(field(
                 "目录路径",
-                div().flex().gap(px(7.)).child(f.path.clone()).child(
-                    button("choose-project-path", "", ButtonStyle::Secondary, t)
-                        .gap(px(6.))
-                        .child(icon(Icon::FolderSearch, 13., t.muted))
-                        .child(crate::i18n::tr("选择目录"))
-                        .flex_shrink_0()
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.choose_directory(path.clone(), Some(name.clone()), cx)
-                        })),
-                ),
+                div()
+                    .w_full()
+                    .min_w_0()
+                    .flex()
+                    .items_center()
+                    .gap(px(7.))
+                    .child(div().flex_1().min_w_0().child(f.path.clone()))
+                    .child(
+                        button("choose-project-path", "", ButtonStyle::Secondary, t)
+                            .gap(px(6.))
+                            .child(icon(Icon::FolderSearch, 13., t.muted))
+                            .child(crate::i18n::tr("选择目录"))
+                            .flex_shrink_0()
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.choose_directory(path.clone(), Some(name.clone()), cx)
+                            })),
+                    ),
                 t,
             ))
             .child(
@@ -356,6 +367,8 @@ impl AppView {
             // Linked Folders section (works during both New Project & Edit Project!)
             .child(
                 div()
+                    .w_full()
+                    .min_w_0()
                     .p(px(11.))
                     .rounded(px(10.))
                     .bg(t.input_bg.opacity(0.6))
@@ -422,6 +435,8 @@ impl AppView {
                         box_div
                             .child(
                                 div()
+                                    .w_full()
+                                    .min_w_0()
                                     .flex()
                                     .flex_col()
                                     .gap(px(5.))
@@ -435,6 +450,8 @@ impl AppView {
                                             let full = dir.clone();
                                             div()
                                                 .id(("project-linked-row", idx))
+                                                .w_full()
+                                                .min_w_0()
                                                 .h(px(32.))
                                                 .px(px(8.))
                                                 .rounded(px(7.))
@@ -499,6 +516,8 @@ impl AppView {
                             )
                             .child(
                                 div()
+                                    .w_full()
+                                    .min_w_0()
                                     .flex()
                                     .flex_col()
                                     .gap(px(3.))
@@ -519,6 +538,8 @@ impl AppView {
                                     )
                                     .child(
                                         div()
+                                            .w_full()
+                                            .min_w_0()
                                             .text_size(px(10.5))
                                             .text_color(t.muted)
                                             .child(crate::i18n::tr(

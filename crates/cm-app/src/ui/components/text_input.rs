@@ -213,6 +213,8 @@ impl TextInput {
             selection: value.len()..value.len(),
             ..Default::default()
         };
+        self.scroll_x = px(0.);
+        self.scroll_y = 0;
         cx.notify();
     }
     fn mouse_index(&self, pos: Point<Pixels>) -> usize {
@@ -603,12 +605,14 @@ impl Element for InputElement {
         } else {
             1
         };
-        let scroll_y = if cursor_index < input.scroll_y {
+        let max_scroll_y = lines.len().saturating_sub(visible);
+        let base_scroll_y = input.scroll_y.min(max_scroll_y);
+        let scroll_y = if cursor_index < base_scroll_y {
             cursor_index
-        } else if cursor_index >= input.scroll_y + visible {
-            cursor_index + 1 - visible
+        } else if cursor_index >= base_scroll_y + visible {
+            (cursor_index + 1 - visible).min(max_scroll_y)
         } else {
-            input.scroll_y
+            base_scroll_y
         };
         let (cursor_line, cursor_start, _) = lines[cursor_index].clone();
         let cursor_x = cursor_line.x_for_index(
@@ -616,13 +620,15 @@ impl Element for InputElement {
                 .saturating_sub(cursor_start)
                 .min(cursor_line.text.len()),
         );
-        let scroll_x = if !input.multiline && cursor_x - input.scroll_x > bounds.size.width - px(4.)
-        {
-            (cursor_x - bounds.size.width + px(4.)).max(px(0.))
-        } else if !input.multiline && cursor_x < input.scroll_x {
-            cursor_x
+        let scroll_x = if input.multiline {
+            px(0.)
         } else {
-            input.scroll_x
+            px(clamp_horizontal_scroll(
+                f32::from(input.scroll_x),
+                f32::from(cursor_x),
+                f32::from(cursor_line.width),
+                f32::from(bounds.size.width),
+            ))
         };
         let mut selections = Vec::new();
         if !editor.selection.is_empty() {
@@ -790,9 +796,29 @@ impl Render for TextInput {
     }
 }
 
+fn clamp_horizontal_scroll(
+    current_scroll_x: f32,
+    cursor_x: f32,
+    content_width: f32,
+    viewport_width: f32,
+) -> f32 {
+    if !viewport_width.is_finite() || viewport_width <= 0.0 {
+        return 0.0;
+    }
+    let usable_width = (viewport_width - 4.0).max(0.0);
+    let max_scroll = (content_width - usable_width).max(0.0);
+    let mut scroll = current_scroll_x.clamp(0.0, max_scroll);
+    if cursor_x - scroll > usable_width {
+        scroll = (cursor_x - usable_width).max(0.0);
+    } else if cursor_x < scroll {
+        scroll = cursor_x.max(0.0);
+    }
+    scroll.clamp(0.0, max_scroll)
+}
+
 #[cfg(test)]
 mod tests {
-    use super::Editor;
+    use super::{Editor, clamp_horizontal_scroll};
     #[test]
     fn utf16_offsets_and_invalid_surrogate_offsets_never_split_scalars() {
         let e = Editor {
@@ -849,5 +875,17 @@ mod tests {
         e.replace(None, "\n", false, None);
         assert!(e.text.ends_with('\n'));
         assert_eq!(e.cursor(), e.text.len());
+    }
+    #[test]
+    fn horizontal_scroll_resets_when_viewport_widens_or_text_fits() {
+        // Simulates narrow box scrolling to end, then box expanding back to full width.
+        let scrolled_narrow = clamp_horizontal_scroll(0.0, 140.0, 140.0, 24.0);
+        assert_eq!(scrolled_narrow, 120.0);
+        // Once the input box widens so the whole path fits, scroll_x must snap back to 0.
+        assert_eq!(clamp_horizontal_scroll(scrolled_narrow, 140.0, 140.0, 420.0), 0.0);
+        // When text is still wider than viewport but shorter than before, pull back to max_scroll.
+        assert_eq!(clamp_horizontal_scroll(200.0, 180.0, 180.0, 124.0), 60.0);
+        // Moving cursor left reveals earlier characters.
+        assert_eq!(clamp_horizontal_scroll(60.0, 25.0, 180.0, 124.0), 25.0);
     }
 }

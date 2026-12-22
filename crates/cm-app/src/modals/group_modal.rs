@@ -66,11 +66,15 @@ impl AppView {
         let path = f.path.clone();
         let current_parent = parent.to_owned();
         div()
+            .w_full()
+            .min_w_0()
             .flex()
             .flex_col()
             .gap(px(15.))
             .child(
                 div()
+                    .w_full()
+                    .min_w_0()
                     .grid()
                     .grid_cols(2)
                     .gap(px(12.))
@@ -102,15 +106,22 @@ impl AppView {
             )
             .child(field(
                 "绑定默认目录",
-                div().flex().gap(px(7.)).child(f.path.clone()).child(
-                    button("choose-group-path", "", ButtonStyle::Secondary, t)
-                        .child(icon(Icon::FolderSearch, 13., t.muted))
-                        .child(crate::i18n::tr("选择目录"))
-                        .flex_shrink_0()
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.choose_directory(path.clone(), None, cx)
-                        })),
-                ),
+                div()
+                    .w_full()
+                    .min_w_0()
+                    .flex()
+                    .items_center()
+                    .gap(px(7.))
+                    .child(div().flex_1().min_w_0().child(f.path.clone()))
+                    .child(
+                        button("choose-group-path", "", ButtonStyle::Secondary, t)
+                            .child(icon(Icon::FolderSearch, 13., t.muted))
+                            .child(crate::i18n::tr("选择目录"))
+                            .flex_shrink_0()
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.choose_directory(path.clone(), None, cx)
+                            })),
+                    ),
                 t,
             ))
             .child(

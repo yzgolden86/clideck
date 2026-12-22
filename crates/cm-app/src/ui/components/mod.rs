@@ -163,6 +163,7 @@ pub(crate) fn field(label: &str, element: impl IntoElement, t: Theme) -> Div {
         .flex_col()
         .gap(px(5.))
         .w_full()
+        .min_w_0()
         .child(
             div()
                 .text_size(px(11.5))

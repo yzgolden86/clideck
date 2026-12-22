@@ -10,16 +10,16 @@
 
 ![CliDeck Independent Workspace Split](docs/screenshots/v030-split-workspace.png)
 
-## 实测轻量指标（`v0.3.5` Release `clideck.exe`）
+## 实测轻量指标（`v0.3.6` Release `clideck.exe`）
 
 | 指标 | 实测结果 |
 | --- | --- |
-| Windows 安装包体积 | **~6.0 MB**（Inno Setup 原生安装程序 `CliDeck-Setup-0.3.5-x64.exe`，免管理员权限，支持覆盖升级） |
-| 单文件 Release 体积 | **13.97 MB**（PE32+ AMD64 原生 Windows GUI，无控制台黑框，内嵌双 LOD 立体品牌 Logo、47 枚超清 3D Fluent 图标与四语词库） |
-| 空载常驻内存（Working Set） | **~53–55 MiB**（单一原生进程，零 WebView2 / 零 Chromium / 零 V8 内存膨胀；空闲零无效重绘） |
-| 拖动渲染与 TUI 防清屏 | DirectWrite 帧级 `ShapedLine` 排版缓存（拖动零重复排版）+ 未变尺寸零 PTY Resize + `ResizeHold` 状态机 1600ms 抗清屏护盾，彻底治理 `agy` / Herdr 拖动卡顿与闪黑 |
+| Windows 安装包体积 | **~6.1 MB**（Inno Setup 原生安装程序 `CliDeck-Setup-0.3.6-x64.exe`，免管理员权限，支持覆盖升级） |
+| 单文件 Release 体积 | **~14.0 MB**（PE32+ AMD64 原生 Windows GUI，无控制台黑框，内嵌双 LOD 立体品牌 Logo、47 枚超清 3D Fluent 图标、全套官方智能体图标与四语词库） |
+| 空载常驻内存（Working Set） | **~53–61 MiB**（单一原生进程，零 WebView2 / 零 Chromium / 零 V8 内存膨胀；空闲零无效重绘） |
+| 拖动渲染与 TUI 防清屏 | DirectWrite 帧级 `ShapedLine` 排版缓存 + `WM_EXITSIZEMOVE` 即时唤醒 + TUI 原子过渡 `ResizeHold` + 110ms 非同步 `2J/3J` 清屏护盾，彻底治理 `agy` / Herdr 分屏缩放半宽卡死、双 Logo 错位与闪黑 |
 | 关闭终端与退出残留进程 | **0**（Windows Job Object `KILL_ON_JOB_CLOSE` 原子托管；Herdr 编排模式重启自动重连） |
-| 自动化测试 | **240 / 240** 全量通过，`-Dwarnings` 零警告 |
+| 自动化测试 | **244 / 244** 全量通过，`-Dwarnings` 零警告 |
 
 ---
 
@@ -27,7 +27,7 @@
 
 ### 1. 树状项目管理、CLI 卡片编排与跨项目「关联文件夹」
 - **多级分组与路径继承**：支持无限层级分组、分组默认目录绑定与子项目「继承分组路径」、拖拽排序与移动、置顶与状态筛选（全部 / 运行中 / 置顶）、左下角极简纯图标工具栏（命令面板 `⌘` / 明暗切换 `☀🌙` / Prompt 片段库 / 设置 `⚙`）。
-- **12+ 主流 AI CLI 预设 & 卡片拖拽排序**：内置 `Claude Code`、`Codex CLI`（自动注入 `--no-daemon`）、`Antigravity CLI`、`WorkBuddy Code`、`Hermes`、`OpenCode`、`Kimi`、`Qwen Code`、`Pi`、`Copilot`、`Grok`、`DeepSeek` 及自定义命令；3 列品牌卡片支持**鼠标拖拽自定义排序并持久化**。
+- **12+ 主流 AI CLI 预设 & 官方专属智能体 Logo**：内置 `Claude Code`（像素小人 Clawd）、`Codex CLI`（蓝紫 `>_` 六边形，自动注入 `--no-daemon`）、`Antigravity CLI`、`WorkBuddy Code`（腾讯翡翠绿双耳小助手）、`Hermes`（Nous Research 官方徽标）、`OpenCode`、`Kimi`、`Qwen Code`（蓝紫渐变）、`Pi Coding Agent`（官方彩色像素 `Pi`）、`Copilot`、`Grok`、`DeepSeek` 及自定义命令；全应用项目树/标签栏/状态栏自动联动统一，3 列品牌卡片支持**鼠标拖拽自定义排序并持久化**。
 - **跨项目关联文件夹（Linked Folders）**：
   - 无需重复拷贝参考资料，可在新建/编辑项目、项目右键菜单、右侧「文件」抽屉顶部 `🔗` 随时**添加 / 更换 / 移除**多个关联目录。
   - **默认零磁盘入侵（方案 A）**：启动 `Claude Code` / `Codex CLI`（自动补齐 `--sandbox workspace-write`）/ `Antigravity CLI` / `WorkBuddy Code` 时自动追加 `--add-dir`，同步注入 `CLIDECK_LINKED_DIRS` 环境变量，并在右侧「文件」抽屉直接浏览、预览与一键 `@` 插入路径。
@@ -43,8 +43,9 @@
 - **工作区会话持久化（v2）**：自动记录并可在欢迎页一键恢复上次打开的全部独立标签、分屏比例、焦点窗格及侧边栏折叠状态，也可在设置中开启启动自动恢复。
 
 ### 3. 原生 GPU 终端、深度中文 IME 加固与专业操作套件
-- **高性能 ConPTY、120 FPS 帧缓存与锐利中文字体渲染**：基于 `alacritty_terminal` + 原生 Windows ConPTY，采用 **DirectWrite 帧级 `ShapedLine` 排版缓存**与 `ResizeHold` 状态机抗清屏护盾，窗口拖动与分屏丝滑不闪黑；网格字号整数像素对齐，内置 `HarmonyOS Sans` / `Noto Sans SC` / `MiSans` 中文回退链与 4,000 行低内存回滚缓冲。
-- **深度 Windows 中文 IME 兼容**：底层修复 GPUI 0.2.2 `VK_PACKET` KeyUp 二次翻译、`WM_IME_CHAR` 转发与空结果回退，全面兼容豆包输入法 / 微信输入法 / 搜狗 / 微软拼音稳定输入中文双引号（`“”`）等全角标点。
+- **高性能 ConPTY、120 FPS 帧缓存与 TUI 防清屏/防半宽**：基于 `alacritty_terminal` + 原生 Windows ConPTY，采用 **DirectWrite 帧级 `ShapedLine` 排版缓存**、`WM_EXITSIZEMOVE` 即时唤醒、TUI 原子过渡 `ResizeHold` 与 110ms 非同步 `2J/3J` 防黑护盾，窗口拖动与分屏丝滑不闪黑、松手即满宽；网格字号整数像素对齐，内置 `HarmonyOS Sans` / `Noto Sans SC` / `MiSans` 中文回退链与 4,000 行低内存回滚缓冲。
+- **深度 Windows 中文 IME 与 ConPTY 排版标点全链路加固**：底层修复 GPUI 0.2.2 `VK_PACKET` KeyUp 二次翻译、`WM_IME_CHAR` 转发与空结果回退，同时在 ConPTY 写入层对 `“”`、`‘’`、`—`、`…`、`°` 等 161 个易被 `conhost.exe` 吞掉的排版标点自动采用 Win32 Input Mode + 括号粘贴安全编码，确保在 `agy`、`Herdr -> agy`、`Codex`、`pwsh`、`PowerShell 5.1`、`cmd`、`Git Bash` 中使用豆包 / 微软拼音 / 微信 / 搜狗输入法或粘贴均可 100% 稳定上屏。
+- **原生 Windows 触控滚动（零开销平板远程友好）**：在原生 Win32 窗口子类中监听 `WM_POINTER*`（仅拦截 `PT_TOUCH` 触控手指，零额外依赖、鼠标键盘空载 0% 开销）及 `WM_GESTURE(GID_PAN)` 兜底，支持触控屏和平板远程桌面单指自然滑动滚动终端历史、TUI 界面、项目树、文件预览与弹窗，轻点正常点击，完全不影响实体鼠标框选与拖拽。
 - **专业终端交互与操作套件**：支持跨 Shell `Ctrl+Backspace` 删词、`Ctrl+滚轮` 缩放字号、`Shift+PageUp/PageDown/Home/End` 回滚导航、`Ctrl+Shift+A` 全选输出、`Ctrl+Shift+K` 清空回滚、`Shift+左键` 扩展选区、拖选边缘自动滚动、右键 **「查找选中文本」**、一键 **「导出终端输出」**（UTF-8 日志）、一键 **「重置终端状态」**、`Shift+Enter` 多行软换行与 `Ctrl+Click` 打开 URL / 本地文件。
 - **终端点击定位输入光标**：在当前输入行**左键轻点**即可直接移动光标插入/修改文字（精准识别中文双宽字符，不干扰按住左键框选复制与点击输出区），支持在设置中切换为 `左键点击`（默认）/ `Alt + 左键` / `禁用`。
 - **终端历史指令隔离 & 剪贴板图片直贴**：支持按标签页 / 按项目 / 系统全局隔离 PowerShell / Git Bash 的 `↑` 历史命令；`Ctrl+V` / `Alt+V` 原生粘贴剪贴板图片并自动记录到会话素材。
@@ -81,7 +82,7 @@
 前置环境：Windows 10/11 + Rust `1.98+`（MSVC 工具链）。
 
 ```powershell
-# 运行全量测试（240 项，-Dwarnings 零警告）
+# 运行全量测试（244 项，-Dwarnings 零警告）
 $env:RUSTFLAGS='-Dwarnings'
 cargo test --workspace
 

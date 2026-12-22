@@ -496,7 +496,8 @@ impl TerminalSession {
         self.write_str(&self.prepare_paste_text(text)?)
     }
 
-    /// Build the exact paste payload, including the active bracketed-paste wrapper.
+    /// Build the exact paste payload, including the active bracketed-paste wrapper
+    /// and Windows ConPTY Win32 Input Mode encoding for OEM-mangled Unicode symbols.
     pub fn prepare_paste_text(&self, text: &str) -> Result<String, String> {
         // A pasted ESC must not be able to terminate the bracketed-paste wrapper.
         let text = text.replace('\x1b', "").replace("\r\n", "\n");
@@ -508,6 +509,17 @@ impl TerminalSession {
             prepare_paste(&mut terminal, &text)
         };
         Ok(payload)
+    }
+
+    /// Build the wire payload for committed text input (including IME commits),
+    /// encoding Windows ConPTY OEM-mangled Unicode symbols (e.g. `“”`, `‘’`, `—`, `…`, `°`)
+    /// via Win32 Input Mode so TUI agents and Windows shells never silently drop them.
+    pub fn prepare_text_input(&self, text: &str) -> Result<String, String> {
+        let mut terminal = self
+            .terminal
+            .lock()
+            .map_err(|_| "terminal lock poisoned".to_string())?;
+        Ok(prepare_text_input(&mut terminal, text))
     }
 
     pub fn is_at_windows_shell_prompt(&self) -> bool {
@@ -1043,6 +1055,77 @@ fn disarm_stale_input_modes(terminal: &mut Term<EventProxy>) {
     }
 }
 
+/// Characters that Windows `System32\conhost.exe` ConPTY mangles into a `VK_MENU`
+/// release-only (`bKeyDown == 0`) Alt-Numpad `KEY_EVENT_RECORD` when written as raw
+/// UTF-8 to the PTY input pipe.
+///
+/// Clients that ignore `bKeyDown == 0` (notably `agy.exe` and Windows PowerShell 5.1)
+/// silently drop these symbols — including Chinese typographic quotes (`“”`, `‘’`),
+/// em-dash (`—`), ellipsis (`…`), degree (`°`), arrows, and math/box symbols — unless
+/// delivered via explicit Win32 Input Mode key events (`CSI 0;0;<utf16>;1;0;1_`).
+#[cfg(windows)]
+fn needs_conpty_win32_key_encoding(ch: char) -> bool {
+    let cp = ch as u32;
+    (0x00A0..=0x00BF).contains(&cp)
+        || matches!(cp, 0x00D7 | 0x00F7 | 0x303F | 0xFF5F)
+        || (0x2000..=0x2BFF).contains(&cp)
+}
+
+fn encode_conpty_unicode_text(text: &str) -> String {
+    #[cfg(windows)]
+    {
+        use std::fmt::Write as _;
+        if !text.chars().any(needs_conpty_win32_key_encoding) {
+            return text.to_owned();
+        }
+        let mut out = String::with_capacity(text.len() + 32);
+        for ch in text.chars() {
+            if needs_conpty_win32_key_encoding(ch) {
+                let cp = ch as u32;
+                let _ = write!(out, "\x1b[0;0;{cp};1;0;1_\x1b[0;0;{cp};0;0;1_");
+            } else {
+                out.push(ch);
+            }
+        }
+        out
+    }
+    #[cfg(not(windows))]
+    {
+        text.to_owned()
+    }
+}
+
+fn prepare_text_input(terminal: &mut Term<EventProxy>, text: &str) -> String {
+    #[cfg(windows)]
+    {
+        if !text.chars().any(needs_conpty_win32_key_encoding) {
+            return text.to_owned();
+        }
+        if terminal.mode().contains(TermMode::BRACKETED_PASTE)
+            && !terminal.mode().contains(TermMode::ALT_SCREEN)
+            && looks_like_windows_shell_prompt(&cursor_line(terminal))
+        {
+            disarm_stale_input_modes(terminal);
+        }
+        if terminal.mode().contains(TermMode::BRACKETED_PASTE) {
+            // Strip any stray ESC before wrapping in bracketed paste so committed text
+            // cannot prematurely close `\x1b[200~...\x1b[201~`. TUIs such as agy.exe
+            // otherwise misinterpret standalone U+201C ('“') / U+2018 ('‘') key events
+            // as keybindings instead of text.
+            let sanitized = text.replace('\x1b', "");
+            let encoded = encode_conpty_unicode_text(&sanitized);
+            format!("\x1b[200~{encoded}\x1b[201~")
+        } else {
+            encode_conpty_unicode_text(text)
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = terminal;
+        text.to_owned()
+    }
+}
+
 fn prepare_paste(terminal: &mut Term<EventProxy>, text: &str) -> String {
     if terminal.mode().contains(TermMode::BRACKETED_PASTE)
         && !terminal.mode().contains(TermMode::ALT_SCREEN)
@@ -1051,9 +1134,10 @@ fn prepare_paste(terminal: &mut Term<EventProxy>, text: &str) -> String {
         disarm_stale_input_modes(terminal);
     }
     if terminal.mode().contains(TermMode::BRACKETED_PASTE) {
-        format!("\x1b[200~{text}\x1b[201~")
+        let encoded = encode_conpty_unicode_text(text);
+        format!("\x1b[200~{encoded}\x1b[201~")
     } else {
-        text.replace('\n', "\r")
+        encode_conpty_unicode_text(&text.replace('\n', "\r"))
     }
 }
 
@@ -1714,5 +1798,57 @@ mod tests {
             selected.contains("“中文引号测试”"),
             "expected full Chinese double quotes in grid selection, got: {selected:?}"
         );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn conpty_text_and_paste_encode_chinese_quotes_without_breaking_ascii_cjk_or_emoji() {
+        let events = Arc::new(Mutex::new(SessionEvents::default()));
+        let proxy = EventProxy {
+            events: Arc::clone(&events),
+            wake: None,
+        };
+        let size = alacritty_terminal::term::test::TermSize::new(50, 6);
+        let mut terminal = Term::new(Config::default(), &size, proxy);
+        let mut parser: alacritty_terminal::vte::ansi::Processor<
+            alacritty_terminal::vte::ansi::StdSyncHandler,
+        > = alacritty_terminal::vte::ansi::Processor::new();
+
+        // Plain ASCII, CJK characters/punctuation, and non-BMP emojis pass through untouched.
+        assert_eq!(prepare_text_input(&mut terminal, "hello"), "hello");
+        assert_eq!(prepare_text_input(&mut terminal, "中文，。《》😀"), "中文，。《》😀");
+
+        // Without bracketed paste (e.g. pwsh / powershell 5.1 / cmd / git bash),
+        // ConPTY OEM-mangled quotes use Win32 Input Mode press+release without \x1b[200~.
+        let plain_quotes = prepare_text_input(&mut terminal, "“中”‘测’—…°");
+        assert!(!plain_quotes.starts_with("\x1b[200~"));
+        assert!(plain_quotes.contains("\x1b[0;0;8220;1;0;1_\x1b[0;0;8220;0;0;1_"));
+        assert!(plain_quotes.contains("中"));
+        assert!(plain_quotes.contains("\x1b[0;0;8221;1;0;1_\x1b[0;0;8221;0;0;1_"));
+        assert!(plain_quotes.contains("\x1b[0;0;8216;1;0;1_\x1b[0;0;8216;0;0;1_"));
+        assert!(plain_quotes.contains("\x1b[0;0;8217;1;0;1_\x1b[0;0;8217;0;0;1_"));
+        assert!(plain_quotes.contains("\x1b[0;0;8212;1;0;1_\x1b[0;0;8212;0;0;1_"));
+        assert!(plain_quotes.contains("\x1b[0;0;8230;1;0;1_\x1b[0;0;8230;0;0;1_"));
+        assert!(plain_quotes.contains("\x1b[0;0;176;1;0;1_\x1b[0;0;176;0;0;1_"));
+
+        // With bracketed paste active (e.g. agy / codex), special-char commits wrap in
+        // \x1b[200~...\x1b[201~ so TUI keybindings never hijack U+201C ('“') / U+2018 ('‘').
+        parser.advance(&mut terminal, b"\x1b[?2004h");
+        assert_eq!(
+            prepare_text_input(&mut terminal, "“"),
+            "\x1b[200~\x1b[0;0;8220;1;0;1_\x1b[0;0;8220;0;0;1_\x1b[201~"
+        );
+        // Paste also encodes quotes inside the active bracketed paste wrapper.
+        let pasted = prepare_paste(&mut terminal, "A“中”B");
+        assert_eq!(
+            pasted,
+            "\x1b[200~A\x1b[0;0;8220;1;0;1_\x1b[0;0;8220;0;0;1_中\x1b[0;0;8221;1;0;1_\x1b[0;0;8221;0;0;1_B\x1b[201~"
+        );
+
+        // At a bare Windows shell prompt, stale bracketed paste is disarmed so \x1b[200~ never leaks.
+        parser.advance(&mut terminal, b"PS E:\\Dev\\cli>");
+        let shell_quote = prepare_text_input(&mut terminal, "“");
+        assert_eq!(shell_quote, "\x1b[0;0;8220;1;0;1_\x1b[0;0;8220;0;0;1_");
+        assert!(!terminal.mode().contains(TermMode::BRACKETED_PASTE));
     }
 }

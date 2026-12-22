@@ -1601,6 +1601,13 @@ impl AppView {
                     }
                 }
             }
+            TerminalEvent::BroadcastText(text) => {
+                for target in this.workspace.broadcast_targets(tab) {
+                    if let Some(entry) = this.workspace.tabs.get(&target) {
+                        entry.view.update(cx, |view, cx| view.write_broadcast_text(text, cx));
+                    }
+                }
+            }
             TerminalEvent::LinkOpened(msg) => {
                 this.message(Ok(msg.clone()), cx);
             }
@@ -3252,12 +3259,21 @@ impl AppView {
         }
     }
 
+    pub(crate) fn notify_visible_terminals(&self, cx: &mut Context<Self>) {
+        for tab in self.visible_terminal_tabs() {
+            if let Some(entry) = self.workspace.tabs.get(&tab) {
+                entry.view.update(cx, |_, cx| cx.notify());
+            }
+        }
+    }
+
     pub fn finish_workspace_drag(&mut self, cx: &mut Context<Self>) {
         let changed = self.workspace.dragging.is_some();
         self.workspace.dragging = None;
         self.workspace.tab_drop = None;
         if changed {
             self.save_workspace_session(cx);
+            self.notify_visible_terminals(cx);
             cx.notify();
         }
     }
