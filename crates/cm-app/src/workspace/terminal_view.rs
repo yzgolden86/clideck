@@ -15,7 +15,8 @@ use crate::ui::{
     theme::{TerminalColors, Theme},
 };
 use cm_terminal::{
-    CellSnapshot, RenderSnapshot, SessionState, TerminalResizeHandle, TerminalSession,
+    CellSnapshot, CursorLineInfo, RenderSnapshot, SessionState, TerminalResizeHandle,
+    TerminalSession,
 };
 use gpui::{
     App, Bounds, ClipboardItem, ContentMask, Context, CursorStyle, ElementInputHandler,
@@ -334,6 +335,7 @@ pub(super) struct TerminalView {
     selecting: Option<(i32, usize)>,
     selection_anchor: Option<(i32, usize)>,
     pending_click_cursor: Option<(i32, usize)>,
+    cursor_move_seq: u64,
     menu: Option<Point<Pixels>>,
     wheel_remainder: f32,
     pub frames: u64,
@@ -558,6 +560,7 @@ impl TerminalView {
             selecting: None,
             selection_anchor: None,
             pending_click_cursor: None,
+            cursor_move_seq: 0,
             menu: None,
             wheel_remainder: 0.,
             frames: 0,
@@ -756,6 +759,26 @@ impl TerminalView {
     }
 
     fn write_local(&mut self, bytes: &[u8], cx: &mut Context<Self>) -> bool {
+        self.cursor_move_seq = self.cursor_move_seq.wrapping_add(1);
+        let is_submit = bytes == b"\r" || bytes == b"\n" || bytes == b"\r\n";
+        self.agent.note_user_input(is_submit, Instant::now());
+        self.resize_hold = None;
+        self.blank_flash_hold = None;
+        let mut written = false;
+        if let Some(session) = &self.session {
+            let _ = session.scroll_to_bottom();
+            let _ = session.clear_selection();
+            match session.write_bytes(bytes) {
+                Ok(()) => written = true,
+                Err(error) => self.error = Some(error),
+            }
+        }
+        cx.notify();
+        written
+    }
+
+    fn write_cursor_navigation(&mut self, bytes: &[u8], cx: &mut Context<Self>) -> bool {
+        self.agent.note_user_input(false, Instant::now());
         self.resize_hold = None;
         self.blank_flash_hold = None;
         let mut written = false;
@@ -791,6 +814,7 @@ impl TerminalView {
             self.selection_anchor = None;
             self.selecting = None;
             self.pending_click_cursor = None;
+            self.cursor_move_seq = self.cursor_move_seq.wrapping_add(1);
         }
         cx.notify();
     }
@@ -864,28 +888,13 @@ impl TerminalView {
         )));
     }
 
-    /// Move shell/CLI input cursor horizontally to the clicked column on the active cursor line
-    /// using `Alt + Left Click` (industry standard in iTerm2/WezTerm/VS Code), accurately counting
-    /// CJK double-width characters as a single arrow step.
-    fn move_cursor_to_click(&mut self, cell: (i32, usize), cx: &mut Context<Self>) -> bool {
-        if self.display_offset != 0 {
-            return false;
+    fn send_cursor_arrows(&mut self, delta: isize, cx: &mut Context<Self>) -> usize {
+        if delta == 0 {
+            return 0;
         }
         let Some(session) = &self.session else {
-            return false;
+            return 0;
         };
-        let Ok(snapshot) = session.snapshot() else {
-            return false;
-        };
-        let cursor = snapshot.cursor;
-        if !cursor.visible || cell.0 != cursor.line {
-            return false;
-        }
-        let line_cells = session.line_text_with_cols(cursor.line);
-        let delta = count_cursor_steps(&line_cells, cursor.column, cell.1);
-        if delta == 0 {
-            return true;
-        }
         let modes = session.modes();
         let seq: &[u8] = if delta > 0 {
             if modes.app_cursor {
@@ -898,12 +907,179 @@ impl TerminalView {
         } else {
             b"\x1b[D"
         };
-        let steps = delta.unsigned_abs().min(256);
+        let steps = delta.unsigned_abs().min(512);
         let mut buf = Vec::with_capacity(seq.len() * steps);
         for _ in 0..steps {
             buf.extend_from_slice(seq);
         }
-        self.write(&buf, cx);
+        if self.write_cursor_navigation(&buf, cx) {
+            steps
+        } else {
+            0
+        }
+    }
+
+    fn schedule_cursor_move_refine(
+        &mut self,
+        seq: u64,
+        target: (i32, usize),
+        prev_cursor: (i32, usize),
+        last_delta_abs: usize,
+        attempts_left: u8,
+        delay: Duration,
+        cx: &mut Context<Self>,
+    ) {
+        if attempts_left == 0 {
+            return;
+        }
+        let cancelled = self.cancelled.clone();
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(delay).await;
+            if cancelled.load(Ordering::Acquire) {
+                return;
+            }
+            let _ = this.update(cx, |this, cx| {
+                this.refine_cursor_move(seq, target, prev_cursor, last_delta_abs, attempts_left, cx);
+            });
+        })
+        .detach();
+    }
+
+    fn refine_cursor_move(
+        &mut self,
+        seq: u64,
+        target: (i32, usize),
+        prev_cursor: (i32, usize),
+        last_delta_abs: usize,
+        attempts_left: u8,
+        cx: &mut Context<Self>,
+    ) {
+        if self.cursor_move_seq != seq || self.display_offset != 0 {
+            return;
+        }
+        let Some(session) = &self.session else {
+            return;
+        };
+        let Ok(snapshot) = session.snapshot() else {
+            return;
+        };
+        let cursor = snapshot.cursor;
+        if !cursor.visible {
+            return;
+        }
+        let cur = (cursor.line, cursor.column);
+        if cur == prev_cursor || cur == target {
+            return;
+        }
+        if cur.0 == target.0 {
+            let line_cells = session.line_text_with_cols(cur.0);
+            let delta = count_cursor_steps(&line_cells, cur.1, target.1);
+            if delta == 0 || delta.unsigned_abs() > 80 {
+                return;
+            }
+            let _ = self.send_cursor_arrows(delta, cx);
+            return;
+        }
+        let region_lines = session.cursor_region_lines(cur.0, 16);
+        let Some(region) = detect_input_region(&region_lines, cur.0) else {
+            return;
+        };
+        if target.0 < region.top_line || target.0 > region.bottom_line {
+            return;
+        }
+        let delta = count_cross_line_steps(&region_lines, &region, cur, target);
+        let abs = delta.unsigned_abs();
+        if abs == 0 || abs >= last_delta_abs {
+            return;
+        }
+        let steps = self.send_cursor_arrows(delta, cx);
+        if steps > 0 && attempts_left > 1 {
+            let delay = Duration::from_millis(if steps > 120 { 90 } else { 55 });
+            self.schedule_cursor_move_refine(
+                seq,
+                target,
+                cur,
+                abs,
+                attempts_left - 1,
+                delay,
+                cx,
+            );
+        }
+    }
+
+    /// Move shell/CLI input cursor to the clicked cell inside the active input region
+    /// (both same-line and cross-line wrapped/multi-line inputs) using pure Left/Right
+    /// arrow steps (never Up/Down, so command history is never accidentally triggered)
+    /// plus a closed-loop refinement pass for exact column accuracy.
+    fn move_cursor_to_click(&mut self, cell: (i32, usize), cx: &mut Context<Self>) -> bool {
+        if self.display_offset != 0 {
+            return false;
+        }
+        let Some(session) = &self.session else {
+            return false;
+        };
+        let Ok(snapshot) = session.snapshot() else {
+            return false;
+        };
+        let cursor = snapshot.cursor;
+        if !cursor.visible {
+            return false;
+        }
+        self.cursor_move_seq = self.cursor_move_seq.wrapping_add(1);
+        let seq = self.cursor_move_seq;
+
+        if cell.0 == cursor.line {
+            let line_cells = session.line_text_with_cols(cursor.line);
+            let delta = count_cursor_steps(&line_cells, cursor.column, cell.1);
+            if delta == 0 {
+                return true;
+            }
+            let _ = self.send_cursor_arrows(delta, cx);
+            return true;
+        }
+
+        let region_lines = session.cursor_region_lines(cursor.line, 16);
+        let Some(region) = detect_input_region(&region_lines, cursor.line) else {
+            return false;
+        };
+        if cell.0 < region.top_line || cell.0 > region.bottom_line {
+            return false;
+        }
+        let Some(target_row) = region.row(cell.0) else {
+            return false;
+        };
+        let target_cells = region_lines
+            .iter()
+            .find(|info| info.line == cell.0)
+            .map(|info| info.cells.as_slice())
+            .unwrap_or(&[]);
+        let target_col = snap_col_to_char_start(
+            target_cells,
+            cell.1.clamp(target_row.left_col, target_row.right_col),
+        );
+        let target = (cell.0, target_col);
+        let delta = count_cross_line_steps(
+            &region_lines,
+            &region,
+            (cursor.line, cursor.column),
+            target,
+        );
+        if delta == 0 {
+            return true;
+        }
+        let steps = self.send_cursor_arrows(delta, cx);
+        if steps > 0 {
+            let delay = Duration::from_millis(if steps > 120 { 90 } else { 55 });
+            self.schedule_cursor_move_refine(
+                seq,
+                target,
+                (cursor.line, cursor.column),
+                delta.unsigned_abs(),
+                2,
+                delay,
+                cx,
+            );
+        }
         true
     }
 
@@ -1180,6 +1356,7 @@ impl TerminalView {
         let cancelled = self.cancelled.clone();
         let worker_cancelled = cancelled.clone();
         let verify_handle = handle.clone();
+        self.agent.note_resize(Instant::now());
         self.pending_resize = None;
         self.synced_size = Some(target);
 
@@ -1279,6 +1456,7 @@ impl TerminalView {
         self.selecting = None;
         self.selection_anchor = None;
         self.pending_click_cursor = None;
+        self.cursor_move_seq = self.cursor_move_seq.wrapping_add(1);
         self.composition = Composition::default();
         self.highlight_line = None;
         self.hovered_link = None;
@@ -2794,6 +2972,7 @@ impl Render for TerminalView {
                     cx.emit(TerminalEvent::Focused);
                     this.menu = None;
                     this.pending_click_cursor = None;
+                    this.cursor_move_seq = this.cursor_move_seq.wrapping_add(1);
                     if !this.mouse(event.position, 0, false, event.modifiers) {
                         let cell = this.cell(event.position);
                         if event.modifiers.shift && event.click_count == 1
@@ -3623,22 +3802,172 @@ mod tests {
         assert_eq!(count_cursor_steps(&cells, 8, 3), -4);
         assert_eq!(count_cursor_steps(&cells, 6, 6), 0);
     }
+
+    fn make_line_info(
+        line: i32,
+        columns: usize,
+        text: &str,
+        wrapped_to_next: bool,
+        dominant_bg: Option<cm_terminal::ColorSnapshot>,
+    ) -> CursorLineInfo {
+        let mut cells = Vec::with_capacity(columns);
+        let mut col = 0usize;
+        for ch in text.chars() {
+            let span = if ch.is_ascii() || is_box_rule_char(ch) || is_box_vertical_left(ch) || matches!(ch, '❯' | '›' | '»' | 'λ' | '→' | '▸') {
+                1
+            } else {
+                2
+            };
+            if col + span > columns {
+                break;
+            }
+            cells.push((ch, col, span));
+            col += span;
+        }
+        while col < columns {
+            cells.push((' ', col, 1));
+            col += 1;
+        }
+        CursorLineInfo {
+            line,
+            columns,
+            cells,
+            wrapped_to_next,
+            dominant_bg,
+        }
+    }
+
+    #[test]
+    fn cross_line_detects_horizontal_rule_tui_box_and_counts_wrapped_cjk_and_newlines() {
+        // Antigravity CLI / Claude Code style: 40-col box between horizontal rules
+        let rule = "─".repeat(40);
+        // Row 10: "> " (2) + 19 CJK chars (38) = 40 cols (fills right edge!)
+        let row10 = "> 我想测试一下在输入框里面输入很长很长的";
+        // Row 11: "  " (2) + 19 CJK chars (38) = 40 cols (fills right edge!)
+        let row11 = "  一段中文文字跨行之后鼠标点击第一行能不";
+        // Row 12: "  " (2) + 7 CJK chars (14) = col 16
+        let row12 = "  能准确移动过去";
+        let lines = vec![
+            make_line_info(8, 40, "AI reply output above box", false, None),
+            make_line_info(9, 40, &rule, false, None),
+            make_line_info(10, 40, row10, false, None),
+            make_line_info(11, 40, row11, false, None),
+            make_line_info(12, 40, row12, false, None),
+            make_line_info(13, 40, &rule, false, None),
+            make_line_info(14, 40, "? for shortcuts", false, None),
+        ];
+
+        let region = detect_input_region(&lines, 12).expect("rule-sandwiched box detected");
+        assert!(region.is_tui_box);
+        assert_eq!((region.top_line, region.bottom_line), (10, 12));
+        // Clicking chat output (row 8) or status bar (row 14) is strictly outside region
+        assert!(8 < region.top_line && 14 > region.bottom_line);
+        // Cursor at end of row 12 (col 16) -> click row 10 col 10 ('试' is index 4 after "> "):
+        // Row 10 remaining: 19 - 4 = 15 chars, gap=0; Row 11: 19 chars, gap=0; Row 12: 7 chars -> -41!
+        assert_eq!(count_cross_line_steps(&lines, &region, (12, 16), (10, 10)), -41);
+        // Reverse direction from row 10 col 10 -> row 12 col 16 -> +41!
+        assert_eq!(count_cross_line_steps(&lines, &region, (10, 10), (12, 16)), 41);
+
+        // Hard newline (Shift+Enter) short lines: "> hello\n  world"
+        let multi = vec![
+            make_line_info(9, 40, &rule, false, None),
+            make_line_info(10, 40, "> hello", false, None),
+            make_line_info(11, 40, "  world", false, None),
+            make_line_info(12, 40, &rule, false, None),
+        ];
+        let mreg = detect_input_region(&multi, 11).unwrap();
+        // (11, 7) after 'd' -> (10, 4) on first 'l': 5 ("world") + 1 (\n) + 3 ("llo") = -9
+        assert_eq!(count_cross_line_steps(&multi, &mreg, (11, 7), (10, 4)), -9);
+        assert_eq!(count_cross_line_steps(&multi, &mreg, (10, 4), (11, 5)), 7);
+    }
+
+    #[test]
+    fn cross_line_detects_codex_shaded_box_and_rejects_uniform_fullscreen_bg() {
+        let box_bg = Some(cm_terminal::ColorSnapshot { r: 34, g: 40, b: 49 });
+        let lines = vec![
+            make_line_info(18, 50, "Assistant summary line", false, None),
+            make_line_info(19, 50, "› first line of prompt", false, box_bg),
+            make_line_info(20, 50, "  second line here", false, box_bg),
+            make_line_info(21, 50, "gpt-5.4 · E:\\Dev", false, None),
+        ];
+        let region = detect_input_region(&lines, 20).expect("shaded box detected");
+        assert!(region.is_tui_box);
+        assert_eq!((region.top_line, region.bottom_line), (19, 20));
+        assert_eq!(region.row(19).unwrap().left_col, 2);
+        assert_eq!(region.row(20).unwrap().left_col, 2);
+        // (20, 18) after 'e' -> (19, 8) on 'l' of "line": 16 + 1 + 14 = -31
+        assert_eq!(count_cross_line_steps(&lines, &region, (20, 18), (19, 8)), -31);
+
+        // Uniform fullscreen background with no top transition MUST be rejected
+        let uniform = vec![
+            make_line_info(0, 50, "line 0", false, box_bg),
+            make_line_info(1, 50, "line 1", false, box_bg),
+            make_line_info(2, 50, "line 2", false, box_bg),
+        ];
+        assert!(detect_input_region(&uniform, 1).is_none());
+    }
+
+    #[test]
+    fn cross_line_detects_box_drawn_frame_and_shell_soft_wrap_without_crossing_output() {
+        // 1. Box-drawn frame: `╭──╮` / `│ > ... │` / `╰──╯`
+        let boxed = vec![
+            make_line_info(4, 30, "╭────────────────────────────╮", false, None),
+            make_line_info(5, 30, "│ > alpha                    │", false, None),
+            make_line_info(6, 30, "│   beta                     │", false, None),
+            make_line_info(7, 30, "╰────────────────────────────╯", false, None),
+        ];
+        let breg = detect_input_region(&boxed, 6).expect("framed box detected");
+        assert_eq!((breg.top_line, breg.bottom_line), (5, 6));
+        assert_eq!(breg.row(5).unwrap().left_col, 4);
+        assert_eq!(breg.row(6).unwrap().left_col, 4);
+        // (6, 8) after "beta" -> (5, 4) at 'a' of "alpha": 4 + 1 + 5 = -10
+        assert_eq!(count_cross_line_steps(&boxed, &breg, (6, 8), (5, 4)), -10);
+
+        // 2. Bare PowerShell soft-wrapped command with output & ASCII table dashes above
+        let shell = vec![
+            make_line_info(0, 30, "Name      Length", false, None),
+            make_line_info(1, 30, "----      ------", false, None),
+            make_line_info(2, 30, "file.txt  1234", false, None),
+            make_line_info(3, 30, "PS E:\\> echo aaaaaaaaaaaaaaaaa", true, None),
+            make_line_info(4, 30, "bbbbbb", false, None),
+        ];
+        let sreg = detect_input_region(&shell, 4).expect("wrapped shell prompt detected");
+        assert!(!sreg.is_tui_box);
+        // MUST stop at row 3 ("PS E:\> ") and NEVER include rows 0..2 output
+        assert_eq!((sreg.top_line, sreg.bottom_line), (3, 4));
+        assert_eq!(sreg.row(3).unwrap().left_col, 8);
+        assert_eq!(sreg.row(4).unwrap().left_col, 0);
+        // Row 3 has 22 chars after "PS E:\> " ("echo " + 17 'a's, cols 8..30), wrapped_to_next=true (gap=0)
+        // Row 4 has 6 'b's (cols 0..6). Cursor at (4, 6) -> click (3, 13) (first 'a'): 6 + 0 + 17 = -23!
+        assert_eq!(count_cross_line_steps(&shell, &sreg, (4, 6), (3, 13)), -23);
+
+        // 3. PSReadLine multiline continuation (`>> `)
+        let ps_multi = vec![
+            make_line_info(1, 40, "previous output", false, None),
+            make_line_info(2, 40, "PS E:\\> echo 'hi'", false, None),
+            make_line_info(3, 40, ">> echo 'world'", false, None),
+        ];
+        let pmreg = detect_input_region(&ps_multi, 3).expect("PSReadLine continuation detected");
+        assert_eq!((pmreg.top_line, pmreg.bottom_line), (2, 3));
+        assert_eq!(pmreg.row(3).unwrap().left_col, 3);
+    }
+}
+
+fn snap_col_to_char_start(cells: &[(char, usize, usize)], col: usize) -> usize {
+    for &(_, start, span) in cells {
+        if span > 1 && col > start && col < start + span {
+            return start;
+        }
+    }
+    col
 }
 
 fn count_cursor_steps(cells: &[(char, usize, usize)], from_col: usize, to_col: usize) -> isize {
     if from_col == to_col {
         return 0;
     }
-    let snap = |col: usize| -> usize {
-        for &(_, start, span) in cells {
-            if span > 1 && col > start && col < start + span {
-                return start;
-            }
-        }
-        col
-    };
-    let from = snap(from_col);
-    let to = snap(to_col);
+    let from = snap_col_to_char_start(cells, from_col);
+    let to = snap_col_to_char_start(cells, to_col);
     if from == to {
         return 0;
     }
@@ -3653,4 +3982,554 @@ fn count_cursor_steps(cells: &[(char, usize, usize)], from_col: usize, to_col: u
         .count();
     let steps = if count > 0 { count } else { hi - lo };
     sign * (steps as isize)
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct InputRowBounds {
+    line: i32,
+    left_col: usize,
+    right_col: usize,
+    inner_right: usize,
+    wrapped_to_next: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct InputRegion {
+    top_line: i32,
+    bottom_line: i32,
+    is_tui_box: bool,
+    rows: Vec<InputRowBounds>,
+}
+
+impl InputRegion {
+    fn row(&self, line: i32) -> Option<&InputRowBounds> {
+        self.rows.iter().find(|row| row.line == line)
+    }
+}
+
+fn is_box_horizontal_char(ch: char) -> bool {
+    matches!(
+        ch,
+        '─' | '━' | '═' | '┄' | '┅' | '┈' | '┉' | '╌' | '╍' | '⎯'
+    )
+}
+
+fn is_box_rule_char(ch: char) -> bool {
+    is_box_horizontal_char(ch)
+        || matches!(
+            ch,
+            '╭' | '╮'
+                | '╰'
+                | '╯'
+                | '┌'
+                | '┐'
+                | '└'
+                | '┘'
+                | '├'
+                | '┤'
+                | '╞'
+                | '╡'
+                | '╠'
+                | '╣'
+                | '╟'
+                | '╢'
+                | '┠'
+                | '┨'
+                | '┏'
+                | '┓'
+                | '┗'
+                | '┛'
+                | '╔'
+                | '╗'
+                | '╚'
+                | '╝'
+                | '┬'
+                | '┴'
+                | '┼'
+        )
+}
+
+fn is_box_vertical_left(ch: char) -> bool {
+    matches!(ch, '│' | '┃' | '║' | '▎' | '▏' | '▍')
+}
+
+fn is_box_vertical_right(ch: char) -> bool {
+    matches!(ch, '│' | '┃' | '║' | '▕' | '▐')
+}
+
+fn is_horizontal_rule(info: &CursorLineInfo) -> bool {
+    let mut horiz = 0usize;
+    let mut rule = 0usize;
+    let mut non_space = 0usize;
+    for &(ch, _, _) in &info.cells {
+        if ch.is_whitespace() || ch == '\0' {
+            continue;
+        }
+        non_space += 1;
+        if is_box_horizontal_char(ch) {
+            horiz += 1;
+            rule += 1;
+        } else if is_box_rule_char(ch) {
+            rule += 1;
+        }
+    }
+    let min_rule = (info.columns * 45 / 100).max(8);
+    horiz >= 6 && rule >= min_rule && non_space > 0 && rule * 100 >= non_space * 60
+}
+
+fn is_line_blank(info: &CursorLineInfo, inner_left: usize, inner_right: usize) -> bool {
+    !info
+        .cells
+        .iter()
+        .any(|&(ch, col, _)| col >= inner_left && col < inner_right && !ch.is_whitespace() && ch != '\0')
+}
+
+fn box_side_columns(info: &CursorLineInfo) -> Option<(usize, Option<usize>)> {
+    let mut left_border = None;
+    for &(ch, col, _) in &info.cells {
+        if ch.is_whitespace() || ch == '\0' {
+            continue;
+        }
+        if col <= 3 && is_box_vertical_left(ch) {
+            left_border = Some(col);
+        }
+        break;
+    }
+    let left = left_border?;
+    let mut right_border = None;
+    for &(ch, col, _) in info.cells.iter().rev() {
+        if ch.is_whitespace() || ch == '\0' {
+            continue;
+        }
+        if col > left + 4 && col + 4 >= info.columns && is_box_vertical_right(ch) {
+            right_border = Some(col);
+        }
+        break;
+    }
+    Some((left, right_border))
+}
+
+fn is_tui_prompt_glyph(ch: char) -> bool {
+    matches!(ch, '>' | '❯' | '›' | '»' | 'λ' | '→' | '▸' | '$' | '%' | '#')
+}
+
+/// If a TUI input box's top row starts with a prompt glyph like `> `, `❯ `, `› `,
+/// returns the column where editable text begins (just after the glyph and its trailing space).
+fn detect_tui_prompt_end(
+    cells: &[(char, usize, usize)],
+    inner_left: usize,
+    inner_right: usize,
+) -> Option<usize> {
+    let mut iter = cells
+        .iter()
+        .copied()
+        .filter(|&(_, col, _)| col >= inner_left && col < inner_right)
+        .peekable();
+    while let Some(&(ch, col, _)) = iter.peek() {
+        if (ch == ' ' || ch == '\0') && col < inner_left + 3 {
+            iter.next();
+        } else {
+            break;
+        }
+    }
+    let (glyph, col, span) = iter.next()?;
+    if !is_tui_prompt_glyph(glyph) || col > inner_left + 3 {
+        return None;
+    }
+    let after_glyph = col + span;
+    if let Some(&(next_ch, next_col, next_span)) = iter.peek()
+        && next_col == after_glyph
+        && (next_ch == ' ' || next_ch == '\0')
+    {
+        return Some((next_col + next_span).min(inner_right));
+    }
+    Some(after_glyph.min(inner_right))
+}
+
+fn line_slice_text(
+    cells: &[(char, usize, usize)],
+    inner_left: usize,
+    inner_right: usize,
+) -> (String, Vec<usize>) {
+    let mut text = String::new();
+    let mut cols = Vec::new();
+    for &(ch, col, _) in cells {
+        if col < inner_left || col >= inner_right {
+            continue;
+        }
+        text.push(if ch == '\0' { ' ' } else { ch });
+        cols.push(col);
+    }
+    (text, cols)
+}
+
+fn is_continuation_prompt(info: &CursorLineInfo) -> bool {
+    let (text, _) = line_slice_text(&info.cells, 0, info.columns);
+    text.starts_with(">> ") || text.trim_end() == ">>"
+}
+
+fn detect_shell_prompt_end(info: &CursorLineInfo) -> Option<usize> {
+    let (text, cols) = line_slice_text(&info.cells, 0, info.columns);
+    let trimmed = text.trim_end();
+    if trimmed.is_empty() || text.starts_with(">> ") || trimmed == ">>" {
+        return None;
+    }
+    // PowerShell: "PS C:\path> ..." or "PS> ..."
+    if text.starts_with("PS ") || text.starts_with("PS>") {
+        if let Some(gt_idx) = text.find('>') {
+            let char_idx = text[..gt_idx].chars().count();
+            let mut end_idx = char_idx + 1;
+            if text.chars().nth(end_idx) == Some(' ') {
+                end_idx += 1;
+            }
+            return cols
+                .get(end_idx)
+                .copied()
+                .or_else(|| cols.get(char_idx).map(|c| c + 1));
+        }
+    }
+    // Windows cmd.exe: "C:\path>..."
+    let mut chs = text.chars();
+    if let (Some(drive), Some(':'), Some('\\')) = (chs.next(), chs.next(), chs.next())
+        && drive.is_ascii_alphabetic()
+        && let Some(gt_idx) = text.find('>')
+        && gt_idx < 120
+    {
+        let char_idx = text[..gt_idx].chars().count();
+        let mut end_idx = char_idx + 1;
+        if text.chars().nth(end_idx) == Some(' ') {
+            end_idx += 1;
+        }
+        return cols
+            .get(end_idx)
+            .copied()
+            .or_else(|| cols.get(char_idx).map(|c| c + 1));
+    }
+    // POSIX / Git Bash / WSL: "user@host:path$ " or single-glyph "$ " / "% " / "# " / "❯ " / "λ "
+    if let Some(first) = text.chars().next()
+        && matches!(first, '$' | '%' | '#' | '❯' | 'λ')
+        && matches!(text.chars().nth(1), Some(' ') | None)
+    {
+        return cols.get(2).copied().or(Some(2.min(info.columns)));
+    }
+    if let Some(at_idx) = text.find('@')
+        && at_idx > 0
+        && at_idx < 32
+        && let Some(prompt_rel) = text[at_idx..].find("$ ").or_else(|| text[at_idx..].find("# "))
+    {
+        let end_byte = at_idx + prompt_rel + 2;
+        let char_idx = text[..end_byte].chars().count();
+        return cols.get(char_idx).copied().or(Some(info.columns));
+    }
+    None
+}
+
+fn row_last_content_end(
+    cells: &[(char, usize, usize)],
+    left_col: usize,
+    inner_right: usize,
+) -> usize {
+    let mut last_end = left_col;
+    for &(ch, col, span) in cells {
+        if col < left_col || col >= inner_right {
+            continue;
+        }
+        if !ch.is_whitespace() && ch != '\0' {
+            last_end = (col + span).min(inner_right);
+        }
+    }
+    last_end
+}
+
+fn visually_fills_to_right_edge(info: &CursorLineInfo) -> bool {
+    if info.wrapped_to_next {
+        return true;
+    }
+    let last_end = row_last_content_end(&info.cells, 0, info.columns);
+    info.columns >= 8 && last_end >= info.columns.saturating_sub(2)
+}
+
+fn build_input_region(
+    slice: &[CursorLineInfo],
+    inner_left: usize,
+    inner_right: usize,
+    is_tui_box: bool,
+) -> InputRegion {
+    let top_info = &slice[0];
+    let top_prompt_end = if is_tui_box {
+        detect_tui_prompt_end(&top_info.cells, inner_left, inner_right)
+    } else {
+        detect_shell_prompt_end(top_info)
+    };
+    let mut rows = Vec::with_capacity(slice.len());
+    for (idx, info) in slice.iter().enumerate() {
+        let left_col = if idx == 0 {
+            top_prompt_end.unwrap_or(inner_left)
+        } else if !is_tui_box && is_continuation_prompt(info) {
+            (inner_left + 3).min(inner_right)
+        } else if is_tui_box && let Some(prompt_end) = top_prompt_end {
+            // TUI continuation rows (Codex/Claude/Antigravity) indent with spaces matching the
+            // prompt gutter (e.g. "  " under "> " or "› "). Only strip the gutter if all columns
+            // in `inner_left..prompt_end` are blank; never strip real user indentation beyond it.
+            let gutter_is_blank = !info.cells.iter().any(|&(ch, col, _)| {
+                col >= inner_left && col < prompt_end && !ch.is_whitespace() && ch != '\0'
+            });
+            if gutter_is_blank {
+                prompt_end
+            } else {
+                inner_left
+            }
+        } else {
+            inner_left
+        };
+        let right_col = row_last_content_end(&info.cells, left_col, inner_right);
+        rows.push(InputRowBounds {
+            line: info.line,
+            left_col,
+            right_col,
+            inner_right,
+            wrapped_to_next: info.wrapped_to_next,
+        });
+    }
+    InputRegion {
+        top_line: slice.first().map(|r| r.line).unwrap_or(0),
+        bottom_line: slice.last().map(|r| r.line).unwrap_or(0),
+        is_tui_box,
+        rows,
+    }
+}
+
+fn trim_tui_top_padding(
+    lines: &[CursorLineInfo],
+    mut top: usize,
+    cursor_idx: usize,
+    inner_left: usize,
+    inner_right: usize,
+) -> usize {
+    while top < cursor_idx
+        && is_line_blank(&lines[top], inner_left, inner_right)
+        && detect_tui_prompt_end(&lines[top + 1].cells, inner_left, inner_right).is_some()
+    {
+        top += 1;
+    }
+    top
+}
+
+/// Safely identifies the active multi-line input region containing `cursor_line` so that
+/// cross-line click-to-move-cursor works across wrapped/multi-line prompts without ever
+/// triggering on historical chat output or status bars.
+fn detect_input_region(lines: &[CursorLineInfo], cursor_line: i32) -> Option<InputRegion> {
+    let cursor_idx = lines.iter().position(|info| info.line == cursor_line)?;
+    let cursor_info = &lines[cursor_idx];
+    let cols = cursor_info.columns;
+    if cols < 4 || is_horizontal_rule(cursor_info) {
+        return None;
+    }
+
+    // 1. Box-drawn vertical side frame (e.g. `│ > ... │` or `┃ ...`)
+    if let Some((left_b, right_b)) = box_side_columns(cursor_info) {
+        let mut top = cursor_idx;
+        while top > 0
+            && !is_horizontal_rule(&lines[top - 1])
+            && box_side_columns(&lines[top - 1]) == Some((left_b, right_b))
+        {
+            top -= 1;
+        }
+        let mut bot = cursor_idx;
+        while bot + 1 < lines.len()
+            && !is_horizontal_rule(&lines[bot + 1])
+            && box_side_columns(&lines[bot + 1]) == Some((left_b, right_b))
+        {
+            bot += 1;
+        }
+        if bot - top + 1 <= 20 && (top > 0 || lines[top].line == 0) {
+            let mut inner_left = (left_b + 1).min(cols);
+            let inner_right = right_b.unwrap_or(cols).max(inner_left);
+            // Skip a single consistent interior padding column after `│` if present.
+            if inner_left + 1 < inner_right
+                && lines[top..=bot].iter().all(|row| {
+                    row.cells
+                        .iter()
+                        .find(|&&(_, col, _)| col == inner_left)
+                        .is_none_or(|&(ch, _, _)| ch == ' ' || ch == '\0')
+                })
+            {
+                inner_left += 1;
+            }
+            top = trim_tui_top_padding(lines, top, cursor_idx, inner_left, inner_right);
+            return Some(build_input_region(
+                &lines[top..=bot],
+                inner_left,
+                inner_right,
+                true,
+            ));
+        }
+    }
+
+    // 2. Shaded background input block (e.g. Codex CLI / shaded TUI input bar)
+    if let Some(bg) = cursor_info.dominant_bg {
+        let mut top = cursor_idx;
+        while top > 0
+            && lines[top - 1].dominant_bg == Some(bg)
+            && !is_horizontal_rule(&lines[top - 1])
+        {
+            top -= 1;
+        }
+        let mut bot = cursor_idx;
+        while bot + 1 < lines.len()
+            && lines[bot + 1].dominant_bg == Some(bg)
+            && !is_horizontal_rule(&lines[bot + 1])
+        {
+            bot += 1;
+        }
+        // Require a real background boundary above `top` so a uniform fullscreen background
+        // is never mistaken for an input box.
+        if top > 0 && bot - top + 1 <= 20 {
+            top = trim_tui_top_padding(lines, top, cursor_idx, 0, cols);
+            return Some(build_input_region(&lines[top..=bot], 0, cols, true));
+        }
+    }
+
+    // 3. Horizontal-rule sandwiched input box (e.g. Antigravity CLI `agy`, Claude Code, Qwen)
+    let top_rule = (0..cursor_idx)
+        .rev()
+        .take(18)
+        .find(|&idx| is_horizontal_rule(&lines[idx]));
+    let bot_rule = ((cursor_idx + 1)..lines.len())
+        .take(18)
+        .find(|&idx| is_horizontal_rule(&lines[idx]));
+    if let (Some(tr), Some(br)) = (top_rule, bot_rule)
+        && br > tr + 1
+        && br - tr - 1 <= 20
+    {
+        let top = trim_tui_top_padding(lines, tr + 1, cursor_idx, 0, cols);
+        let bot = br - 1;
+        return Some(build_input_region(&lines[top..=bot], 0, cols, true));
+    }
+
+    // 4. Bare shell soft-wrapped / PSReadLine multiline (`>> `) input block
+    let mut top = cursor_idx;
+    if detect_shell_prompt_end(&lines[top]).is_none() {
+        while top > 0 {
+            let prev = &lines[top - 1];
+            let curr = &lines[top];
+            if is_horizontal_rule(prev) || is_line_blank(prev, 0, cols) {
+                break;
+            }
+            if prev.wrapped_to_next
+                || is_continuation_prompt(curr)
+                || visually_fills_to_right_edge(prev)
+            {
+                top -= 1;
+                if detect_shell_prompt_end(&lines[top]).is_some() {
+                    break;
+                }
+            } else {
+                break;
+            }
+        }
+    }
+    let mut bot = cursor_idx;
+    while bot + 1 < lines.len() {
+        let curr = &lines[bot];
+        let next = &lines[bot + 1];
+        if is_horizontal_rule(next)
+            || is_line_blank(next, 0, cols)
+            || detect_shell_prompt_end(next).is_some()
+        {
+            break;
+        }
+        if curr.wrapped_to_next
+            || is_continuation_prompt(next)
+            || visually_fills_to_right_edge(curr)
+        {
+            bot += 1;
+        } else {
+            break;
+        }
+    }
+    if bot > top {
+        let has_wrap = lines[top..bot].iter().any(|r| r.wrapped_to_next);
+        let has_prompt = detect_shell_prompt_end(&lines[top]).is_some();
+        let has_cont = lines[(top + 1)..=bot].iter().any(is_continuation_prompt);
+        if has_wrap || has_prompt || has_cont {
+            return Some(build_input_region(&lines[top..=bot], 0, cols, false));
+        }
+    }
+
+    None
+}
+
+fn row_boundary_step(row: &InputRowBounds) -> usize {
+    if row.wrapped_to_next {
+        return 0;
+    }
+    // If text reaches the right edge (within 1 cell slack for a wrapping wide CJK char),
+    // the next row continues directly with zero hidden separator character.
+    if row.right_col > row.left_col && row.right_col >= row.inner_right.saturating_sub(1) {
+        return 0;
+    }
+    // Otherwise the row ended early due to a hard newline (`Shift+Enter`) or a word-wrap space.
+    1
+}
+
+fn count_forward_steps(
+    lines: &[CursorLineInfo],
+    region: &InputRegion,
+    start: (i32, usize),
+    end: (i32, usize),
+) -> usize {
+    let Some(start_idx) = region.rows.iter().position(|r| r.line == start.0) else {
+        return 0;
+    };
+    let Some(end_idx) = region.rows.iter().position(|r| r.line == end.0) else {
+        return 0;
+    };
+    if start_idx > end_idx {
+        return 0;
+    }
+    let cells_for = |line: i32| -> &[(char, usize, usize)] {
+        lines
+            .iter()
+            .find(|info| info.line == line)
+            .map(|info| info.cells.as_slice())
+            .unwrap_or(&[])
+    };
+    if start_idx == end_idx {
+        return count_cursor_steps(cells_for(start.0), start.1, end.1).unsigned_abs();
+    }
+
+    let mut total = 0usize;
+    let first = &region.rows[start_idx];
+    let first_right = first.right_col.max(start.1.min(first.inner_right));
+    let first_start = start.1.clamp(first.left_col, first_right);
+    total += count_cursor_steps(cells_for(first.line), first_start, first_right).unsigned_abs();
+    total += row_boundary_step(first);
+
+    for mid in &region.rows[(start_idx + 1)..end_idx] {
+        total += count_cursor_steps(cells_for(mid.line), mid.left_col, mid.right_col).unsigned_abs();
+        total += row_boundary_step(mid);
+    }
+
+    let last = &region.rows[end_idx];
+    let last_right = last.right_col.max(end.1.min(last.inner_right));
+    let last_end = end.1.clamp(last.left_col, last_right);
+    total += count_cursor_steps(cells_for(last.line), last.left_col, last_end).unsigned_abs();
+    total
+}
+
+fn count_cross_line_steps(
+    lines: &[CursorLineInfo],
+    region: &InputRegion,
+    from: (i32, usize),
+    to: (i32, usize),
+) -> isize {
+    if from == to {
+        return 0;
+    }
+    if from.0 < to.0 || (from.0 == to.0 && from.1 <= to.1) {
+        count_forward_steps(lines, region, from, to) as isize
+    } else {
+        -(count_forward_steps(lines, region, to, from) as isize)
+    }
 }

@@ -7,6 +7,6 @@ pub use manager::{
     DropEdge, LayoutError, LayoutManager, PaneId, PaneNode, SplitAxis, SplitId, TabId,
 };
 pub use session::{
-    CellSnapshot, ColorSnapshot, CursorSnapshot, RenderSnapshot, SessionActivity, SessionState,
-    TerminalModes, TerminalResizeHandle, TerminalSession, TimelineJumpResult,
+    CellSnapshot, ColorSnapshot, CursorLineInfo, CursorSnapshot, RenderSnapshot, SessionActivity,
+    SessionState, TerminalModes, TerminalResizeHandle, TerminalSession, TimelineJumpResult,
 };

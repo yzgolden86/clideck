@@ -289,11 +289,33 @@ pub(crate) struct TabAgentTelemetry {
     pub last_bell_count: u64,
     pub last_output_bytes: u64,
     pub last_output_seen_at: Option<Instant>,
+    first_observed_at: Option<Instant>,
+    last_user_typing_at: Option<Instant>,
+    last_resize_at: Option<Instant>,
+    has_submitted_prompt: bool,
+    autonomous_output_streak: u8,
     pub run_started_at: Option<Instant>,
     pub last_run_duration: Option<Duration>,
 }
 
 impl TabAgentTelemetry {
+    /// Record interactive user input so typing echo / paste echo never falsely triggers `Running`,
+    /// while Enter submission (`is_submit = true`) lifts any startup/typing grace immediately.
+    pub fn note_user_input(&mut self, is_submit: bool, now: Instant) {
+        if is_submit {
+            self.has_submitted_prompt = true;
+            self.last_user_typing_at = None;
+        } else {
+            self.last_user_typing_at = Some(now);
+            self.autonomous_output_streak = 0;
+        }
+    }
+
+    /// Record terminal resize so `SIGWINCH` / ConPTY redraw bytes never falsely trigger `Running`.
+    pub fn note_resize(&mut self, now: Instant) {
+        self.last_resize_at = Some(now);
+        self.autonomous_output_streak = 0;
+    }
     pub fn transition_to(&mut self, status: AgentStatus, now: Instant) {
         match (self.status, status) {
             (current, AgentStatus::Running) if current != AgentStatus::Running => {
@@ -613,10 +635,27 @@ impl TabAgentTelemetry {
             return;
         }
 
+        let first_seen = *self.first_observed_at.get_or_insert(now);
         let new_bytes = activity.output_bytes > self.last_output_bytes;
         if new_bytes {
             self.last_output_bytes = activity.output_bytes;
             self.last_output_seen_at = Some(now);
+            let is_typing_echo = self
+                .last_user_typing_at
+                .is_some_and(|t| now.saturating_duration_since(t) < Duration::from_millis(500));
+            let is_resize_redraw = self
+                .last_resize_at
+                .is_some_and(|t| now.saturating_duration_since(t) < Duration::from_millis(800));
+            if !is_typing_echo && !is_resize_redraw {
+                self.autonomous_output_streak = self.autonomous_output_streak.saturating_add(1);
+            } else {
+                self.autonomous_output_streak = 0;
+            }
+        } else if self
+            .last_output_seen_at
+            .is_some_and(|t| now.saturating_duration_since(t) >= Duration::from_millis(1200))
+        {
+            self.autonomous_output_streak = 0;
         }
         let new_bell = activity.bell_count > self.last_bell_count;
         if new_bell {
@@ -628,18 +667,39 @@ impl TabAgentTelemetry {
         let tail = &visible_lines[tail_start..];
         let screen_attention = tail.iter().any(|line| looks_like_attention_prompt(line));
         let screen_working = tail.iter().any(|line| looks_like_working_line(line));
-        let screen_prompt = tail.iter().rev().take(5).any(|line| looks_like_ready_prompt(line));
+        let persistent_tui = looks_like_persistent_tui_ui(tail);
+        let bare_shell_prompt = !persistent_tui
+            && tail
+                .iter()
+                .rev()
+                .take(4)
+                .any(|line| looks_like_bare_shell_prompt(line));
         let recent_output = self
             .last_output_seen_at
-            .is_some_and(|t| now.duration_since(t) < Duration::from_millis(1600));
+            .is_some_and(|t| now.saturating_duration_since(t) < Duration::from_millis(1600));
+        let quiet_threshold = if persistent_tui {
+            // Persistent AI TUIs (Codex / Antigravity / Claude Code) keep their input box
+            // permanently visible while running; allow longer silent pauses during tool/API calls.
+            Duration::from_secs(6)
+        } else {
+            Duration::from_secs(4)
+        };
         let quiet_long_enough = self
             .last_output_seen_at
-            .is_some_and(|t| now.duration_since(t) >= Duration::from_secs(4));
+            .is_some_and(|t| now.saturating_duration_since(t) >= quiet_threshold);
+        let past_startup_grace = self.has_submitted_prompt
+            || now.saturating_duration_since(first_seen) >= Duration::from_millis(2500);
+        let sustained_autonomous_output =
+            past_startup_grace && self.autonomous_output_streak >= 3;
 
         if screen_attention || (new_bell && !tab_focused) {
             self.transition_to(AgentStatus::Attention, now);
             self.status_detail = Some("等待确认".into());
-        } else if title_spinning || screen_working || (detected_count > 0 && recent_output) {
+        } else if title_spinning
+            || screen_working
+            || sustained_autonomous_output
+            || (detected_count > 0 && recent_output)
+        {
             self.transition_to(AgentStatus::Running, now);
             self.seen_running = true;
             self.status_detail = if detected_count > 0 {
@@ -647,12 +707,12 @@ impl TabAgentTelemetry {
             } else {
                 Some("运行中".into())
             };
-        } else if self.seen_running && !tab_focused && quiet_long_enough && screen_prompt {
+        } else if self.seen_running && !tab_focused && quiet_long_enough && (bare_shell_prompt || persistent_tui) {
             self.transition_to(AgentStatus::Done, now);
             self.seen_running = false;
             self.status_detail = Some("本轮已完成".into());
         } else if !recent_output
-            && (screen_prompt || quiet_long_enough)
+            && (bare_shell_prompt || quiet_long_enough)
             && self.status == AgentStatus::Running
         {
             if !tab_focused && self.seen_running {
@@ -870,20 +930,49 @@ fn has_spinner_or_active_title(title: &str) -> bool {
 }
 
 fn looks_like_working_line(line: &str) -> bool {
-    let lower = line.to_ascii_lowercase();
-    if line
+    let trimmed = line.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    if trimmed
         .chars()
         .any(|c| ('\u{2801}'..='\u{28ff}').contains(&c))
     {
         return true;
     }
+    if let Some(first) = trimmed.chars().next()
+        && matches!(
+            first,
+            '✳' | '✻' | '✽' | '✢' | '✶' | '◐' | '◓' | '◑' | '◒' | '◰' | '◱' | '◲' | '◳' | '◴'
+                | '◵' | '◶' | '◷'
+        )
+    {
+        return true;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    // Codex active status sub-line (`└ Tip: ...`) is rendered exclusively beneath its live
+    // Working/Reasoning spinner widget and disappears as soon as the turn finishes.
+    if trimmed.starts_with("└ ") && lower.contains("tip:") {
+        return true;
+    }
     lower.contains("esc to interrupt")
         || lower.contains("ctrl+c to interrupt")
+        || lower.contains("esc to cancel")
+        || lower.contains("ctrl+c to cancel")
+        || lower.contains("working (")
         || lower.contains("thinking...")
+        || lower.contains("thinking…")
         || lower.contains("working...")
+        || lower.contains("working…")
         || lower.contains("running tool")
+        || lower.contains("running command")
         || lower.contains("running subagent")
+        || lower.contains("running bash")
         || lower.contains("searching...")
+        || lower.contains("searching…")
+        || lower.contains("waiting for background")
+        || lower.contains("compacting conversation")
+        || lower.contains("reconnecting...")
 }
 
 fn looks_like_attention_prompt(line: &str) -> bool {
@@ -898,15 +987,49 @@ fn looks_like_attention_prompt(line: &str) -> bool {
         || lower.contains("waiting for approval")
 }
 
-fn looks_like_ready_prompt(line: &str) -> bool {
+/// Interactive AI TUI frames (Codex, Antigravity CLI, Claude Code, etc.) keep their input bar
+/// permanently rendered at the bottom of the screen even while actively running a turn.
+fn looks_like_persistent_tui_ui(tail: &[String]) -> bool {
+    tail.iter().rev().take(6).any(|line| {
+        let trimmed = line.trim();
+        let lower = trimmed.to_ascii_lowercase();
+        trimmed.starts_with('❯')
+            || trimmed.starts_with("› ")
+            || trimmed.starts_with("> ")
+            || trimmed.contains("Ask Codex")
+            || trimmed.contains("Try \"")
+            || lower.contains("? for shortcuts")
+            || lower.contains("← for agents")
+            || lower.contains("tab to queue message")
+            || lower.contains("shift+tab to cycle")
+    })
+}
+
+/// Bare shell prompts (`PS C:\...>`, `C:\...>`, `user@host:~$`) disappear while a foreground
+/// command executes and reappear only after it finishes.
+fn looks_like_bare_shell_prompt(line: &str) -> bool {
     let trimmed = line.trim();
-    trimmed.starts_with('❯')
-        || trimmed.starts_with("› ")
-        || trimmed.starts_with("> ")
-        || trimmed.contains("Ask Codex")
-        || trimmed.contains("Try \"")
-        || trimmed.ends_with("> ")
-        || (trimmed.starts_with("PS ") && trimmed.ends_with('>'))
+    if trimmed.is_empty() {
+        return false;
+    }
+    if (trimmed.starts_with("PS ") || trimmed.starts_with("PS>")) && trimmed.ends_with('>') {
+        return true;
+    }
+    let mut chars = trimmed.chars();
+    if let (Some(drive), Some(':'), Some('\\')) = (chars.next(), chars.next(), chars.next())
+        && drive.is_ascii_alphabetic()
+        && trimmed.ends_with('>')
+    {
+        return true;
+    }
+    if let Some(at) = trimmed.find('@')
+        && at > 0
+        && at < 32
+        && (trimmed.ends_with('$') || trimmed.ends_with('#'))
+    {
+        return true;
+    }
+    false
 }
 
 /// Parse live subagent counts from Claude Code / Codex status bars and task rows,
@@ -1189,5 +1312,123 @@ mod tests {
         }
         assert_eq!(t.timeline.len(), MAX_TIMELINE_EVENTS);
         assert_eq!(t.timeline.last().unwrap().title, format!("tool-{}", MAX_TIMELINE_EVENTS + 14));
+    }
+
+    #[test]
+    fn codex_active_reasoning_with_persistent_input_stays_running_until_genuinely_finished() {
+        let start = Instant::now();
+        let mut t = TabAgentTelemetry::default();
+        t.note_user_input(true, start);
+
+        // Exact Codex v0.180+ screen while streaming reasoning with permanent input box visible
+        let active_codex_lines = vec![
+            "• 论文一的中英文正文和补充材料已经同步。".to_string(),
+            "I'm considering the reliability of the actual clock system; ... finaliz...".to_string(),
+            "  └ Tip: The leader key is ctrl+x. Press it to begin common key chords.".to_string(),
+            "› Ask Codex to do anything".to_string(),
+            "GPT-6.3 Astra · routing group max · E:\\Dev".to_string(),
+            "← for agents · ? for shortcuts".to_string(),
+        ];
+
+        // Enters Running immediately (detected via `└ Tip:` active widget)
+        t.update_from_terminal(
+            SessionState::Running,
+            None,
+            SessionActivity { output_bytes: 500, ..SessionActivity::default() },
+            &active_codex_lines,
+            true,
+            start + Duration::from_millis(500),
+        );
+        assert_eq!(t.status, AgentStatus::Running);
+
+        // Even after a 3-second quiet pause while `› Ask Codex` is permanently visible,
+        // it MUST stay Running (previously dropped to Idle/green after 1.6s!).
+        let silent_tool_pause_lines = vec![
+            "• Ran python edit.py".to_string(),
+            "› Ask Codex to do anything".to_string(),
+            "← for agents · ? for shortcuts".to_string(),
+        ];
+        t.update_from_terminal(
+            SessionState::Running,
+            None,
+            SessionActivity { output_bytes: 500, ..SessionActivity::default() },
+            &silent_tool_pause_lines,
+            true,
+            start + Duration::from_millis(3500),
+        );
+        assert_eq!(t.status, AgentStatus::Running);
+
+        // Sustained autonomous output (e.g., Codex shimmer / streaming tokens without `└ Tip:`)
+        // keeps and re-enters Running, while user typing does NOT trigger Running.
+        for step in 1..=3 {
+            t.update_from_terminal(
+                SessionState::Running,
+                None,
+                SessionActivity { output_bytes: 500 + step * 80, ..SessionActivity::default() },
+                &silent_tool_pause_lines,
+                true,
+                start + Duration::from_millis(3500 + step * 250),
+            );
+        }
+        assert_eq!(t.status, AgentStatus::Running);
+
+        // Once truly finished (0 new bytes for >= 6s, no working widget), settles cleanly to Idle/Done
+        t.update_from_terminal(
+            SessionState::Running,
+            None,
+            SessionActivity { output_bytes: 740, ..SessionActivity::default() },
+            &silent_tool_pause_lines,
+            false,
+            start + Duration::from_millis(11000),
+        );
+        assert_eq!(t.status, AgentStatus::Done);
+    }
+
+    #[test]
+    fn typing_and_resizing_in_idle_codex_never_falsely_trigger_running() {
+        let start = Instant::now();
+        let mut t = TabAgentTelemetry::default();
+        let idle_codex = vec![
+            "› Ask Codex to do anything".to_string(),
+            "← for agents · ? for shortcuts".to_string(),
+        ];
+        // Initialize past startup grace
+        t.update_from_terminal(
+            SessionState::Running,
+            None,
+            SessionActivity { output_bytes: 100, ..SessionActivity::default() },
+            &idle_codex,
+            true,
+            start,
+        );
+        // Simulate continuous user typing echoes every 200ms
+        for step in 1..=6 {
+            let now = start + Duration::from_millis(3000 + step * 200);
+            t.note_user_input(false, now - Duration::from_millis(30));
+            t.update_from_terminal(
+                SessionState::Running,
+                None,
+                SessionActivity { output_bytes: 100 + step * 12, ..SessionActivity::default() },
+                &idle_codex,
+                true,
+                now,
+            );
+        }
+        assert_eq!(t.status, AgentStatus::Idle);
+
+        // Simulate window resize redraw bursts
+        for step in 1..=4 {
+            let now = start + Duration::from_millis(5000 + step * 200);
+            t.note_resize(now - Duration::from_millis(50));
+            t.update_from_terminal(
+                SessionState::Running,
+                None,
+                SessionActivity { output_bytes: 200 + step * 120, ..SessionActivity::default() },
+                &idle_codex,
+                true,
+                now,
+            );
+        }
+        assert_eq!(t.status, AgentStatus::Idle);
     }
 }

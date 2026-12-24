@@ -67,6 +67,17 @@ pub struct CursorSnapshot {
     pub visible: bool,
 }
 
+/// Lightweight per-row metadata queried on demand for cross-line click-to-move-cursor.
+/// Keeping this out of `CellSnapshot` avoids any per-frame rendering or memory overhead.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CursorLineInfo {
+    pub line: i32,
+    pub columns: usize,
+    pub cells: Vec<(char, usize, usize)>,
+    pub wrapped_to_next: bool,
+    pub dominant_bg: Option<ColorSnapshot>,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RenderSnapshot {
     pub columns: usize,
@@ -827,6 +838,15 @@ impl TerminalSession {
         })
     }
 
+    /// Returns lightweight per-row metadata around `center_line` on the visible screen
+    /// for cross-line click-to-move-cursor boundary detection and step counting.
+    pub fn cursor_region_lines(&self, center_line: i32, radius: usize) -> Vec<CursorLineInfo> {
+        let Ok(terminal) = self.terminal.lock() else {
+            return Vec::new();
+        };
+        extract_cursor_region_lines(&terminal, center_line, radius)
+    }
+
     /// Returns the plain text of a specific visible/scrollback line for URL/path click detection.
     pub fn line_text_with_cols(&self, line_idx: i32) -> Vec<(char, usize, usize)> {
         let Ok(terminal) = self.terminal.lock() else {
@@ -1211,6 +1231,66 @@ fn render_snapshot(terminal: &Term<EventProxy>, title: Option<String>) -> Render
         selection: terminal.selection_to_string(),
         selection_range,
     }
+}
+
+fn extract_cursor_region_lines(
+    terminal: &Term<EventProxy>,
+    center_line: i32,
+    radius: usize,
+) -> Vec<CursorLineInfo> {
+    let grid = terminal.grid();
+    let rows = grid.screen_lines() as i32;
+    let cols = grid.columns();
+    if rows <= 0 || cols == 0 || center_line < 0 || center_line >= rows {
+        return Vec::new();
+    }
+    let r = radius.min(rows as usize) as i32;
+    let start = (center_line - r).max(0);
+    let end = (center_line + r).min(rows - 1);
+    let min_bg_cells = (cols / 2).max(4);
+    let mut out = Vec::with_capacity((end - start + 1) as usize);
+    for line_idx in start..=end {
+        let line = Line(line_idx);
+        let mut cells = Vec::with_capacity(cols);
+        let mut bg_counts: Vec<(ColorSnapshot, usize)> = Vec::new();
+        for col in 0..cols {
+            let cell = &grid[line][Column(col)];
+            if let Some(bg) = color_snapshot(cell.bg) {
+                if let Some((_, count)) = bg_counts.iter_mut().find(|(c, _)| *c == bg) {
+                    *count += 1;
+                } else if bg_counts.len() < 8 {
+                    bg_counts.push((bg, 1));
+                }
+            }
+            if cell
+                .flags
+                .intersects(Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER)
+            {
+                continue;
+            }
+            let span = if cell.flags.contains(Flags::WIDE_CHAR) {
+                2
+            } else {
+                1
+            };
+            cells.push((cell.c, col, span));
+        }
+        let wrapped_to_next = grid[line][Column(cols - 1)]
+            .flags
+            .contains(Flags::WRAPLINE);
+        let dominant_bg = bg_counts
+            .into_iter()
+            .max_by_key(|&(_, count)| count)
+            .and_then(|(bg, count)| (count >= min_bg_cells).then_some(bg));
+        out.push(CursorLineInfo {
+            line: line_idx,
+            columns: cols,
+            cells,
+            wrapped_to_next,
+            dominant_bg,
+        });
+    }
+    out
 }
 
 fn scroll_terminal_to_top(terminal: &mut Term<EventProxy>) {
@@ -1850,5 +1930,35 @@ mod tests {
         let shell_quote = prepare_text_input(&mut terminal, "“");
         assert_eq!(shell_quote, "\x1b[0;0;8220;1;0;1_\x1b[0;0;8220;0;0;1_");
         assert!(!terminal.mode().contains(TermMode::BRACKETED_PASTE));
+    }
+
+    #[test]
+    fn cursor_region_lines_reports_wrapline_and_dominant_shaded_background() {
+        let events = Arc::new(Mutex::new(SessionEvents::default()));
+        let proxy = EventProxy {
+            events: Arc::clone(&events),
+            wake: None,
+        };
+        let size = alacritty_terminal::term::test::TermSize::new(20, 6);
+        let mut terminal = Term::new(Config::default(), &size, proxy);
+        let mut parser: alacritty_terminal::vte::ansi::Processor<
+            alacritty_terminal::vte::ansi::StdSyncHandler,
+        > = alacritty_terminal::vte::ansi::Processor::new();
+
+        // Row 0 wraps onto row 1 (24 chars on 20-col screen)
+        parser.advance(&mut terminal, b"12345678901234567890abcd\r\n");
+        // Row 2 has a shaded RGB background (34, 40, 49) filling the full width
+        parser.advance(&mut terminal, b"\x1b[48;2;34;40;49m> shaded input      \x1b[0m\r\n");
+        parser.advance(&mut terminal, b"status line");
+
+        let lines = extract_cursor_region_lines(&terminal, 2, 4);
+        assert!(lines[0].wrapped_to_next);
+        assert!(!lines[1].wrapped_to_next);
+        assert_eq!(lines[0].dominant_bg, None);
+        assert_eq!(
+            lines[2].dominant_bg,
+            Some(ColorSnapshot { r: 34, g: 40, b: 49 })
+        );
+        assert_eq!(lines[3].dominant_bg, None);
     }
 }
