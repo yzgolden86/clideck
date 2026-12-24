@@ -10,16 +10,16 @@
 
 ![CliDeck Independent Workspace Split](docs/screenshots/v030-split-workspace.png)
 
-## 实测轻量指标（`v0.3.6` Release `clideck.exe`）
+## 实测轻量指标（`v0.3.7` Release `clideck.exe`）
 
 | 指标 | 实测结果 |
 | --- | --- |
-| Windows 安装包体积 | **~6.1 MB**（Inno Setup 原生安装程序 `CliDeck-Setup-0.3.6-x64.exe`，免管理员权限，支持覆盖升级） |
-| 单文件 Release 体积 | **~14.0 MB**（PE32+ AMD64 原生 Windows GUI，无控制台黑框，内嵌双 LOD 立体品牌 Logo、47 枚超清 3D Fluent 图标、全套官方智能体图标与四语词库） |
-| 空载常驻内存（Working Set） | **~53–61 MiB**（单一原生进程，零 WebView2 / 零 Chromium / 零 V8 内存膨胀；空闲零无效重绘） |
+| Windows 安装包体积 | **~6.2 MB**（Inno Setup 原生安装程序 `CliDeck-Setup-0.3.7-x64.exe`，免管理员权限，支持覆盖升级） |
+| 单文件 Release 体积 | **~14.2 MB**（PE32+ AMD64 原生 Windows GUI，无控制台黑框，内嵌无锯齿 3D 玻璃主 Logo 三档 LOD、47 枚零光晕超清 3D Fluent 图标 + 11 套多色智能体徽标 DPI 自适应三档 LOD `16/32/64px` 与四语词库） |
+| 空载常驻内存（Working Set） | **~53–61 MiB**（单一原生进程，零 WebView2 / 零 Chromium / 零 V8 内存膨胀；按当前窗口 DPI 仅加载单档图集，100% DPI 全部 47 枚 UI 图标仅占约 64 KiB 显存） |
 | 拖动渲染与 TUI 防清屏 | DirectWrite 帧级 `ShapedLine` 排版缓存 + `WM_EXITSIZEMOVE` 即时唤醒 + TUI 原子过渡 `ResizeHold` + 110ms 非同步 `2J/3J` 清屏护盾，彻底治理 `agy` / Herdr 分屏缩放半宽卡死、双 Logo 错位与闪黑 |
 | 关闭终端与退出残留进程 | **0**（Windows Job Object `KILL_ON_JOB_CLOSE` 原子托管；Herdr 编排模式重启自动重连） |
-| 自动化测试 | **244 / 244** 全量通过，`-Dwarnings` 零警告 |
+| 自动化测试 | **245 / 245** 全量通过，`-Dwarnings` 零警告 |
 
 ---
 
@@ -82,7 +82,7 @@
 前置环境：Windows 10/11 + Rust `1.98+`（MSVC 工具链）。
 
 ```powershell
-# 运行全量测试（244 项，-Dwarnings 零警告）
+# 运行全量测试（245 项，-Dwarnings 零警告）
 $env:RUSTFLAGS='-Dwarnings'
 cargo test --workspace
 

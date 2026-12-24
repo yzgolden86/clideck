@@ -932,6 +932,7 @@ impl AppView {
 
 impl Render for AppView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        crate::ui::icons::set_ui_scale_factor(window.scale_factor());
         if let Some(milliseconds) = self.smoke_test_ms.take() {
             self.refresh_health(cx);
             let completed = self.smoke_completed.clone();

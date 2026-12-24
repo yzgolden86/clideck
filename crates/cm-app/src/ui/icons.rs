@@ -7,202 +7,183 @@ use gpui::{
     point, prelude::*, px, rgb, svg,
 };
 use std::borrow::Cow;
+use std::sync::atomic::{AtomicU32, Ordering};
 
-pub(crate) const BRAND_LOGO_PATH: &str = "brand/clideck.png";
-const BRAND_LOGO_PNG: &[u8] = include_bytes!("../../../../assets/clideck-128.png");
+/// Current window DPI scale factor published once per frame by `AppView::render`.
+/// Allows `icon()`, `cli_brand_logo()`, and `clideck_logo()` to pick the exact
+/// physical-pixel LOD so GPUI's mipmap-free DX11 bilinear sampler never violates
+/// the 2x Nyquist limit or blurs 16px glyphs on 100% DPI displays.
+static UI_SCALE_FACTOR: AtomicU32 = AtomicU32::new(1.0_f32.to_bits());
+
+pub(crate) fn set_ui_scale_factor(scale: f32) {
+    let clamped = if scale.is_finite() {
+        scale.clamp(0.5, 4.0)
+    } else {
+        1.0
+    };
+    UI_SCALE_FACTOR.store(clamped.to_bits(), Ordering::Relaxed);
+}
+
+pub(crate) fn ui_scale_factor() -> f32 {
+    f32::from_bits(UI_SCALE_FACTOR.load(Ordering::Relaxed))
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum IconLod {
+    Px16,
+    Px32,
+    Px64,
+}
+
+#[cfg(test)]
+impl IconLod {
+    const ALL: [Self; 3] = [Self::Px16, Self::Px32, Self::Px64];
+
+    const fn pixels(self) -> u32 {
+        match self {
+            Self::Px16 => 16,
+            Self::Px32 => 32,
+            Self::Px64 => 64,
+        }
+    }
+}
+
+pub(crate) fn select_icon_lod(logical_size: f32, scale_factor: f32) -> IconLod {
+    let phys = logical_size.max(1.0) * scale_factor.clamp(0.5, 4.0);
+    if phys <= 17.0 {
+        IconLod::Px16
+    } else if phys <= 34.0 {
+        IconLod::Px32
+    } else {
+        IconLod::Px64
+    }
+}
+
 pub(crate) const BRAND_LOGO_SM_PATH: &str = "brand/clideck-sm.png";
-const BRAND_LOGO_SM_PNG: &[u8] = include_bytes!("../../../../assets/clideck-48.png");
+const BRAND_LOGO_SM_PNG: &[u8] = include_bytes!("../../../../assets/clideck-40.png");
+pub(crate) const BRAND_LOGO_PATH: &str = "brand/clideck.png";
+const BRAND_LOGO_PNG: &[u8] = include_bytes!("../../../../assets/clideck-112.png");
+pub(crate) const BRAND_LOGO_LG_PATH: &str = "brand/clideck-lg.png";
+const BRAND_LOGO_LG_PNG: &[u8] = include_bytes!("../../../../assets/clideck-256.png");
 
-/// Multi-color gradient & detailed official agent brand PNGs supersampled to 48x48
-/// (36x36 for legacy) for razor-sharp DirectX 11 sampling.
-/// Clean monochrome marks render via pure vector SVG (`svg()`) directly at target device pixels.
-const BRAND_PNG_ASSETS: &[(&str, &[u8])] = &[
-    (
-        "brands/antigravity.png",
-        include_bytes!("../../../../assets/brands/antigravity.png"),
-    ),
-    (
-        "brands/codex.png",
-        include_bytes!("../../../../assets/brands/codex.png"),
-    ),
-    (
-        "brands/workbuddy.png",
-        include_bytes!("../../../../assets/brands/workbuddy.png"),
-    ),
-    (
-        "brands/hermes-dark.png",
-        include_bytes!("../../../../assets/brands/hermes-dark.png"),
-    ),
-    (
-        "brands/hermes-light.png",
-        include_bytes!("../../../../assets/brands/hermes-light.png"),
-    ),
-    (
-        "brands/kimi-dark.png",
-        include_bytes!("../../../../assets/brands/kimi-dark.png"),
-    ),
-    (
-        "brands/kimi-light.png",
-        include_bytes!("../../../../assets/brands/kimi-light.png"),
-    ),
-    (
-        "brands/qwen.png",
-        include_bytes!("../../../../assets/brands/qwen.png"),
-    ),
-    (
-        "brands/pi.png",
-        include_bytes!("../../../../assets/brands/pi.png"),
-    ),
-];
+pub(crate) fn select_brand_logo_path(logical_size: f32, scale_factor: f32) -> &'static str {
+    let phys = logical_size.max(1.0) * scale_factor.clamp(0.5, 4.0);
+    if phys <= 42.0 {
+        BRAND_LOGO_SM_PATH
+    } else if phys <= 116.0 {
+        BRAND_LOGO_PATH
+    } else {
+        BRAND_LOGO_LG_PATH
+    }
+}
 
-const UI_PNG_ASSETS: &[(&str, &[u8])] = &[
-    (
-        "ui/folder.png",
-        include_bytes!("../../../../assets/ui/folder.png"),
-    ),
-    (
-        "ui/folder-open.png",
-        include_bytes!("../../../../assets/ui/folder-open.png"),
-    ),
-    (
-        "ui/folder-plus.png",
-        include_bytes!("../../../../assets/ui/folder-plus.png"),
-    ),
-    (
-        "ui/folder-search.png",
-        include_bytes!("../../../../assets/ui/folder-search.png"),
-    ),
-    (
-        "ui/paperclip.png",
-        include_bytes!("../../../../assets/ui/paperclip.png"),
-    ),
-    (
-        "ui/timeline.png",
-        include_bytes!("../../../../assets/ui/timeline.png"),
-    ),
-    ("ui/file.png", include_bytes!("../../../../assets/ui/file.png")),
-    (
-        "ui/file-text.png",
-        include_bytes!("../../../../assets/ui/file-text.png"),
-    ),
-    (
-        "ui/file-code.png",
-        include_bytes!("../../../../assets/ui/file-code.png"),
-    ),
-    (
-        "ui/image.png",
-        include_bytes!("../../../../assets/ui/image.png"),
-    ),
-    (
-        "ui/bookmark.png",
-        include_bytes!("../../../../assets/ui/bookmark.png"),
-    ),
-    (
-        "ui/command.png",
-        include_bytes!("../../../../assets/ui/command.png"),
-    ),
-    ("ui/sun.png", include_bytes!("../../../../assets/ui/sun.png")),
-    ("ui/moon.png", include_bytes!("../../../../assets/ui/moon.png")),
-    (
-        "ui/settings.png",
-        include_bytes!("../../../../assets/ui/settings.png"),
-    ),
-    (
-        "ui/palette.png",
-        include_bytes!("../../../../assets/ui/palette.png"),
-    ),
-    (
-        "ui/database.png",
-        include_bytes!("../../../../assets/ui/database.png"),
-    ),
-    ("ui/bot.png", include_bytes!("../../../../assets/ui/bot.png")),
-    ("ui/cpu.png", include_bytes!("../../../../assets/ui/cpu.png")),
-    (
-        "ui/terminal.png",
-        include_bytes!("../../../../assets/ui/terminal.png"),
-    ),
-    (
-        "ui/history.png",
-        include_bytes!("../../../../assets/ui/history.png"),
-    ),
-    ("ui/link.png", include_bytes!("../../../../assets/ui/link.png")),
-    ("ui/zap.png", include_bytes!("../../../../assets/ui/zap.png")),
-    ("ui/pin.png", include_bytes!("../../../../assets/ui/pin.png")),
-    (
-        "ui/git-branch.png",
-        include_bytes!("../../../../assets/ui/git-branch.png"),
-    ),
-    (
-        "ui/alert-triangle.png",
-        include_bytes!("../../../../assets/ui/alert-triangle.png"),
-    ),
-    (
-        "ui/globe.png",
-        include_bytes!("../../../../assets/ui/globe.png"),
-    ),
-    (
-        "ui/trash.png",
-        include_bytes!("../../../../assets/ui/trash.png"),
-    ),
-    (
-        "ui/rotate-cw.png",
-        include_bytes!("../../../../assets/ui/rotate-cw.png"),
-    ),
-    (
-        "ui/split-horizontal.png",
-        include_bytes!("../../../../assets/ui/split-horizontal.png"),
-    ),
-    (
-        "ui/split-vertical.png",
-        include_bytes!("../../../../assets/ui/split-vertical.png"),
-    ),
-    (
-        "ui/search.png",
-        include_bytes!("../../../../assets/ui/search.png"),
-    ),
-    (
-        "ui/external-link.png",
-        include_bytes!("../../../../assets/ui/external-link.png"),
-    ),
-    ("ui/copy.png", include_bytes!("../../../../assets/ui/copy.png")),
-    (
-        "ui/clipboard.png",
-        include_bytes!("../../../../assets/ui/clipboard.png"),
-    ),
-    (
-        "ui/select-all.png",
-        include_bytes!("../../../../assets/ui/select-all.png"),
-    ),
-    ("ui/edit.png", include_bytes!("../../../../assets/ui/edit.png")),
-    ("ui/play.png", include_bytes!("../../../../assets/ui/play.png")),
-    (
-        "ui/keyboard.png",
-        include_bytes!("../../../../assets/ui/keyboard.png"),
-    ),
-    (
-        "ui/sliders.png",
-        include_bytes!("../../../../assets/ui/sliders.png"),
-    ),
-    ("ui/merge.png", include_bytes!("../../../../assets/ui/merge.png")),
-    ("ui/eye.png", include_bytes!("../../../../assets/ui/eye.png")),
-    ("ui/move.png", include_bytes!("../../../../assets/ui/move.png")),
-    (
-        "ui/panel-left-close.png",
-        include_bytes!("../../../../assets/ui/panel-left-close.png"),
-    ),
-    (
-        "ui/panel-left-open.png",
-        include_bytes!("../../../../assets/ui/panel-left-open.png"),
-    ),
-    (
-        "ui/maximize.png",
-        include_bytes!("../../../../assets/ui/maximize.png"),
-    ),
-    (
-        "ui/minimize.png",
-        include_bytes!("../../../../assets/ui/minimize.png"),
-    ),
-];
+macro_rules! lod_png_entries {
+    ($prefix:literal, $dir:literal, [$($name:literal),* $(,)?]) => {
+        &[
+            $(
+                (
+                    concat!($prefix, "/", $name, "-16.png"),
+                    include_bytes!(concat!("../../../../assets/", $dir, "/", $name, "-16.png")),
+                ),
+                (
+                    concat!($prefix, "/", $name, "-32.png"),
+                    include_bytes!(concat!("../../../../assets/", $dir, "/", $name, "-32.png")),
+                ),
+                (
+                    concat!($prefix, "/", $name, "-64.png"),
+                    include_bytes!(concat!("../../../../assets/", $dir, "/", $name, "-64.png")),
+                ),
+            )*
+        ]
+    };
+}
+
+macro_rules! lod_path {
+    ($lod:expr, $stem:literal) => {
+        match $lod {
+            IconLod::Px16 => concat!($stem, "-16.png"),
+            IconLod::Px32 => concat!($stem, "-32.png"),
+            IconLod::Px64 => concat!($stem, "-64.png"),
+        }
+    };
+}
+
+/// Multi-color & detailed official agent brand PNGs exported at 3 DPI-matched LODs
+/// (`16px` / `32px` / `64px`). Only the active window DPI tier is uploaded to the
+/// DX11 GPU atlas at runtime, keeping VRAM minimal while staying razor-sharp from 100% to 200%+ DPI.
+/// Clean monochrome marks (`OpenCode`, `Copilot`, `Grok`) render via pure vector `svg()`.
+const BRAND_PNG_ASSETS: &[(&str, &[u8])] = lod_png_entries!(
+    "brands",
+    "brands",
+    [
+        "antigravity",
+        "claude",
+        "codex",
+        "deepseek",
+        "hermes-dark",
+        "hermes-light",
+        "kimi-dark",
+        "kimi-light",
+        "pi",
+        "qwen",
+        "workbuddy",
+    ]
+);
+
+/// 47 zero-blur 3D Fluent UI icons exported at 3 DPI-matched LODs (`16px` / `32px` / `64px`).
+const UI_PNG_ASSETS: &[(&str, &[u8])] = lod_png_entries!(
+    "ui",
+    "ui",
+    [
+        "folder",
+        "folder-open",
+        "folder-plus",
+        "folder-search",
+        "paperclip",
+        "timeline",
+        "file",
+        "file-text",
+        "file-code",
+        "image",
+        "bookmark",
+        "command",
+        "sun",
+        "moon",
+        "settings",
+        "palette",
+        "database",
+        "bot",
+        "cpu",
+        "terminal",
+        "history",
+        "link",
+        "zap",
+        "pin",
+        "git-branch",
+        "alert-triangle",
+        "globe",
+        "trash",
+        "rotate-cw",
+        "split-horizontal",
+        "split-vertical",
+        "search",
+        "external-link",
+        "copy",
+        "clipboard",
+        "select-all",
+        "edit",
+        "play",
+        "keyboard",
+        "sliders",
+        "merge",
+        "eye",
+        "move",
+        "panel-left-close",
+        "panel-left-open",
+        "maximize",
+        "minimize",
+    ]
+);
 
 macro_rules! define_icons {
     ($($name:ident, $size:literal, $body:literal;)*) => {
@@ -311,6 +292,9 @@ impl AssetSource for EmbeddedAssets {
         if path == BRAND_LOGO_SM_PATH {
             return Ok(Some(Cow::Borrowed(BRAND_LOGO_SM_PNG)));
         }
+        if path == BRAND_LOGO_LG_PATH {
+            return Ok(Some(Cow::Borrowed(BRAND_LOGO_LG_PNG)));
+        }
         if let Some((_, bytes)) = BRAND_PNG_ASSETS.iter().find(|(p, _)| *p == path) {
             return Ok(Some(Cow::Borrowed(bytes)));
         }
@@ -328,11 +312,10 @@ impl AssetSource for EmbeddedAssets {
             .filter(|i| i.path().starts_with(path))
             .map(|i| i.path().into())
             .collect();
-        if BRAND_LOGO_PATH.starts_with(path) {
-            items.push(BRAND_LOGO_PATH.into());
-        }
-        if BRAND_LOGO_SM_PATH.starts_with(path) {
-            items.push(BRAND_LOGO_SM_PATH.into());
+        for brand_path in [BRAND_LOGO_SM_PATH, BRAND_LOGO_PATH, BRAND_LOGO_LG_PATH] {
+            if brand_path.starts_with(path) {
+                items.push(brand_path.into());
+            }
         }
         for (asset_path, _) in BRAND_PNG_ASSETS {
             if asset_path.starts_with(path) {
@@ -348,57 +331,57 @@ impl AssetSource for EmbeddedAssets {
     }
 }
 
-fn ui_png_path(mark: Icon) -> Option<&'static str> {
-    match mark {
-        Icon::Folder => Some("ui/folder.png"),
-        Icon::FolderOpen => Some("ui/folder-open.png"),
-        Icon::FolderPlus => Some("ui/folder-plus.png"),
-        Icon::FolderSearch => Some("ui/folder-search.png"),
-        Icon::Paperclip => Some("ui/paperclip.png"),
-        Icon::Timeline => Some("ui/timeline.png"),
-        Icon::File => Some("ui/file.png"),
-        Icon::FileText => Some("ui/file-text.png"),
-        Icon::FileCode => Some("ui/file-code.png"),
-        Icon::Image => Some("ui/image.png"),
-        Icon::Bookmark => Some("ui/bookmark.png"),
-        Icon::Command => Some("ui/command.png"),
-        Icon::Sun => Some("ui/sun.png"),
-        Icon::Moon => Some("ui/moon.png"),
-        Icon::Settings => Some("ui/settings.png"),
-        Icon::Palette => Some("ui/palette.png"),
-        Icon::Database => Some("ui/database.png"),
-        Icon::Bot => Some("ui/bot.png"),
-        Icon::Cpu => Some("ui/cpu.png"),
-        Icon::Terminal => Some("ui/terminal.png"),
-        Icon::History => Some("ui/history.png"),
-        Icon::Link => Some("ui/link.png"),
-        Icon::Zap => Some("ui/zap.png"),
-        Icon::Pin => Some("ui/pin.png"),
-        Icon::GitBranch => Some("ui/git-branch.png"),
-        Icon::AlertTriangle => Some("ui/alert-triangle.png"),
-        Icon::Globe => Some("ui/globe.png"),
-        Icon::Trash => Some("ui/trash.png"),
-        Icon::RotateCw => Some("ui/rotate-cw.png"),
-        Icon::SplitHorizontal => Some("ui/split-horizontal.png"),
-        Icon::SplitVertical => Some("ui/split-vertical.png"),
-        Icon::Search => Some("ui/search.png"),
-        Icon::ExternalLink => Some("ui/external-link.png"),
-        Icon::Copy => Some("ui/copy.png"),
-        Icon::Clipboard => Some("ui/clipboard.png"),
-        Icon::SelectAll => Some("ui/select-all.png"),
-        Icon::Edit => Some("ui/edit.png"),
-        Icon::Play => Some("ui/play.png"),
-        Icon::Keyboard => Some("ui/keyboard.png"),
-        Icon::Sliders => Some("ui/sliders.png"),
-        Icon::Merge => Some("ui/merge.png"),
-        Icon::Eye => Some("ui/eye.png"),
-        Icon::Move => Some("ui/move.png"),
-        Icon::PanelLeftClose => Some("ui/panel-left-close.png"),
-        Icon::PanelLeftOpen => Some("ui/panel-left-open.png"),
-        Icon::Maximize => Some("ui/maximize.png"),
-        Icon::Minimize => Some("ui/minimize.png"),
-        _ => None,
-    }
+fn ui_png_path(mark: Icon, lod: IconLod) -> Option<&'static str> {
+    Some(match mark {
+        Icon::Folder => lod_path!(lod, "ui/folder"),
+        Icon::FolderOpen => lod_path!(lod, "ui/folder-open"),
+        Icon::FolderPlus => lod_path!(lod, "ui/folder-plus"),
+        Icon::FolderSearch => lod_path!(lod, "ui/folder-search"),
+        Icon::Paperclip => lod_path!(lod, "ui/paperclip"),
+        Icon::Timeline => lod_path!(lod, "ui/timeline"),
+        Icon::File => lod_path!(lod, "ui/file"),
+        Icon::FileText => lod_path!(lod, "ui/file-text"),
+        Icon::FileCode => lod_path!(lod, "ui/file-code"),
+        Icon::Image => lod_path!(lod, "ui/image"),
+        Icon::Bookmark => lod_path!(lod, "ui/bookmark"),
+        Icon::Command => lod_path!(lod, "ui/command"),
+        Icon::Sun => lod_path!(lod, "ui/sun"),
+        Icon::Moon => lod_path!(lod, "ui/moon"),
+        Icon::Settings => lod_path!(lod, "ui/settings"),
+        Icon::Palette => lod_path!(lod, "ui/palette"),
+        Icon::Database => lod_path!(lod, "ui/database"),
+        Icon::Bot => lod_path!(lod, "ui/bot"),
+        Icon::Cpu => lod_path!(lod, "ui/cpu"),
+        Icon::Terminal => lod_path!(lod, "ui/terminal"),
+        Icon::History => lod_path!(lod, "ui/history"),
+        Icon::Link => lod_path!(lod, "ui/link"),
+        Icon::Zap => lod_path!(lod, "ui/zap"),
+        Icon::Pin => lod_path!(lod, "ui/pin"),
+        Icon::GitBranch => lod_path!(lod, "ui/git-branch"),
+        Icon::AlertTriangle => lod_path!(lod, "ui/alert-triangle"),
+        Icon::Globe => lod_path!(lod, "ui/globe"),
+        Icon::Trash => lod_path!(lod, "ui/trash"),
+        Icon::RotateCw => lod_path!(lod, "ui/rotate-cw"),
+        Icon::SplitHorizontal => lod_path!(lod, "ui/split-horizontal"),
+        Icon::SplitVertical => lod_path!(lod, "ui/split-vertical"),
+        Icon::Search => lod_path!(lod, "ui/search"),
+        Icon::ExternalLink => lod_path!(lod, "ui/external-link"),
+        Icon::Copy => lod_path!(lod, "ui/copy"),
+        Icon::Clipboard => lod_path!(lod, "ui/clipboard"),
+        Icon::SelectAll => lod_path!(lod, "ui/select-all"),
+        Icon::Edit => lod_path!(lod, "ui/edit"),
+        Icon::Play => lod_path!(lod, "ui/play"),
+        Icon::Keyboard => lod_path!(lod, "ui/keyboard"),
+        Icon::Sliders => lod_path!(lod, "ui/sliders"),
+        Icon::Merge => lod_path!(lod, "ui/merge"),
+        Icon::Eye => lod_path!(lod, "ui/eye"),
+        Icon::Move => lod_path!(lod, "ui/move"),
+        Icon::PanelLeftClose => lod_path!(lod, "ui/panel-left-close"),
+        Icon::PanelLeftOpen => lod_path!(lod, "ui/panel-left-open"),
+        Icon::Maximize => lod_path!(lod, "ui/maximize"),
+        Icon::Minimize => lod_path!(lod, "ui/minimize"),
+        _ => return None,
+    })
 }
 
 pub(crate) fn tinted_icon(mark: Icon, size: f32, color: Hsla) -> Svg {
@@ -411,7 +394,8 @@ pub(crate) fn tinted_icon(mark: Icon, size: f32, color: Hsla) -> Svg {
 }
 
 pub(crate) fn icon(mark: Icon, size: f32, color: Hsla) -> AnyElement {
-    if let Some(path) = ui_png_path(mark) {
+    let lod = select_icon_lod(size, ui_scale_factor());
+    if let Some(path) = ui_png_path(mark, lod) {
         return img(path)
             .w(px(size))
             .h(px(size))
@@ -422,11 +406,7 @@ pub(crate) fn icon(mark: Icon, size: f32, color: Hsla) -> AnyElement {
 }
 
 pub(crate) fn clideck_logo(size: f32) -> Img {
-    let path = if size <= 28.0 {
-        BRAND_LOGO_SM_PATH
-    } else {
-        BRAND_LOGO_PATH
-    };
+    let path = select_brand_logo_path(size, ui_scale_factor());
     img(path)
         .w(px(size))
         .h(px(size))
@@ -565,35 +545,42 @@ pub(crate) fn default_folder_color(is_dark: bool) -> Hsla {
     }
 }
 
-fn brand_png_path(cli_tool: &str, is_dark: bool) -> Option<&'static str> {
+fn brand_png_path(cli_tool: &str, is_dark: bool, lod: IconLod) -> Option<&'static str> {
     if cli_tool.trim() == "__custom" {
         return None;
     }
-    match cli_icon_for(cli_tool) {
-        Icon::CliAgy => Some("brands/antigravity.png"),
-        Icon::CliCodex => Some("brands/codex.png"),
-        Icon::CliWorkbuddy => Some("brands/workbuddy.png"),
-        Icon::CliHermes => Some(if is_dark {
-            "brands/hermes-dark.png"
-        } else {
-            "brands/hermes-light.png"
-        }),
-        Icon::CliKimi => Some(if is_dark {
-            "brands/kimi-dark.png"
-        } else {
-            "brands/kimi-light.png"
-        }),
-        Icon::CliQwen => Some("brands/qwen.png"),
-        Icon::CliPi => Some("brands/pi.png"),
-        _ => None,
-    }
+    Some(match cli_icon_for(cli_tool) {
+        Icon::CliAgy => lod_path!(lod, "brands/antigravity"),
+        Icon::CliClaude => lod_path!(lod, "brands/claude"),
+        Icon::CliCodex => lod_path!(lod, "brands/codex"),
+        Icon::CliWorkbuddy => lod_path!(lod, "brands/workbuddy"),
+        Icon::CliHermes => {
+            if is_dark {
+                lod_path!(lod, "brands/hermes-dark")
+            } else {
+                lod_path!(lod, "brands/hermes-light")
+            }
+        }
+        Icon::CliKimi => {
+            if is_dark {
+                lod_path!(lod, "brands/kimi-dark")
+            } else {
+                lod_path!(lod, "brands/kimi-light")
+            }
+        }
+        Icon::CliQwen => lod_path!(lod, "brands/qwen"),
+        Icon::CliPi => lod_path!(lod, "brands/pi"),
+        Icon::CliDeepseek => lod_path!(lod, "brands/deepseek"),
+        _ => return None,
+    })
 }
 
 /// Pure, transparent official vendor logo:
-/// vector SVG rasterized at exact device pixels for monochrome brands,
-/// and 36px supersampled transparent PNGs for multi-color gradient brands.
+/// vector SVG rasterized at exact device pixels for clean monochrome brands,
+/// and DPI-matched (`16px` / `32px` / `64px`) transparent PNGs for multi-color & shaded brands.
 pub(crate) fn cli_brand_logo(cli_tool: &str, size: f32, t: Theme) -> AnyElement {
-    if let Some(path) = brand_png_path(cli_tool, t.is_dark) {
+    let lod = select_icon_lod(size, ui_scale_factor());
+    if let Some(path) = brand_png_path(cli_tool, t.is_dark, lod) {
         return img(path)
             .w(px(size))
             .h(px(size))
@@ -742,8 +729,12 @@ mod tests {
             assert!(svg.contains("width=") && svg.contains("height="));
             assert!(svg.contains("#000000") && !svg.contains("<text"));
         }
-        assert_eq!(assets.list("brand/").unwrap().len(), 2);
-        for (path, size) in [(BRAND_LOGO_PATH, 128), (BRAND_LOGO_SM_PATH, 48)] {
+        assert_eq!(assets.list("brand/").unwrap().len(), 3);
+        for (path, size) in [
+            (BRAND_LOGO_SM_PATH, 40),
+            (BRAND_LOGO_PATH, 112),
+            (BRAND_LOGO_LG_PATH, 256),
+        ] {
             let png = assets.load(path).unwrap().unwrap();
             assert!(png.starts_with(b"\x89PNG\r\n\x1a\n"), "{path}");
             assert_eq!(
@@ -757,9 +748,22 @@ mod tests {
                 "{path} height"
             );
         }
+        assert_eq!(BRAND_PNG_ASSETS.len(), 11 * IconLod::ALL.len());
+        assert_eq!(assets.list("brands/").unwrap().len(), BRAND_PNG_ASSETS.len());
         for (asset_path, _) in BRAND_PNG_ASSETS {
             let bytes = assets.load(asset_path).unwrap().unwrap();
             assert!(bytes.starts_with(b"\x89PNG\r\n\x1a\n"), "{asset_path}");
+            let expected = if asset_path.ends_with("-16.png") {
+                16
+            } else if asset_path.ends_with("-32.png") {
+                32
+            } else {
+                64
+            };
+            let decoded = image::load_from_memory(&bytes)
+                .unwrap_or_else(|error| panic!("{asset_path} is not a valid PNG: {error}"));
+            assert_eq!(decoded.width(), expected, "{asset_path} width");
+            assert_eq!(decoded.height(), expected, "{asset_path} height");
         }
         let ui_marks = [
             Icon::Folder,
@@ -810,30 +814,70 @@ mod tests {
             Icon::Maximize,
             Icon::Minimize,
         ];
-        assert_eq!(UI_PNG_ASSETS.len(), ui_marks.len());
+        assert_eq!(UI_PNG_ASSETS.len(), ui_marks.len() * IconLod::ALL.len());
         assert_eq!(assets.list("ui/").unwrap().len(), UI_PNG_ASSETS.len());
-        for (path, _) in UI_PNG_ASSETS {
-            let bytes = assets.load(path).unwrap().unwrap();
-            assert!(bytes.starts_with(b"\x89PNG\r\n\x1a\n"), "{path}");
-        }
         for mark in ui_marks {
-            let path = ui_png_path(mark).expect("UI icon should have a PNG asset");
-            let bytes = assets.load(path).unwrap().unwrap();
-            assert!(bytes.starts_with(b"\x89PNG\r\n\x1a\n"), "{path}");
-            let decoded = image::load_from_memory(&bytes)
-                .unwrap_or_else(|error| panic!("{path} is not a valid PNG: {error}"));
-            assert_eq!(
-                decoded.width(),
-                48,
-                "{path} width"
-            );
-            assert_eq!(
-                decoded.height(),
-                48,
-                "{path} height"
-            );
+            for lod in IconLod::ALL {
+                let path = ui_png_path(mark, lod).expect("UI icon should have a PNG asset");
+                let bytes = assets.load(path).unwrap().unwrap();
+                assert!(bytes.starts_with(b"\x89PNG\r\n\x1a\n"), "{path}");
+                let decoded = image::load_from_memory(&bytes)
+                    .unwrap_or_else(|error| panic!("{path} is not a valid PNG: {error}"));
+                assert_eq!(decoded.width(), lod.pixels(), "{path} width");
+                assert_eq!(decoded.height(), lod.pixels(), "{path} height");
+            }
+        }
+        for tool in [
+            "agy",
+            "claude",
+            "codex",
+            "codebuddy",
+            "hermes",
+            "kimi",
+            "qwen",
+            "pi",
+            "dsh-tui",
+        ] {
+            for is_dark in [true, false] {
+                for lod in IconLod::ALL {
+                    let path = brand_png_path(tool, is_dark, lod)
+                        .expect("multi-color agent brand should map to an LOD PNG");
+                    let bytes = assets.load(path).unwrap().unwrap();
+                    let decoded = image::load_from_memory(&bytes)
+                        .unwrap_or_else(|error| panic!("{path} is not a valid PNG: {error}"));
+                    assert_eq!(decoded.width(), lod.pixels(), "{path} width");
+                    assert_eq!(decoded.height(), lod.pixels(), "{path} height");
+                }
+            }
         }
         assert!(assets.load("icons/missing.svg").unwrap().is_none());
+    }
+
+    #[test]
+    fn dpi_lod_selection_picks_exact_tier_across_100_to_200_percent_scaling() {
+        // 100% DPI: 14-16px UI/sidebar icons map 1:1 to 16px, 20-32px cards to 32px
+        assert_eq!(select_icon_lod(14.0, 1.0), IconLod::Px16);
+        assert_eq!(select_icon_lod(16.0, 1.0), IconLod::Px16);
+        assert_eq!(select_icon_lod(20.0, 1.0), IconLod::Px32);
+        assert_eq!(select_icon_lod(36.0, 1.0), IconLod::Px64);
+        // 125% DPI: 14px (17.5 phys) and 16px (20 phys) step cleanly to 32px (<= 1.83x)
+        assert_eq!(select_icon_lod(14.0, 1.25), IconLod::Px32);
+        assert_eq!(select_icon_lod(16.0, 1.25), IconLod::Px32);
+        // 150% DPI: 16px (24 phys) -> 32px, 24px (36 phys) -> 64px
+        assert_eq!(select_icon_lod(16.0, 1.5), IconLod::Px32);
+        assert_eq!(select_icon_lod(24.0, 1.5), IconLod::Px64);
+        // 200% 4K HiDPI: 16px (32 phys) -> exact 1:1 32px, 20-32px -> 64px
+        assert_eq!(select_icon_lod(16.0, 2.0), IconLod::Px32);
+        assert_eq!(select_icon_lod(20.0, 2.0), IconLod::Px64);
+        assert_eq!(select_icon_lod(32.0, 2.0), IconLod::Px64);
+
+        // Main 3D CliDeck logo tiers (40 / 112 / 256)
+        assert_eq!(select_brand_logo_path(20.0, 1.0), BRAND_LOGO_SM_PATH);
+        assert_eq!(select_brand_logo_path(20.0, 2.0), BRAND_LOGO_SM_PATH);
+        assert_eq!(select_brand_logo_path(56.0, 1.0), BRAND_LOGO_PATH);
+        assert_eq!(select_brand_logo_path(56.0, 2.0), BRAND_LOGO_PATH);
+        assert_eq!(select_brand_logo_path(56.0, 2.5), BRAND_LOGO_LG_PATH);
+        assert_eq!(select_brand_logo_path(72.0, 2.0), BRAND_LOGO_LG_PATH);
     }
     #[test]
     fn brands_match_presets_including_windows_paths_and_legacy_aliases() {
