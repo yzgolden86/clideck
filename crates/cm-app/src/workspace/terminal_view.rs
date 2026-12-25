@@ -919,19 +919,47 @@ impl TerminalView {
         }
     }
 
+    fn send_vertical_arrows(&mut self, row_delta: i32, cx: &mut Context<Self>) -> usize {
+        if row_delta == 0 {
+            return 0;
+        }
+        let Some(session) = &self.session else {
+            return 0;
+        };
+        let modes = session.modes();
+        let seq: &[u8] = if row_delta > 0 {
+            if modes.app_cursor {
+                b"\x1bOB"
+            } else {
+                b"\x1b[B"
+            }
+        } else if modes.app_cursor {
+            b"\x1bOA"
+        } else {
+            b"\x1b[A"
+        };
+        let steps = row_delta.unsigned_abs().min(32) as usize;
+        let mut buf = Vec::with_capacity(seq.len() * steps);
+        for _ in 0..steps {
+            buf.extend_from_slice(seq);
+        }
+        if self.write_cursor_navigation(&buf, cx) {
+            steps
+        } else {
+            0
+        }
+    }
+
     fn schedule_cursor_move_refine(
         &mut self,
         seq: u64,
         target: (i32, usize),
-        prev_cursor: (i32, usize),
-        last_delta_abs: usize,
-        attempts_left: u8,
+        initial_cursor: (i32, usize),
+        last_seen_cursor: (i32, usize),
+        phase: CursorMovePhase,
         delay: Duration,
         cx: &mut Context<Self>,
     ) {
-        if attempts_left == 0 {
-            return;
-        }
         let cancelled = self.cancelled.clone();
         cx.spawn(async move |this, cx| {
             cx.background_executor().timer(delay).await;
@@ -939,7 +967,7 @@ impl TerminalView {
                 return;
             }
             let _ = this.update(cx, |this, cx| {
-                this.refine_cursor_move(seq, target, prev_cursor, last_delta_abs, attempts_left, cx);
+                this.refine_cursor_move(seq, target, initial_cursor, last_seen_cursor, phase, cx);
             });
         })
         .detach();
@@ -949,9 +977,9 @@ impl TerminalView {
         &mut self,
         seq: u64,
         target: (i32, usize),
-        prev_cursor: (i32, usize),
-        last_delta_abs: usize,
-        attempts_left: u8,
+        initial_cursor: (i32, usize),
+        last_seen_cursor: (i32, usize),
+        phase: CursorMovePhase,
         cx: &mut Context<Self>,
     ) {
         if self.cursor_move_seq != seq || self.display_offset != 0 {
@@ -968,49 +996,126 @@ impl TerminalView {
             return;
         }
         let cur = (cursor.line, cursor.column);
-        if cur == prev_cursor || cur == target {
-            return;
-        }
-        if cur.0 == target.0 {
-            let line_cells = session.line_text_with_cols(cur.0);
-            let delta = count_cursor_steps(&line_cells, cur.1, target.1);
-            if delta == 0 || delta.unsigned_abs() > 80 {
-                return;
+        match phase {
+            CursorMovePhase::VerticalJump { settle_polls } => {
+                // Fast path: vertical arrows already landed directly on the target row!
+                if cur.0 == target.0 {
+                    let line_cells = session.line_text_with_cols(cur.0);
+                    let delta = count_cursor_steps(&line_cells, cur.1, target.1);
+                    if delta != 0 && delta.unsigned_abs() <= 256 {
+                        let _ = self.send_cursor_arrows(delta, cx);
+                    }
+                    return;
+                }
+                // Still moving or waiting for the CLI to finish rendering the vertical jump:
+                // never fire duplicate arrows mid-flight.
+                if (cur != last_seen_cursor || (cur == initial_cursor && settle_polls == 0))
+                    && settle_polls < 5
+                {
+                    self.schedule_cursor_move_refine(
+                        seq,
+                        target,
+                        initial_cursor,
+                        cur,
+                        CursorMovePhase::VerticalJump {
+                            settle_polls: settle_polls + 1,
+                        },
+                        Duration::from_millis(35),
+                        cx,
+                    );
+                    return;
+                }
+                // Settled on a different row (either CLI ignored Up/Down, or jumped by logical
+                // paragraph leaving 1 wrapped row to close): finish cleanly with Left/Right.
+                let region_lines = session.cursor_region_lines(cur.0, 16);
+                let Some(region) = detect_input_region(&region_lines, cur.0) else {
+                    return;
+                };
+                if target.0 < region.top_line || target.0 > region.bottom_line {
+                    return;
+                }
+                let delta = count_cross_line_steps(&region_lines, &region, cur, target);
+                let abs = delta.unsigned_abs();
+                if abs == 0 {
+                    return;
+                }
+                let steps = self.send_cursor_arrows(delta, cx);
+                if steps > 0 {
+                    let delay = Duration::from_millis(if steps > 120 { 80 } else { 45 });
+                    self.schedule_cursor_move_refine(
+                        seq,
+                        target,
+                        cur,
+                        cur,
+                        CursorMovePhase::HorizontalSettle {
+                            last_delta_abs: abs,
+                            settle_polls: 0,
+                        },
+                        delay,
+                        cx,
+                    );
+                }
             }
-            let _ = self.send_cursor_arrows(delta, cx);
-            return;
-        }
-        let region_lines = session.cursor_region_lines(cur.0, 16);
-        let Some(region) = detect_input_region(&region_lines, cur.0) else {
-            return;
-        };
-        if target.0 < region.top_line || target.0 > region.bottom_line {
-            return;
-        }
-        let delta = count_cross_line_steps(&region_lines, &region, cur, target);
-        let abs = delta.unsigned_abs();
-        if abs == 0 || abs >= last_delta_abs {
-            return;
-        }
-        let steps = self.send_cursor_arrows(delta, cx);
-        if steps > 0 && attempts_left > 1 {
-            let delay = Duration::from_millis(if steps > 120 { 90 } else { 55 });
-            self.schedule_cursor_move_refine(
-                seq,
-                target,
-                cur,
-                abs,
-                attempts_left - 1,
-                delay,
-                cx,
-            );
+            CursorMovePhase::HorizontalSettle {
+                last_delta_abs,
+                settle_polls,
+            } => {
+                if cur == target {
+                    return;
+                }
+                // Wait until the cursor is confirmed stationary (two identical readings) so slow
+                // Ink/Node CLIs never receive a second overlapping burst mid-crawl.
+                if (cur != last_seen_cursor || (cur == initial_cursor && settle_polls == 0))
+                    && settle_polls < 8
+                {
+                    self.schedule_cursor_move_refine(
+                        seq,
+                        target,
+                        initial_cursor,
+                        cur,
+                        CursorMovePhase::HorizontalSettle {
+                            last_delta_abs,
+                            settle_polls: settle_polls + 1,
+                        },
+                        Duration::from_millis(45),
+                        cx,
+                    );
+                    return;
+                }
+                if cur == initial_cursor {
+                    return;
+                }
+                if cur.0 == target.0 {
+                    let line_cells = session.line_text_with_cols(cur.0);
+                    let delta = count_cursor_steps(&line_cells, cur.1, target.1);
+                    if delta != 0 && delta.unsigned_abs() <= 80 {
+                        let _ = self.send_cursor_arrows(delta, cx);
+                    }
+                    return;
+                }
+                let region_lines = session.cursor_region_lines(cur.0, 16);
+                let Some(region) = detect_input_region(&region_lines, cur.0) else {
+                    return;
+                };
+                if target.0 < region.top_line || target.0 > region.bottom_line {
+                    return;
+                }
+                let delta = count_cross_line_steps(&region_lines, &region, cur, target);
+                let abs = delta.unsigned_abs();
+                if abs > 0 && abs < last_delta_abs {
+                    let _ = self.send_cursor_arrows(delta, cx);
+                }
+            }
         }
     }
 
-    /// Move shell/CLI input cursor to the clicked cell inside the active input region
-    /// (both same-line and cross-line wrapped/multi-line inputs) using pure Left/Right
-    /// arrow steps (never Up/Down, so command history is never accidentally triggered)
-    /// plus a closed-loop refinement pass for exact column accuracy.
+    /// Move shell/CLI input cursor to the clicked cell inside the active input region.
+    /// - Inside multi-line TUI input boxes (`agy`, `codex`, `claude`, etc.), jumps vertically
+    ///   first using strictly bounded `Up`/`Down` arrows (instant single-frame jump instead of
+    ///   crawling character-by-character across paragraphs, never exceeding box bounds so
+    ///   command history is never recalled), then snaps horizontally on the target line.
+    /// - In bare shells (`pwsh`, `bash`, `cmd`), uses pure `Left`/`Right` arrows so shell
+    ///   command history is never triggered, with stationary-settle micro-correction.
     fn move_cursor_to_click(&mut self, cell: (i32, usize), cx: &mut Context<Self>) -> bool {
         if self.display_offset != 0 {
             return false;
@@ -1058,24 +1163,40 @@ impl TerminalView {
             cell.1.clamp(target_row.left_col, target_row.right_col),
         );
         let target = (cell.0, target_col);
-        let delta = count_cross_line_steps(
-            &region_lines,
-            &region,
-            (cursor.line, cursor.column),
-            target,
-        );
+        let initial = (cursor.line, cursor.column);
+
+        if let Some(row_delta) = bounded_tui_vertical_jump(&region, cursor.line, target.0) {
+            let steps = self.send_vertical_arrows(row_delta, cx);
+            if steps > 0 {
+                self.schedule_cursor_move_refine(
+                    seq,
+                    target,
+                    initial,
+                    initial,
+                    CursorMovePhase::VerticalJump { settle_polls: 0 },
+                    Duration::from_millis(35),
+                    cx,
+                );
+            }
+            return true;
+        }
+
+        let delta = count_cross_line_steps(&region_lines, &region, initial, target);
         if delta == 0 {
             return true;
         }
         let steps = self.send_cursor_arrows(delta, cx);
         if steps > 0 {
-            let delay = Duration::from_millis(if steps > 120 { 90 } else { 55 });
+            let delay = Duration::from_millis(if steps > 120 { 80 } else { 45 });
             self.schedule_cursor_move_refine(
                 seq,
                 target,
-                (cursor.line, cursor.column),
-                delta.unsigned_abs(),
-                2,
+                initial,
+                initial,
+                CursorMovePhase::HorizontalSettle {
+                    last_delta_abs: delta.unsigned_abs(),
+                    settle_polls: 0,
+                },
                 delay,
                 cx,
             );
@@ -3950,6 +4071,13 @@ mod tests {
         let pmreg = detect_input_region(&ps_multi, 3).expect("PSReadLine continuation detected");
         assert_eq!((pmreg.top_line, pmreg.bottom_line), (2, 3));
         assert_eq!(pmreg.row(3).unwrap().left_col, 3);
+
+        // 4. Vertical-first jump applies ONLY inside verified TUI boxes, NEVER in bare shells
+        assert_eq!(bounded_tui_vertical_jump(&breg, 6, 5), Some(-1));
+        assert_eq!(bounded_tui_vertical_jump(&breg, 5, 6), Some(1));
+        assert_eq!(bounded_tui_vertical_jump(&breg, 6, 4), None); // above top border
+        assert_eq!(bounded_tui_vertical_jump(&sreg, 4, 3), None); // bare shell must stay Left/Right
+        assert_eq!(bounded_tui_vertical_jump(&pmreg, 3, 2), None); // bare shell must stay Left/Right
     }
 }
 
@@ -3982,6 +4110,32 @@ fn count_cursor_steps(cells: &[(char, usize, usize)], from_col: usize, to_col: u
         .count();
     let steps = if count > 0 { count } else { hi - lo };
     sign * (steps as isize)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CursorMovePhase {
+    VerticalJump { settle_polls: u8 },
+    HorizontalSettle { last_delta_abs: usize, settle_polls: u8 },
+}
+
+/// Returns the strictly bounded vertical row delta (`Up`/`Down` arrow count) when jumping
+/// across rows inside a verified TUI multi-line input box. Returns `None` for bare shells
+/// (where `Up`/`Down` recalls command history) or out-of-bounds targets.
+fn bounded_tui_vertical_jump(
+    region: &InputRegion,
+    cursor_line: i32,
+    target_line: i32,
+) -> Option<i32> {
+    if !region.is_tui_box
+        || cursor_line == target_line
+        || cursor_line < region.top_line
+        || cursor_line > region.bottom_line
+        || target_line < region.top_line
+        || target_line > region.bottom_line
+    {
+        return None;
+    }
+    Some(target_line - cursor_line)
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

@@ -10,11 +10,11 @@
 
 ![CliDeck Independent Workspace Split](docs/screenshots/v030-split-workspace.png)
 
-## 实测轻量指标（`v0.3.8` Release `clideck.exe`）
+## 实测轻量指标（`v0.3.9` Release `clideck.exe`）
 
 | 指标 | 实测结果 |
 | --- | --- |
-| Windows 安装包体积 | **~6.3 MB**（Inno Setup 原生安装程序 `CliDeck-Setup-0.3.8-x64.exe`，免管理员权限，支持覆盖升级） |
+| Windows 安装包体积 | **~6.35 MB**（Inno Setup 原生安装程序 `CliDeck-Setup-0.3.9-x64.exe`，免管理员权限，支持覆盖升级） |
 | 单文件 Release 体积 | **~14.2 MB**（PE32+ AMD64 原生 Windows GUI，无控制台黑框，内嵌无锯齿 3D 玻璃主 Logo 三档 LOD、47 枚零光晕超清 3D Fluent 图标 + 11 套多色智能体徽标 DPI 自适应三档 LOD `16/32/64px` 与四语词库） |
 | 空载常驻内存（Working Set） | **~53–61 MiB**（单一原生进程，零 WebView2 / 零 Chromium / 零 V8 内存膨胀；按当前窗口 DPI 仅加载单档图集，100% DPI 全部 47 枚 UI 图标仅占约 64 KiB 显存） |
 | 拖动渲染与 TUI 防清屏 | DirectWrite 帧级 `ShapedLine` 排版缓存 + `WM_EXITSIZEMOVE` 即时唤醒 + TUI 原子过渡 `ResizeHold` + 110ms 非同步 `2J/3J` 清屏护盾，彻底治理 `agy` / Herdr 分屏缩放半宽卡死、双 Logo 错位与闪黑 |
@@ -47,7 +47,7 @@
 - **深度 Windows 中文 IME 与 ConPTY 排版标点全链路加固**：底层修复 GPUI 0.2.2 `VK_PACKET` KeyUp 二次翻译、`WM_IME_CHAR` 转发与空结果回退，同时在 ConPTY 写入层对 `“”`、`‘’`、`—`、`…`、`°` 等 161 个易被 `conhost.exe` 吞掉的排版标点自动采用 Win32 Input Mode + 括号粘贴安全编码，确保在 `agy`、`Herdr -> agy`、`Codex`、`pwsh`、`PowerShell 5.1`、`cmd`、`Git Bash` 中使用豆包 / 微软拼音 / 微信 / 搜狗输入法或粘贴均可 100% 稳定上屏。
 - **原生 Windows 触控滚动（零开销平板远程友好）**：在原生 Win32 窗口子类中监听 `WM_POINTER*`（仅拦截 `PT_TOUCH` 触控手指，零额外依赖、鼠标键盘空载 0% 开销）及 `WM_GESTURE(GID_PAN)` 兜底，支持触控屏和平板远程桌面单指自然滑动滚动终端历史、TUI 界面、项目树、文件预览与弹窗，轻点正常点击，完全不影响实体鼠标框选与拖拽。
 - **专业终端交互与操作套件**：支持跨 Shell `Ctrl+Backspace` 删词、`Ctrl+滚轮` 缩放字号、`Shift+PageUp/PageDown/Home/End` 回滚导航、`Ctrl+Shift+A` 全选输出、`Ctrl+Shift+K` 清空回滚、`Shift+左键` 扩展选区、拖选边缘自动滚动、右键 **「查找选中文本」**、一键 **「导出终端输出」**（UTF-8 日志）、一键 **「重置终端状态」**、`Shift+Enter` 多行软换行与 `Ctrl+Click` 打开 URL / 本地文件。
-- **终端点击定位输入光标（支持跨行长文本与多行输入）**：在单行或自动折行 / `Shift+Enter` 多行输入区内**左键轻点**即可跨行移动光标插入或修改文字（自动识别横线盒 / 底色盒 / 边框盒 / Shell 折行边界，绝不误触历史记录或输出区；精准识别中文双宽字符并带闭环二次精校），支持在设置中切换为 `左键点击`（默认）/ `Alt + 左键` / `禁用`。
+- **终端点击定位输入光标（支持跨行多段瞬时跳转）**：在单行、自动折行或 `Shift+Enter` 多段落输入区内**左键轻点**即可直接定位光标（TUI 多行输入框内采用限界 `↑`/`↓` 垂直瞬移 + 同行精准列对齐，彻底消除跨段逐行慢爬与冲过头；裸 Shell 保持纯 `←`/`→` + 静止确认纠偏，绝不误触命令历史或输出区；精准识别中文双宽字符），支持在设置中切换为 `左键点击`（默认）/ `Alt + 左键` / `禁用`。
 - **终端历史指令隔离 & 剪贴板图片直贴**：支持按标签页 / 按项目 / 系统全局隔离 PowerShell / Git Bash 的 `↑` 历史命令；`Ctrl+V` / `Alt+V` 原生粘贴剪贴板图片并自动记录到会话素材。
 
 ### 4. 可调宽右侧「文件｜时间轴」抽屉 & 原生预览
