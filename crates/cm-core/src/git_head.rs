@@ -29,6 +29,13 @@ pub fn read_git_branch(path: &Path) -> Option<String> {
             if target.is_empty() || target.contains(['\n', '\r', '\0']) {
                 return None;
             }
+            if target.starts_with("\\\\")
+                || target.starts_with("//")
+                || target.starts_with(r"\\?\")
+                || target.starts_with(r"\\.\")
+            {
+                return None;
+            }
             directory.join(target)
         } else {
             return None;
@@ -36,7 +43,7 @@ pub fn read_git_branch(path: &Path) -> Option<String> {
         let contents = read_small_file(&git_directory.join("HEAD"))?;
         let head = contents.trim();
         if let Some(branch) = head.strip_prefix("ref: refs/heads/") {
-            return (!branch.is_empty() && !branch.chars().any(char::is_whitespace))
+            return valid_branch_name(branch)
                 .then(|| branch.to_owned());
         }
         return (matches!(head.len(), 40 | 64)
@@ -44,6 +51,27 @@ pub fn read_git_branch(path: &Path) -> Option<String> {
         .then(|| head[..7].to_owned());
     }
     None
+}
+
+fn valid_branch_name(branch: &str) -> bool {
+    !branch.is_empty()
+        && branch != "@"
+        && !branch.ends_with(".invalid")
+        && !branch.starts_with('/')
+        && !branch.ends_with('/')
+        && !branch.ends_with('.')
+        && !branch.contains("..")
+        && !branch.contains("@{")
+        && !branch.chars().any(|character| {
+            character.is_control()
+                || character.is_whitespace()
+                || matches!(character, '~' | '^' | ':' | '?' | '*' | '[' | '\\')
+        })
+        && branch.split('/').all(|part| {
+            !part.is_empty()
+                && !part.starts_with('.')
+                && !part.ends_with(".lock")
+        })
 }
 
 fn read_small_file(path: &Path) -> Option<String> {
@@ -54,4 +82,17 @@ fn read_small_file(path: &Path) -> Option<String> {
         .read_to_string(&mut contents)
         .ok()?;
     (contents.len() <= 8192).then_some(contents)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rejects_invalid_and_reftable_sentinel_branch_names() {
+        for branch in ["", ".invalid", "bad..name", "bad name", "bad\\name", "foo.lock", "@{x}"] {
+            assert!(!valid_branch_name(branch), "accepted {branch:?}");
+        }
+        assert!(valid_branch_name("feature/valid-name"));
+    }
 }

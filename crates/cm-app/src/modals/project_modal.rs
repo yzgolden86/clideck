@@ -186,7 +186,16 @@ impl AppView {
         preview.cli_args = f.args.read(cx).value().into();
         preview.startup_cmd = f.command.read(cx).value().into();
         let has_custom_startup = !preview.startup_cmd.trim().is_empty();
-        let effective_cmd = preview.build_effective_startup_cmd();
+        let preview_shell = if preview.shell.is_empty() {
+            if self.state.settings.default_shell.is_empty() {
+                "powershell"
+            } else {
+                self.state.settings.default_shell.as_str()
+            }
+        } else {
+            preview.shell.as_str()
+        };
+        let effective_cmd = preview.build_effective_startup_cmd_for_shell(preview_shell);
         let path = f.path.clone();
         let name = f.name.clone();
         let shells = self.shell_options(true);
@@ -1052,27 +1061,41 @@ impl AppView {
         project.cli_args = f.args.read(cx).value().trim().into();
         project.startup_cmd = f.command.read(cx).value().trim().into();
         project.env_vars = f.env.read(cx).value().into();
-        project.updated_at = Project::new("", "").updated_at;
+        project.updated_at = cm_core::model::now_timestamp();
         let result = normalize_project_path(&mut project, &self.state.groups)
             .and_then(|()| {
                 let eff_path = cm_core::model::resolve_effective_path(&project, &self.state.groups);
-                let _ = cm_core::linked_dirs::sync_linked_junctions(
-                    std::path::Path::new(&eff_path),
-                    &project.linked_dirs,
+                let mut shared_configs: Vec<_> = self
+                    .state
+                    .projects
+                    .iter()
+                    .filter(|candidate| !editing || candidate.id != project.id)
+                    .map(|candidate| {
+                        (
+                            std::path::PathBuf::from(cm_core::model::resolve_effective_path(
+                                candidate,
+                                &self.state.groups,
+                            )),
+                            candidate.linked_dirs.clone(),
+                            candidate.mount_linked_dirs,
+                        )
+                    })
+                    .collect();
+                shared_configs.push((
+                    std::path::PathBuf::from(&eff_path),
+                    project.linked_dirs.clone(),
                     project.mount_linked_dirs,
-                );
+                ));
+                cm_core::linked_dirs::sync_linked_junctions_for_shared_dir(
+                    std::path::Path::new(&eff_path),
+                    &shared_configs,
+                )
+                .map_err(|e| e.to_string())?;
                 self.state.save_project(&project, editing)
             });
         if result.is_ok() {
             if self.workspace.right_drawer == Some(crate::workspace::RightDrawerTab::Files) {
-                self.workspace.file_explorer.set_linked_roots(
-                    project
-                        .linked_dirs
-                        .iter()
-                        .filter(|s| !s.trim().is_empty())
-                        .map(std::path::PathBuf::from)
-                        .collect(),
-                );
+                self.sync_file_explorer_root(cx);
             }
             self.close_modal(window, cx);
             self.message(Ok("项目已保存".into()), cx);

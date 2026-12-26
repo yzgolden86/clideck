@@ -18,6 +18,7 @@ pub(crate) struct SnippetsModalState {
     pub search: gpui::Entity<TextInput>,
     pub category: Option<String>,
     pub editing: Option<SnippetEditDraft>,
+    pub confirm_delete: Option<String>,
 }
 
 impl AppView {
@@ -40,6 +41,7 @@ impl AppView {
             search,
             category: None,
             editing: None,
+            confirm_delete: None,
         })));
         self.dropdown = None;
         cx.notify();
@@ -88,10 +90,11 @@ impl AppView {
         }
     }
 
-    fn finish_snippet_edit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn finish_snippet_edit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.form_subscriptions.clear();
         if let Some(Modal::Snippets(state)) = &mut self.modal {
             state.editing = None;
+            state.confirm_delete = None;
             let search = state.search.clone();
             self.form_subscriptions.push(cx.observe(&search, |_, _, cx| cx.notify()));
             window.focus(&search.read(cx).focus);
@@ -99,7 +102,7 @@ impl AppView {
         cx.notify();
     }
 
-    fn save_snippet_draft(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn save_snippet_draft(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(Modal::Snippets(state)) = self.modal.as_ref() else {
             return;
         };
@@ -157,6 +160,7 @@ impl AppView {
                 Ok(()) => {
                     self.state.snippets = next;
                     if let Some(Modal::Snippets(state)) = &mut self.modal {
+                        state.confirm_delete = None;
                         if state.category.as_deref().is_some_and(|category| {
                             category != "__pinned" && !self.state.snippets.categories().iter().any(|item| item == category)
                         }) {
@@ -351,11 +355,11 @@ impl AppView {
             .flex()
             .flex_wrap()
             .gap(px(5.))
-            .children(filters.into_iter().map(|(key, label, category)| {
+            .children(filters.into_iter().enumerate().map(|(filter_idx, (key, label, category))| {
                 let active = state.category == category;
                 let next_category = if key == "__all" { None } else if key == "__pinned" { Some("__pinned".into()) } else { Some(key) };
                 div()
-                    .id(gpui::SharedString::from(format!("snippet-category-{label}")))
+                    .id(gpui::SharedString::from(format!("snippet-category-{filter_idx}-{label}")))
                     .h(px(22.))
                     .px(px(8.))
                     .rounded(px(6.))
@@ -506,15 +510,42 @@ impl AppView {
                                             cx.notify();
                                         })),
                                 )
-                                .child(
-                                    icon_button(format!("snippet-delete-{index}"), Icon::Trash, "删除片段", t)
+                                .child({
+                                    let awaiting_confirm =
+                                        state.confirm_delete.as_deref() == Some(delete_id.as_str());
+                                    if awaiting_confirm {
+                                        button(
+                                            format!("snippet-delete-confirm-{index}"),
+                                            "确认删除",
+                                            ButtonStyle::Danger,
+                                            t,
+                                        )
+                                        .h(px(22.))
+                                        .px(px(7.))
+                                        .text_size(px(10.))
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.delete_snippet(&delete_id, cx)
+                                        }))
+                                        .into_any_element()
+                                    } else {
+                                        icon_button(
+                                            format!("snippet-delete-{index}"),
+                                            Icon::Trash,
+                                            "删除片段",
+                                            t,
+                                        )
                                         .w(px(22.))
                                         .h(px(22.))
                                         .rounded(px(5.))
                                         .on_click(cx.listener(move |this, _, _, cx| {
-                                            this.delete_snippet(&delete_id, cx)
-                                        })),
-                                ),
+                                            if let Some(Modal::Snippets(state)) = &mut this.modal {
+                                                state.confirm_delete = Some(delete_id.clone());
+                                            }
+                                            cx.notify();
+                                        }))
+                                        .into_any_element()
+                                    }
+                                }),
                         ),
                 )
                 .child(

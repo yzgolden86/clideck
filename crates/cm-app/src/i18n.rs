@@ -124,11 +124,11 @@ fn lookup(locale: Locale, zh: &str) -> Option<&'static str> {
         "左右拖动调整宽度 · 双击恢复默认" => ("Drag horizontally to resize · Double-click to reset", "左右拖動調整寬度 · 雙擊恢復預設", "左右ドラッグで幅調整・ダブルクリックで初期化"),
         "上下拖动调整高度 · 双击恢复默认" => ("Drag vertically to resize · Double-click to reset", "上下拖動調整高度 · 雙擊恢復預設", "上下ドラッグで高さ調整・ダブルクリックで初期化"),
         "刷新 Herdr 会话列表" => ("Refresh Herdr sessions", "重新整理 Herdr 工作階段列表", "Herdr セッションを更新"),
-        "Herdr 活跃会话" => ("Herdr Sessions", "Herdr 活躍會話", "Herdr セッション"),
+        "Herdr 活跃会话" => ("Herdr Sessions", "Herdr 活躍工作階段", "Herdr セッション"),
         "按项目" => ("By Project", "按專案", "プロジェクト別"),
-        "按智能体" => ("By Agent", "按智能體", "エージェント別"),
+        "按智能体" => ("By Agent", "按智慧體", "エージェント別"),
         "按项目分类" => ("Group by Project", "按專案分類", "プロジェクト別に分類"),
-        "按智能体分类" => ("Group by Agent", "按智能體分類", "エージェント別に分類"),
+        "按智能体分类" => ("Group by Agent", "按智慧體分類", "エージェント別に分類"),
         "切换 Herdr 会话分类方式" => (
             "Switch Herdr session grouping",
             "切換 Herdr 工作階段分類方式",
@@ -141,7 +141,7 @@ fn lookup(locale: Locale, zh: &str) -> Option<&'static str> {
         ),
         "当前：按智能体分类 · 点击切换" => (
             "Grouping: By Agent · Click to switch",
-            "目前：按智能體分類 · 點擊切換",
+            "目前：按智慧體分類 · 點擊切換",
             "現在：エージェント別 · クリックで切替",
         ),
         "按项目分组显示 Herdr 会话" => (
@@ -151,7 +151,7 @@ fn lookup(locale: Locale, zh: &str) -> Option<&'static str> {
         ),
         "按智能体分组显示 Herdr 会话" => (
             "Group Herdr sessions by agent",
-            "按智能體分組顯示 Herdr 工作階段",
+            "按智慧體分組顯示 Herdr 工作階段",
             "エージェント別に Herdr セッションを分類",
         ),
         "未分类项目" => ("Unassigned", "未分類專案", "未分類プロジェクト"),
@@ -818,6 +818,154 @@ fn lookup(locale: Locale, zh: &str) -> Option<&'static str> {
         "仍要结束会话并安装" => ("End Sessions & Install", "仍要結束工作階段並安裝", "セッションを終了してインストール"),
         "简要更新日志" => ("Release Highlights", "簡要更新日誌", "主な変更点"),
         "本次更新包含体验优化与问题修复。" => ("Includes UX refinements and bug fixes.", "本次更新包含體驗最佳化與問題修復。", "体験の改善と不具合修正が含まれています。"),
+        "即时切换" => ("Instant", "即時切換", "即時切替"),
+        "上移" => ("Move Up", "上移", "上へ移動"),
+        "下移" => ("Move Down", "下移", "下へ移動"),
+        "外部打开" => ("Open Externally", "外部開啟", "外部で開く"),
+        "子项目可继承此目录；未绑定时继续查找父级分组。" => (
+            "Child projects can inherit this folder; if unbound, parent groups are checked.",
+            "子專案可繼承此目錄；未綁定時繼續查找父級群組。",
+            "子プロジェクトがこのフォルダを継承します（未設定時は親グループを参照）。",
+        ),
+        "请填写分组名称" => ("Please enter a group name", "請填寫群組名稱", "グループ名を入力してください"),
+        "未绑定目录" => ("No folder bound", "未綁定目錄", "フォルダ未設定"),
+        "可选：覆盖 CLI 与附加参数" => (
+            "Optional: overrides CLI tool & extra args",
+            "可選：覆蓋 CLI 與附加參數",
+            "任意：CLI と追加引数を上書き",
+        ),
+        "自定义 CLI" => ("Custom CLI", "自訂 CLI", "カスタム CLI"),
+        "配色" => ("Color", "配色", "カラー"),
+        "默认" => ("Default", "預設", "既定"),
+        "请填写片段标题" => ("Please enter a snippet title", "請填寫片段標題", "スニペット名を入力してください"),
+        "请填写 Prompt 内容" => ("Please enter prompt content", "請填寫 Prompt 內容", "プロンプト本文を入力してください"),
+        "没有可用的终端" => ("No active terminal available", "沒有可用的終端機", "利用可能なターミナルがありません"),
+        "退出" => ("Quit", "結束", "終了"),
+        "已最小化到任务栏（按 Ctrl+Shift+Q 可彻底退出）" => (
+            "Minimized to taskbar (press Ctrl+Shift+Q to quit)",
+            "已最小化到工作列（按 Ctrl+Shift+Q 可徹底結束）",
+            "タスクバーへ最小化しました（Ctrl+Shift+Q で完全終了）",
+        ),
+        "正在取消下载…" => ("Cancelling download…", "正在取消下載…", "ダウンロードを中止中…"),
+        "已发送到外部终端。运行中列表记录本次打开的项目；可右键移除。" => (
+            "Launched in external terminal. Tracked in Running list; right-click to remove.",
+            "已傳送到外部終端機。執行中列表記錄本次開啟的專案；可右鍵移除。",
+            "外部ターミナルで起動しました。実行中一覧から右クリックで解除できます。",
+        ),
+        "正在处理数据，请稍候…" => ("Processing data, please wait…", "正在處理資料，請稍候…", "処理中です。しばらくお待ちください…"),
+        "目标分屏已关闭" => ("Target split pane was closed", "目標分割窗格已關閉", "対象の分割ペインは閉じられました"),
+        "正在检测本机 Herdr Core 状态…" => ("Detecting local Herdr Core status…", "正在偵測本機 Herdr Core 狀態…", "ローカル Herdr Core を検出中…"),
+        "未检测到 herdr-core，请先安装或将其加入系统 PATH" => (
+            "herdr-core not found. Install it or add it to PATH.",
+            "未偵測到 herdr-core，請先安裝或加入系統 PATH",
+            "herdr-core が見つかりません。インストールまたは PATH へ追加してください。",
+        ),
+        "未检测到 herdr-core" => ("herdr-core not found", "未偵測到 herdr-core", "herdr-core が見つかりません"),
+        "正在热更新 Herdr Core（运行中的后台终端不受影响）…" => (
+            "Hot-updating Herdr Core (running background terminals stay alive)…",
+            "正在熱更新 Herdr Core（執行中的背景終端機不受影響）…",
+            "Herdr Core をホットアップデート中（稼働中セッションは維持されます）…",
+        ),
+        "已在外部终端打开" => ("Opened in external terminal", "已在外部終端機開啟", "外部ターミナルで開きました"),
+        "当前终端已退出" => ("Current terminal has exited", "目前終端機已結束", "現在のターミナルは終了しました"),
+        "当前终端处于全屏 TUI 模式，不支持历史回滚定位" => (
+            "Fullscreen TUI mode does not support scrollback jump",
+            "目前終端機處於全螢幕 TUI 模式，不支援歷史回捲定位",
+            "全画面 TUI モードでは履歴スクロール移動に非対応です",
+        ),
+        "匹配到的历史会话尾部暂无用户提问记录" => (
+            "No user prompts found in the recent tail of matched session",
+            "相符的歷史工作階段尾部暫無使用者提問記錄",
+            "一致した履歴の末尾にユーザープロンプトが見つかりません",
+        ),
+        "关闭列表" => ("Close List", "關閉列表", "一覧を閉じる"),
+        "已刷新 Herdr Core 状态" => ("Refreshed Herdr Core status", "已重新整理 Herdr Core 狀態", "Herdr Core の状態を更新しました"),
+        "不支持的图片格式，请选择 PNG / JPG / WebP / GIF" => (
+            "Unsupported image format. Choose PNG / JPG / WebP / GIF.",
+            "不支援的圖片格式，請選擇 PNG / JPG / WebP / GIF",
+            "未対応の画像形式です（PNG / JPG / WebP / GIF を選択してください）",
+        ),
+        "选择 JSON 备份文件" => ("Select JSON Backup File", "選擇 JSON 備份檔案", "JSON バックアップファイルを選択"),
+        "壁纸图片体积超过 20 MB，请选择更小的图片" => (
+            "Wallpaper exceeds 20 MB limit; choose a smaller image",
+            "桌布圖片體積超過 20 MB，請選擇較小的圖片",
+            "壁紙画像が 20 MB を超えています。小さい画像を選択してください",
+        ),
+        "壁纸图片分辨率超过 2500 万像素上限" => (
+            "Wallpaper exceeds 25 MP resolution limit",
+            "桌布圖片解析度超過 2500 萬像素上限",
+            "壁紙画像が 2500 万ピクセルの上限を超えています",
+        ),
+        "智能体运行态" => ("Agent Runtime", "智慧體執行態", "エージェント状態"),
+        "当前状态：" => ("Status: ", "目前狀態：", "現在の状態："),
+        "文件大小：" => ("File size: ", "檔案大小：", "ファイルサイズ："),
+        "图片预览不可用：" => ("Image preview unavailable: ", "圖片預覽無法使用：", "画像プレビュー不可："),
+        "正在连接 Herdr Core…" => ("Connecting to Herdr Core…", "正在連線 Herdr Core…", "Herdr Core に接続中…"),
+        "正在恢复会话…" => ("Restoring session…", "正在恢復工作階段…", "セッションを復元中…"),
+        "点击关闭按钮时执行：" => ("When clicking the Close button:", "點擊關閉按鈕時執行：", "閉じるボタン押下時の動作："),
+        "正在连接 GitHub 检查最新版本…" => (
+            "Connecting to GitHub to check for updates…",
+            "正在連線 GitHub 檢查最新版本…",
+            "GitHub に接続して最新バージョンを確認中…",
+        ),
+        "未检测到 herdr-core（安装后即可开启按需多智能体编排）" => (
+            "herdr-core not detected (install to enable on-demand multi-agent orchestration)",
+            "未偵測到 herdr-core（安裝後即可開啟按需多智慧體編排）",
+            "herdr-core 未検出（インストールでオンデマンド連携を有効化）",
+        ),
+        "已安装" => ("Installed", "已安裝", "インストール済み"),
+        "先下载安装包，下载完成后由你确认再执行安装" => (
+            "Downloads the installer first; asks for confirmation before installing",
+            "先下載安裝包，下載完成後由您確認再執行安裝",
+            "先にインストーラーをダウンロードし、完了後に確認してから実行します",
+        ),
+        "下载中…" => ("Downloading…", "下載中…", "ダウンロード中…"),
+        "正在连接服务器…" => ("Connecting to server…", "正在連線伺服器…", "サーバーに接続中…"),
+        "下载过程完全在后台进行，不会影响当前运行中的终端与智能体；下载完成后会提示你确认安装。" => (
+            "Download runs in the background without interrupting terminals or agents; you will be prompted before installing.",
+            "下載過程完全在背景進行，不會影響目前執行中的終端機與智慧體；下載完成後會提示確認安裝。",
+            "ダウンロードはバックグラウンドで行われ、稼働中のセッションには影響しません。完了後に確認します。",
+        ),
+        "你可以关闭此窗口继续工作，右下角会实时显示下载进度" => (
+            "You can close this dialog and keep working; progress stays visible in the status bar",
+            "您可以關閉此視窗繼續工作，右下角會即時顯示下載進度",
+            "このウィンドウを閉じても作業を続けられます（ステータスバーに進捗表示）",
+        ),
+        "现在安装会关闭 CliDeck 并结束所有本地内置终端（Herdr 编排会话在后台保持存活）。强烈建议等当前 Codex / Claude 任务结束后再点击右下角安装。" => (
+            "Installing now closes CliDeck and local embedded terminals (Herdr sessions stay alive in the background). Finish active agent tasks first if possible.",
+            "現在安裝會關閉 CliDeck 並結束所有本地內建終端機（Herdr 編排工作階段在背景保持存活）。建議等待目前任務完成後再安裝。",
+            "今すぐインストールすると CliDeck と内蔵ターミナルが終了します（Herdr セッションは維持）。進行中のタスク完了後の実行を推奨します。",
+        ),
+        "当前无活跃终端，点击下方按钮将安全退出 CliDeck 并启动安装向导覆盖升级，原有项目与设置不受影响。" => (
+            "No active terminals. Click below to safely quit CliDeck and launch the upgrade installer; projects and settings are preserved.",
+            "目前無活躍終端機，點擊下方按鈕將安全結束 CliDeck 並啟動安裝精靈覆蓋升級，原有專案與設定不受影響。",
+            "稼働中のターミナルはありません。下のボタンで安全に終了し、設定とプロジェクトを保持したまま上書き更新します。",
+        ),
+        "请确认是否中断当前终端会话并安装更新" => (
+            "Confirm closing active terminal sessions to install the update",
+            "請確認是否中斷目前終端機工作階段並安裝更新",
+            "稼働中のターミナルを終了して更新をインストールするか確認してください",
+        ),
+        "确认后将退出程序并启动安装向导" => (
+            "Quits CliDeck and launches the installer wizard upon confirmation",
+            "確認後將結束程式並啟動安裝精靈",
+            "確認後にアプリを終了しインストーラーを起動します",
+        ),
+        "终端翡翠（黑曜石）" => ("Terminal Emerald (Obsidian)", "終端翡翠（黑曜石）", "ターミナルエメラルド（黒曜石）"),
+        "Tokyo Night（深靛蓝）" => ("Tokyo Night (Deep Indigo)", "Tokyo Night（深靛藍）", "Tokyo Night（深靛藍）"),
+        "Dracula（德古拉紫）" => ("Dracula (Neon Purple)", "Dracula（德古拉紫）", "Dracula（ネオンパープル）"),
+        "Nord（北欧极地）" => ("Nord (Arctic Frost)", "Nord（北歐極地）", "Nord（北極フロスト）"),
+        "Gruvbox Dark（复古暖调）" => ("Gruvbox Dark (Warm Retro)", "Gruvbox Dark（復古暖調）", "Gruvbox Dark（レトロ暖色）"),
+        "Rosé Pine（暗夜玫瑰）" => ("Rosé Pine (Muted Plum)", "Rosé Pine（暗夜玫瑰）", "Rosé Pine（ローズパイン）"),
+        "Solarized Light（护眼纸笺）" => ("Solarized Light (Warm Paper)", "Solarized Light（護眼紙箋）", "Solarized Light（ウォームペーパー）"),
+        "GitHub Light（浅色清爽）" => ("GitHub Light (Crisp Light)", "GitHub Light（淺色清爽）", "GitHub Light（クリアライト）"),
+        "已打开链接" => ("Opened link", "已開啟連結", "リンクを開きました"),
+        "链接目标不存在：" => ("Link target not found: ", "連結目標不存在：", "リンク先が見つかりません："),
+        "文档内锚点暂不支持自动跳转" => (
+            "In-document anchor scrolling is not yet supported",
+            "文件內錨點暫不支援自動跳轉",
+            "文書内アンカーへの自動スクロールには未対応です",
+        ),
         _ => return None,
     };
     match locale {
@@ -863,7 +1011,7 @@ mod tests {
         for (locale, project, agent, reset) in [
             ("zh-CN", "按项目", "按智能体", "重置终端状态"),
             ("en", "By Project", "By Agent", "Reset Terminal State"),
-            ("zh-TW", "按專案", "按智能體", "重設終端機狀態"),
+            ("zh-TW", "按專案", "按智慧體", "重設終端機狀態"),
             ("ja", "プロジェクト別", "エージェント別", "ターミナル状態をリセット"),
         ] {
             set_locale(locale);
@@ -925,12 +1073,12 @@ mod tests {
             ),
             (
                 "zh-TW",
-                "Herdr 活躍會話",
+                "Herdr 活躍工作階段",
                 "按專案分類",
-                "按智能體分類",
+                "按智慧體分類",
                 "切換 Herdr 工作階段分類方式",
                 "目前：按專案分類 · 點擊切換",
-                "目前：按智能體分類 · 點擊切換",
+                "目前：按智慧體分類 · 點擊切換",
             ),
             (
                 "ja",
@@ -951,5 +1099,34 @@ mod tests {
             assert_eq!(tr("当前：按智能体分类 · 点击切换"), agent_tip);
         }
         set_locale("zh-CN");
+    }
+
+    #[test]
+    fn palettes_and_terminal_schemes_translate_across_all_locales() {
+        for palette in crate::ui::theme::PALETTES {
+            for locale in [Locale::En, Locale::ZhTw, Locale::Ja] {
+                assert!(
+                    lookup(locale, palette.label).is_some(),
+                    "missing {locale:?} translation for palette label {:?}",
+                    palette.label
+                );
+                assert!(
+                    lookup(locale, palette.description).is_some(),
+                    "missing {locale:?} translation for palette desc {:?}",
+                    palette.description
+                );
+            }
+        }
+        for scheme in crate::ui::theme::TERMINAL_SCHEMES {
+            if scheme.label.chars().any(|c| ('\u{4e00}'..='\u{9fff}').contains(&c)) {
+                for locale in [Locale::En, Locale::ZhTw, Locale::Ja] {
+                    assert!(
+                        lookup(locale, scheme.label).is_some(),
+                        "missing {locale:?} translation for terminal scheme {:?}",
+                        scheme.label
+                    );
+                }
+            }
+        }
     }
 }

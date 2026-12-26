@@ -39,6 +39,9 @@ pub(crate) enum MdInline {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct MdListItem {
+    pub indent: usize,
+    pub ordered: bool,
+    pub start: usize,
     pub checked: Option<bool>,
     pub spans: Vec<MdInline>,
 }
@@ -122,6 +125,7 @@ pub(crate) fn load_file_preview(path: &Path) -> Result<LoadedPreview, String> {
     };
 
     if is_markdown_path(path) {
+        let raw = raw.strip_prefix('\u{feff}').unwrap_or(&raw).to_owned();
         let blocks = parse_markdown(&raw);
         Ok(LoadedPreview::Markdown {
             raw,
@@ -308,9 +312,28 @@ struct ParsedLink {
 
 fn parse_inline_link(source: &str, image: bool) -> Option<ParsedLink> {
     let label_end = source.find("](")?;
-    let destination_end = source[label_end + 2..].find(')')? + label_end + 2;
+    let destination_start = label_end + 2;
+    let mut depth = 0_usize;
+    let mut destination_end = None;
+    let mut characters = source[destination_start..].char_indices().peekable();
+    while let Some((offset, character)) = characters.next() {
+        match character {
+            '\\' => {
+                characters.next();
+            }
+            '(' => depth += 1,
+            ')' if depth == 0 => {
+                destination_end = Some(destination_start + offset);
+                break;
+            }
+            ')' => depth -= 1,
+            _ => {}
+        }
+    }
+    let destination_end = destination_end?;
     let label = source[..label_end].to_owned();
-    let url = source[label_end + 2..destination_end].to_owned();
+    let raw_url = source[destination_start..destination_end].to_owned();
+    let url = normalize_local_relative_url(&raw_url).unwrap_or(raw_url);
     let span = if image {
         MdInline::Image { alt: label, url }
     } else {
@@ -322,11 +345,46 @@ fn parse_inline_link(source: &str, image: bool) -> Option<ParsedLink> {
     })
 }
 
-fn list_line(line: &str) -> Option<(bool, usize, &str)> {
+fn normalize_local_relative_url(url: &str) -> Option<String> {
+    let end = url
+        .char_indices()
+        .find_map(|(index, character)| matches!(character, '?' | '#').then_some(index))
+        .unwrap_or(url.len());
+    let url = &url[..end];
+    if url.is_empty() || url.starts_with(['/', '\\']) || url.contains('\\') || url.contains(':') {
+        return None;
+    }
+    let mut decoded = String::with_capacity(url.len());
+    let mut remaining = url;
+    while let Some(index) = remaining.find('%') {
+        decoded.push_str(&remaining[..index]);
+        if remaining.get(index + 1..index + 3).is_some_and(|code| code.eq_ignore_ascii_case("20")) {
+            decoded.push(' ');
+            remaining = &remaining[index + 3..];
+        } else {
+            decoded.push('%');
+            remaining = &remaining[index + 1..];
+        }
+    }
+    decoded.push_str(remaining);
+    if Path::new(&decoded).components().any(|component| {
+        matches!(component, std::path::Component::ParentDir | std::path::Component::RootDir | std::path::Component::Prefix(_))
+    }) {
+        return None;
+    }
+    Some(decoded)
+}
+
+fn list_line(line: &str) -> Option<(bool, usize, &str, usize)> {
+    let indent = line
+        .chars()
+        .take_while(|character| matches!(character, ' ' | '\t'))
+        .map(|character| if character == '\t' { 4 } else { 1 })
+        .sum();
     let line = line.trim_start();
     for marker in ["- ", "* ", "+ "] {
         if let Some(rest) = line.strip_prefix(marker) {
-            return Some((false, 1, rest));
+            return Some((false, 1, rest, indent));
         }
     }
 
@@ -338,7 +396,7 @@ fn list_line(line: &str) -> Option<(bool, usize, &str)> {
     let rest = line[digit_count..]
         .strip_prefix(". ")
         .or_else(|| line[digit_count..].strip_prefix(") "))?;
-    Some((true, start, rest))
+    Some((true, start, rest, indent))
 }
 
 fn table_cells(line: &str) -> Vec<&str> {
@@ -387,15 +445,34 @@ fn parse_heading(line: &str) -> Option<(u8, &str)> {
 
 fn starts_special_block(line: &str) -> bool {
     let trimmed = line.trim();
-    trimmed.starts_with("```")
-        || trimmed.starts_with("~~~")
+    parse_fence(trimmed).is_some()
+        || trimmed.starts_with("![")
         || trimmed.starts_with('>')
         || parse_heading(line).is_some()
         || list_line(line).is_some()
         || is_rule(line)
 }
 
+fn parse_fence(line: &str) -> Option<(char, usize, &str)> {
+    let marker = line.chars().next()?;
+    if marker != char::from(96) && marker != '~' {
+        return None;
+    }
+    let length = line.chars().take_while(|character| *character == marker).count();
+    (length >= 3).then(|| (marker, length, line[length..].trim()))
+}
+
+fn closes_fence(line: &str, marker: char, minimum_length: usize) -> bool {
+    let trimmed = line.trim();
+    let length = trimmed
+        .chars()
+        .take_while(|character| *character == marker)
+        .count();
+    length >= minimum_length && trimmed[length..].chars().all(char::is_whitespace)
+}
+
 pub(crate) fn parse_markdown(source: &str) -> Vec<MdBlock> {
+    let source = source.strip_prefix('\u{feff}').unwrap_or(source);
     let lines = source.lines().collect::<Vec<_>>();
     let mut blocks = Vec::new();
     let mut index = 0;
@@ -448,13 +525,11 @@ pub(crate) fn parse_markdown(source: &str) -> Vec<MdBlock> {
             continue;
         }
 
-        if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
-            let marker = &trimmed[..3];
-            let info = trimmed[3..].trim();
+        if let Some((marker, marker_length, info)) = parse_fence(trimmed) {
             let language = (!info.is_empty()).then(|| info.to_owned());
             index += 1;
             let code_start = index;
-            while index < lines.len() && !lines[index].trim().starts_with(marker) {
+            while index < lines.len() && !closes_fence(lines[index], marker, marker_length) {
                 index += 1;
             }
             let code = lines[code_start..index].join("\n");
@@ -508,13 +583,13 @@ pub(crate) fn parse_markdown(source: &str) -> Vec<MdBlock> {
             continue;
         }
 
-        if let Some((ordered, start, _)) = list_line(trimmed) {
+        if let Some((ordered, start, _, base_indent)) = list_line(lines[index]) {
             let mut items = Vec::new();
             while index < lines.len() {
-                let Some((item_ordered, _, content)) = list_line(lines[index]) else {
+                let Some((item_ordered, item_start, content, indent)) = list_line(lines[index]) else {
                     break;
                 };
-                if item_ordered != ordered {
+                if indent < base_indent || (indent == base_indent && item_ordered != ordered) {
                     break;
                 }
                 let (checked, content) = if let Some(content) = content.strip_prefix("[ ] ") {
@@ -528,6 +603,9 @@ pub(crate) fn parse_markdown(source: &str) -> Vec<MdBlock> {
                     (None, content)
                 };
                 items.push(MdListItem {
+                    indent,
+                    ordered: item_ordered,
+                    start: item_start,
                     checked,
                     spans: parse_inline(content),
                 });
@@ -666,6 +744,41 @@ mod tests {
         assert!(blocks
             .iter()
             .any(|b| matches!(b, MdBlock::Heading { level: 1, .. })));
+    }
+
+    #[test]
+    fn parses_variable_fences_bom_nested_lists_and_paired_link_parentheses() {
+        let tick = char::from(96).to_string();
+        let markdown = format!(
+            "\u{feff}---\ntitle: BOM\n---\n\n{tick}{tick}{tick}{tick}rust\ninside {tick}{tick}{tick} remains code\n{tick}{tick}{tick}{tick}{tick}\n\n~~~~text\ninside ~~~ remains code\n~~~~~\n\n- parent\n  - child\n    1. grandchild\n\n[Rust](https://en.wikipedia.org/wiki/Rust_(programming_language))\n![local](images/diagram%20one.png?size=2#preview)\n"
+        );
+        let blocks = parse_markdown(&markdown);
+        assert!(matches!(&blocks[0], MdBlock::Frontmatter(fields) if fields[0].0 == "title"));
+        assert!(blocks.iter().any(|block| {
+            matches!(block, MdBlock::CodeBlock { lang: Some(lang), code }
+                if lang == "rust" && code == &format!("inside {tick}{tick}{tick} remains code"))
+        }));
+        assert!(blocks.iter().any(|block| {
+            matches!(block, MdBlock::CodeBlock { lang: Some(lang), code }
+                if lang == "text" && code == "inside ~~~ remains code")
+        }));
+        assert!(blocks.iter().any(|block| {
+            matches!(block, MdBlock::List { items, .. }
+                if items.len() == 3
+                    && items.iter().map(|item| item.indent).collect::<Vec<_>>() == [0, 2, 4]
+                    && items.iter().map(|item| item.ordered).collect::<Vec<_>>() == [false, false, true]
+                    && items[2].spans == vec![MdInline::Text("grandchild".into())])
+        }));
+        assert!(blocks.iter().any(|block| {
+            matches!(block, MdBlock::Paragraph(spans)
+                if spans.iter().any(|span| matches!(span, MdInline::Link { url, .. }
+                    if url == "https://en.wikipedia.org/wiki/Rust_(programming_language)")))
+        }));
+        assert!(blocks.iter().any(|block| {
+            matches!(block, MdBlock::Image { url, .. } if url == "images/diagram one.png")
+        }));
+        assert_eq!(normalize_local_relative_url("../secret#x"), None);
+        assert_eq!(normalize_local_relative_url("//server/share#x"), None);
     }
 
     #[test]

@@ -16,7 +16,7 @@ use crate::{
 };
 use gpui::{
     AnyElement, Bounds, BoxShadow, Context, Pixels, SharedString, Window, anchored, deferred, div,
-    hsla, point, prelude::*, px, rgb, rgba, size,
+    hsla, point, prelude::*, px, rgba, size,
 };
 pub(crate) use group_modal::GroupForm;
 pub(crate) use file_preview_modal::FilePreviewState;
@@ -94,6 +94,7 @@ pub(crate) struct Dropdown {
     options: Vec<(String, String)>,
     target: SelectTarget,
     index: usize,
+    scroll: gpui::ScrollHandle,
 }
 
 impl AppView {
@@ -120,11 +121,14 @@ impl AppView {
             .iter()
             .position(|(v, _)| v == current_value)
             .unwrap_or(0);
+        let scroll = gpui::ScrollHandle::new();
+        scroll.scroll_to_item(index);
         self.dropdown = Some(Dropdown {
             target,
             anchor,
             options,
             index,
+            scroll,
         });
         cx.notify();
     }
@@ -175,15 +179,19 @@ impl AppView {
                 12.5,
                 if is_open { t.accent } else { t.muted },
             ))
-            .on_click(cx.listener(move |this, event: &gpui::ClickEvent, _, cx| {
-                this.show_select(
-                    target,
-                    event.position(),
-                    options.clone(),
-                    &current_value,
-                    cx,
-                );
-            }));
+            .on_mouse_down(
+                gpui::MouseButton::Left,
+                cx.listener(move |this, event: &gpui::MouseDownEvent, _, cx| {
+                    cx.stop_propagation();
+                    this.show_select(
+                        target,
+                        event.position,
+                        options.clone(),
+                        &current_value,
+                        cx,
+                    );
+                }),
+            );
 
         div()
             .w_full()
@@ -296,7 +304,8 @@ impl AppView {
         };
         let folder_tint = default_folder_color(t.is_dark);
         let shell_tint = cli_brand_style("", t.is_dark).accent;
-        let sky: gpui::Hsla = rgb(0x38bdf8).into();
+        let sky = t.info;
+        let anchor_bounds = dropdown.anchor;
         Some(
             deferred(
                 anchored()
@@ -308,6 +317,7 @@ impl AppView {
                             .w(popup_w)
                             .max_h(px(max_h))
                             .overflow_y_scroll()
+                            .track_scroll(&dropdown.scroll)
                             .p(px(5.))
                             .rounded(px(10.))
                             .bg(t.surface)
@@ -328,10 +338,15 @@ impl AppView {
                                 },
                             ])
                             .occlude()
-                            .on_mouse_down_out(cx.listener(|this, _, _, cx| {
-                                this.dropdown = None;
-                                cx.notify();
-                            }))
+                            .on_mouse_down_out(cx.listener(
+                                move |this, event: &gpui::MouseDownEvent, _, cx| {
+                                    if anchor_bounds.contains(&event.position) {
+                                        return;
+                                    }
+                                    this.dropdown = None;
+                                    cx.notify();
+                                },
+                            ))
                             .children(dropdown.options.iter().enumerate().map(
                                 |(index, (value, label))| {
                                     let value = value.clone();
@@ -485,8 +500,13 @@ impl AppView {
                         .flex()
                         .flex_col()
                         .gap(px(12.))
-                        .child(format!("删除“{name}”？"))
-                        .child(div().text_color(t.muted).child(message))
+                        .child(match crate::i18n::current_locale() {
+                            crate::i18n::Locale::En => format!("Delete \"{name}\"?"),
+                            crate::i18n::Locale::ZhTw => format!("刪除「{name}」？"),
+                            crate::i18n::Locale::Ja => format!("「{name}」を削除しますか？"),
+                            crate::i18n::Locale::ZhCn => format!("删除“{name}”？"),
+                        })
+                        .child(div().text_color(t.muted).child(crate::i18n::tr(message)))
                         .into_any_element(),
                     Some("确认删除"),
                     460.,
@@ -510,7 +530,7 @@ impl AppView {
                             button(format!("move-{i}"), "", ButtonStyle::Secondary, t)
                                 .justify_start()
                                 .child(icon(Icon::Folder, 13., t.muted))
-                                .child(label)
+                                .child(crate::i18n::tr_cow(&label).into_owned())
                                 .on_click(cx.listener(move |this, _, window, cx| {
                                     let result = this.state.move_item(
                                         &item,
@@ -538,7 +558,9 @@ impl AppView {
                     .child(
                         div()
                             .text_color(t.danger)
-                            .child("继续前请确认已导出当前数据。恢复失败会保留当前工作区。"),
+                            .child(crate::i18n::tr(
+                                "继续前请确认已导出当前数据。恢复失败会保留当前工作区。",
+                            )),
                     )
                     .child(
                         div()
@@ -558,7 +580,8 @@ impl AppView {
             Modal::Update => {
                 let running_terminals = self.running_terminal_count(cx);
                 let running_agents = self.active_running_agent_count(cx);
-                let amber: gpui::Hsla = gpui::rgb(0xf59e0b).into();
+                let amber = t.amber;
+                let locale = crate::i18n::current_locale();
                 match self.update_state.clone() {
                     crate::updater::UpdateState::Available(info) => {
                         let html_url = info.html_url.clone();
@@ -624,10 +647,10 @@ impl AppView {
                                         .h(px(26.))
                                         .px(px(8.))
                                         .text_size(px(11.))
-                                        .on_click(cx.listener(move |_, _, _, _| {
-                                            let _ = std::process::Command::new("cmd")
-                                                .args(["/C", "start", "", &html_url])
-                                                .spawn();
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            if let Err(err) = crate::ui::open_external_target(&html_url) {
+                                                this.message(Err(err), cx);
+                                            }
                                         })),
                                     ),
                             )
@@ -636,7 +659,7 @@ impl AppView {
                                     .text_size(px(11.5))
                                     .font_weight(gpui::FontWeight::MEDIUM)
                                     .text_color(t.text_secondary)
-                                    .child("简要更新日志"),
+                                    .child(crate::i18n::tr("简要更新日志")),
                             )
                             .child(
                                 div()
@@ -654,13 +677,35 @@ impl AppView {
                             )
                             .when(running_terminals > 0, |s| {
                                 let hint = if running_agents > 0 {
-                                    format!(
-                                        "当前有 {running_terminals} 个终端运行中（含 {running_agents} 个活跃智能体）。下载过程不会中断会话，完成后会再次提醒你确认安装。"
-                                    )
+                                    match locale {
+                                        crate::i18n::Locale::En => format!(
+                                            "{running_terminals} terminals running ({running_agents} active agents). Downloading won't interrupt sessions; installation requires your confirmation."
+                                        ),
+                                        crate::i18n::Locale::ZhTw => format!(
+                                            "目前有 {running_terminals} 個終端機執行中（含 {running_agents} 個活躍智慧體）。下載過程不會中斷工作階段，完成後會再次提醒確認安裝。"
+                                        ),
+                                        crate::i18n::Locale::Ja => format!(
+                                            "{running_terminals} 個のターミナル（{running_agents} 個のエージェント）が稼働中です。ダウンロード中は中断されず、完了後に確認を求めます。"
+                                        ),
+                                        crate::i18n::Locale::ZhCn => format!(
+                                            "当前有 {running_terminals} 个终端运行中（含 {running_agents} 个活跃智能体）。下载过程不会中断会话，完成后会再次提醒你确认安装。"
+                                        ),
+                                    }
                                 } else {
-                                    format!(
-                                        "当前有 {running_terminals} 个终端运行中。下载过程不会中断会话，完成后会由你手动确认再安装。"
-                                    )
+                                    match locale {
+                                        crate::i18n::Locale::En => format!(
+                                            "{running_terminals} terminals running. Downloading won't interrupt sessions; installation requires your manual confirmation."
+                                        ),
+                                        crate::i18n::Locale::ZhTw => format!(
+                                            "目前有 {running_terminals} 個終端機執行中。下載過程不會中斷工作階段，完成後由您手動確認再安裝。"
+                                        ),
+                                        crate::i18n::Locale::Ja => format!(
+                                            "{running_terminals} 個のターミナルが稼働中です。ダウンロード中は中断されず、完了後に手動確認してからインストールします。"
+                                        ),
+                                        crate::i18n::Locale::ZhCn => format!(
+                                            "当前有 {running_terminals} 个终端运行中。下载过程不会中断会话，完成后会由你手动确认再安装。"
+                                        ),
+                                    }
                                 };
                                 s.child(
                                     div()
@@ -719,7 +764,7 @@ impl AppView {
                         let pct_text = progress
                             .percent()
                             .map(|p| format!("{p}%"))
-                            .unwrap_or_else(|| "下载中…".into());
+                            .unwrap_or_else(|| crate::i18n::tr("下载中…").into());
                         let bytes_text = match progress.total_bytes {
                             Some(total) => format!(
                                 "{} / {}",
@@ -731,7 +776,21 @@ impl AppView {
                         let speed_text = if progress.speed_bps > 0 {
                             format!("{}/s", crate::updater::format_bytes(progress.speed_bps))
                         } else {
-                            "正在连接服务器…".into()
+                            crate::i18n::tr("正在连接服务器…").into()
+                        };
+                        let dl_title = match locale {
+                            crate::i18n::Locale::En => {
+                                format!("Downloading CliDeck v{} installer…", info.version)
+                            }
+                            crate::i18n::Locale::ZhTw => {
+                                format!("正在下載 CliDeck v{} 安裝包…", info.version)
+                            }
+                            crate::i18n::Locale::Ja => {
+                                format!("CliDeck v{} インストーラーをダウンロード中…", info.version)
+                            }
+                            crate::i18n::Locale::ZhCn => {
+                                format!("正在下载 CliDeck v{} 安装包…", info.version)
+                            }
                         };
                         let body = div()
                             .flex()
@@ -757,10 +816,7 @@ impl AppView {
                                                     .text_size(px(12.5))
                                                     .font_weight(gpui::FontWeight::MEDIUM)
                                                     .text_color(t.text)
-                                                    .child(format!(
-                                                        "正在下载 CliDeck v{} 安装包…",
-                                                        info.version
-                                                    )),
+                                                    .child(dl_title),
                                             )
                                             .child(
                                                 div()
@@ -803,7 +859,7 @@ impl AppView {
                                 div()
                                     .text_size(px(11.5))
                                     .text_color(t.muted)
-                                    .child("下载过程完全在后台进行，不会影响当前运行中的终端与智能体；下载完成后会提示你确认安装。"),
+                                    .child(crate::i18n::tr("下载过程完全在后台进行，不会影响当前运行中的终端与智能体；下载完成后会提示你确认安装。")),
                             )
                             .child(
                                 div()
@@ -872,10 +928,24 @@ impl AppView {
                                             .font_weight(gpui::FontWeight::MEDIUM)
                                             .text_color(t.green)
                                             .child(icon(Icon::Check, 15., t.green))
-                                            .child(format!(
-                                                "CliDeck v{} 安装包已下载完成",
-                                                info.version
-                                            )),
+                                            .child(match locale {
+                                                crate::i18n::Locale::En => format!(
+                                                    "CliDeck v{} installer ready",
+                                                    info.version
+                                                ),
+                                                crate::i18n::Locale::ZhTw => format!(
+                                                    "CliDeck v{} 安裝包已下載完成",
+                                                    info.version
+                                                ),
+                                                crate::i18n::Locale::Ja => format!(
+                                                    "CliDeck v{} のダウンロードが完了しました",
+                                                    info.version
+                                                ),
+                                                crate::i18n::Locale::ZhCn => format!(
+                                                    "CliDeck v{} 安装包已下载完成",
+                                                    info.version
+                                                ),
+                                            }),
                                     )
                                     .child(
                                         button(
@@ -894,11 +964,35 @@ impl AppView {
                             )
                             .when(running_terminals > 0, |s| {
                                 let title_warn = if running_agents > 0 {
-                                    format!(
-                                        "检测到 {running_terminals} 个终端运行中（含 {running_agents} 个活跃智能体）"
-                                    )
+                                    match locale {
+                                        crate::i18n::Locale::En => format!(
+                                            "{running_terminals} running terminals ({running_agents} active agents)"
+                                        ),
+                                        crate::i18n::Locale::ZhTw => format!(
+                                            "偵測到 {running_terminals} 個終端機執行中（含 {running_agents} 個活躍智慧體）"
+                                        ),
+                                        crate::i18n::Locale::Ja => format!(
+                                            "{running_terminals} 個のターミナル（{running_agents} 個の稼働中エージェント）を検出"
+                                        ),
+                                        crate::i18n::Locale::ZhCn => format!(
+                                            "检测到 {running_terminals} 个终端运行中（含 {running_agents} 个活跃智能体）"
+                                        ),
+                                    }
                                 } else {
-                                    format!("检测到 {running_terminals} 个运行中的终端会话")
+                                    match locale {
+                                        crate::i18n::Locale::En => format!(
+                                            "{running_terminals} running terminal sessions detected"
+                                        ),
+                                        crate::i18n::Locale::ZhTw => format!(
+                                            "偵測到 {running_terminals} 個執行中的終端機工作階段"
+                                        ),
+                                        crate::i18n::Locale::Ja => format!(
+                                            "{running_terminals} 個の稼働中ターミナルセッションを検出"
+                                        ),
+                                        crate::i18n::Locale::ZhCn => format!(
+                                            "检测到 {running_terminals} 个运行中的终端会话"
+                                        ),
+                                    }
                                 };
                                 s.child(
                                     div()
@@ -929,7 +1023,7 @@ impl AppView {
                                                     div()
                                                         .text_size(px(11.5))
                                                         .text_color(t.text_secondary)
-                                                        .child("现在安装会关闭 CliDeck 并结束所有本地内置终端（Herdr 编排会话在后台保持存活）。强烈建议等当前 Codex / Claude 任务结束后再点击右下角安装。"),
+                                                        .child(crate::i18n::tr("现在安装会关闭 CliDeck 并结束所有本地内置终端（Herdr 编排会话在后台保持存活）。强烈建议等当前 Codex / Claude 任务结束后再点击右下角安装。")),
                                                 ),
                                         ),
                                 )
@@ -939,7 +1033,7 @@ impl AppView {
                                     div()
                                         .text_size(px(12.))
                                         .text_color(t.text_secondary)
-                                        .child("当前无活跃终端，点击下方按钮将安全退出 CliDeck 并启动安装向导覆盖升级，原有项目与设置不受影响。"),
+                                        .child(crate::i18n::tr("当前无活跃终端，点击下方按钮将安全退出 CliDeck 并启动安装向导覆盖升级，原有项目与设置不受影响。")),
                                 )
                             })
                             .child(
@@ -1002,10 +1096,24 @@ impl AppView {
                         "",
                         div()
                             .text_color(t.muted)
-                            .child(format!(
-                                "当前已是最新版本 v{}",
-                                crate::updater::CURRENT_VERSION
-                            ))
+                            .child(match locale {
+                                crate::i18n::Locale::En => format!(
+                                    "Already up to date (v{})",
+                                    crate::updater::CURRENT_VERSION
+                                ),
+                                crate::i18n::Locale::ZhTw => format!(
+                                    "目前已是最新版本 v{}",
+                                    crate::updater::CURRENT_VERSION
+                                ),
+                                crate::i18n::Locale::Ja => format!(
+                                    "最新バージョン v{} を使用中です",
+                                    crate::updater::CURRENT_VERSION
+                                ),
+                                crate::i18n::Locale::ZhCn => format!(
+                                    "当前已是最新版本 v{}",
+                                    crate::updater::CURRENT_VERSION
+                                ),
+                            })
                             .into_any_element(),
                         None,
                         420.,
@@ -1162,13 +1270,26 @@ impl AppView {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let t = self.t();
-        let amber: gpui::Hsla = gpui::rgb(0xf59e0b).into();
+        let amber = t.amber;
+        let locale = crate::i18n::current_locale();
         let title_text = if state.running_agents > 0 {
-            format!("有 {} 个智能体运行中，确定关闭？", state.running_agents)
+            let n = state.running_agents;
+            match locale {
+                crate::i18n::Locale::En => format!("{n} active agents running — close anyway?"),
+                crate::i18n::Locale::ZhTw => format!("有 {n} 個智慧體執行中，確定關閉？"),
+                crate::i18n::Locale::Ja => format!("{n} 個のエージェントが稼働中です。閉じますか？"),
+                crate::i18n::Locale::ZhCn => format!("有 {n} 个智能体运行中，确定关闭？"),
+            }
         } else if state.terminal_count > 0 {
-            format!("有 {} 个活跃终端，确定关闭？", state.terminal_count)
+            let n = state.terminal_count;
+            match locale {
+                crate::i18n::Locale::En => format!("{n} active terminals — close anyway?"),
+                crate::i18n::Locale::ZhTw => format!("有 {n} 個活躍終端機，確定關閉？"),
+                crate::i18n::Locale::Ja => format!("{n} 個のターミナルが開いています。閉じますか？"),
+                crate::i18n::Locale::ZhCn => format!("有 {n} 个活跃终端，确定关闭？"),
+            }
         } else {
-            "点击关闭按钮时执行：".to_string()
+            crate::i18n::tr("点击关闭按钮时执行：").to_owned()
         };
         let radio_row = |id: &'static str, choice: CloseChoice, label: &'static str| {
             let active = state.choice == choice;
@@ -1229,7 +1350,7 @@ impl AppView {
             .child(
                 div()
                     .id("close-confirm-panel")
-                    .w(px(316.))
+                    .w(px(368.))
                     .p(px(16.))
                     .rounded(px(11.))
                     .bg(t.surface)
@@ -1326,7 +1447,7 @@ impl AppView {
                                         div()
                                             .text_size(px(11.))
                                             .text_color(t.muted)
-                                            .child("记住选择"),
+                                            .child(crate::i18n::tr("记住选择")),
                                     ),
                             )
                             .child(
@@ -1448,7 +1569,14 @@ impl AppView {
             },
             Some(Modal::Move(_)) => {}
             Some(Modal::FilePreview(_)) => {}
-            Some(Modal::Snippets(_)) => {}
+            Some(Modal::Snippets(state)) => {
+                if let Some(draft) = &state.editing {
+                    let in_content = draft.content.read(cx).focus.is_focused(window);
+                    if !in_content {
+                        self.save_snippet_draft(window, cx);
+                    }
+                }
+            }
             None => {
                 if let Some(id) = self.state.selected.clone() {
                     self.launch(&id, external, cx);
@@ -1483,6 +1611,7 @@ impl AppView {
             if count > 0 {
                 dropdown.index =
                     (dropdown.index as isize + direction).rem_euclid(count as isize) as usize;
+                dropdown.scroll.scroll_to_item(dropdown.index);
             }
             cx.notify();
             return;

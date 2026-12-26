@@ -215,7 +215,7 @@ enum CloseConfirmTarget {
 }
 
 #[derive(Clone, Copy, Debug)]
-struct CloseConfirmPopover {
+pub(crate) struct CloseConfirmPopover {
     target: CloseConfirmTarget,
     position: Point<Pixels>,
     pane_count: usize,
@@ -234,7 +234,7 @@ struct TabTooltip {
 impl gpui::Render for TabTooltip {
     fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
         let t = self.theme;
-        let teal: Hsla = rgb(0x14b8a6).into();
+        let teal = t.teal;
         div()
             .max_w(px(520.))
             .p(px(9.))
@@ -258,7 +258,12 @@ impl gpui::Render for TabTooltip {
                     div()
                         .text_size(px(10.))
                         .text_color(t.text_secondary)
-                        .child(format!("{count} 个窗格")),
+                        .child(match crate::i18n::current_locale() {
+                            crate::i18n::Locale::En => format!("{count} panes"),
+                            crate::i18n::Locale::ZhTw => format!("{count} 個窗格"),
+                            crate::i18n::Locale::Ja => format!("{count} ペイン"),
+                            crate::i18n::Locale::ZhCn => format!("{count} 个窗格"),
+                        }),
                 )
             })
             .when_some(self.cwd.clone(), |s, cwd| {
@@ -270,20 +275,33 @@ impl gpui::Render for TabTooltip {
                 )
             })
             .when_some(self.herdr_address.clone(), |s, addr| {
-                s.child(div().text_size(px(10.)).text_color(teal).child(format!(
-                    "Herdr 编排：{addr}（关闭标签仅断开视图，后台保活）"
-                )))
+                s.child(div().text_size(px(10.)).text_color(teal).child(
+                    match crate::i18n::current_locale() {
+                        crate::i18n::Locale::En => format!(
+                            "Herdr: {addr} (closing tab detaches view; session stays alive)"
+                        ),
+                        crate::i18n::Locale::ZhTw => format!(
+                            "Herdr 編排：{addr}（關閉分頁僅中斷檢視，背景保活）"
+                        ),
+                        crate::i18n::Locale::Ja => format!(
+                            "Herdr：{addr}（タブを閉じてもバックグラウンドで維持）"
+                        ),
+                        crate::i18n::Locale::ZhCn => format!(
+                            "Herdr 编排：{addr}（关闭标签仅断开视图，后台保活）"
+                        ),
+                    },
+                ))
             })
             .when_some(self.status, |s, status| {
                 let color: Hsla = rgb(status.color_hex()).into();
                 s.child(
                     div().text_size(px(10.)).text_color(color).child(format!(
                         "{}{}",
-                        if status == AgentStatus::Done {
+                        crate::i18n::tr(if status == AgentStatus::Done {
                             "已完成"
                         } else {
                             status.label()
-                        },
+                        }),
                         self.duration
                             .as_ref()
                             .map_or_else(String::new, |duration| format!(" · {duration}")),
@@ -325,14 +343,14 @@ impl TabDropZone {
 }
 
 #[derive(Clone, Copy)]
-struct TabMenu {
+pub(crate) struct TabMenu {
     tab: TabId,
     pane: PaneId,
     position: Point<Pixels>,
 }
 
 #[derive(Clone, Copy)]
-struct PaneMenu {
+pub(crate) struct PaneMenu {
     pane: PaneId,
     position: Point<Pixels>,
 }
@@ -448,13 +466,13 @@ pub(crate) struct WorkspaceHost {
     split_bounds: Arc<Mutex<HashMap<SplitId, Bounds<Pixels>>>>,
     pane_bounds: Arc<Mutex<HashMap<PaneId, Bounds<Pixels>>>>,
     tab_drop: Option<(PaneId, TabDropZone)>,
-    tab_menu: Option<TabMenu>,
-    pane_menu: Option<PaneMenu>,
-    close_confirm: Option<CloseConfirmPopover>,
+    pub(crate) tab_menu: Option<TabMenu>,
+    pub(crate) pane_menu: Option<PaneMenu>,
+    pub(crate) close_confirm: Option<CloseConfirmPopover>,
     pub herdr_menu: Option<HerdrMenu>,
     pub herdr_group_menu: Option<Point<Pixels>>,
-    subagent_drawer_tab: Option<TabId>,
-    agents_popover_open: bool,
+    pub(crate) subagent_drawer_tab: Option<TabId>,
+    pub(crate) agents_popover_open: bool,
     pub right_drawer: Option<RightDrawerTab>,
     pub file_explorer: FileExplorerState,
     pub(crate) inline_preview: Option<crate::modals::FilePreviewState>,
@@ -471,10 +489,13 @@ pub(crate) struct WorkspaceHost {
     pub find_input: Option<Entity<TextInput>>,
     _find_sub: Option<Subscription>,
     hook_server: Option<AgentHookServer>,
-    cwd_git_cache: HashMap<PathBuf, Option<String>>,
+    pub(crate) cwd_git_cache: HashMap<PathBuf, Option<String>>,
     viewport_size: (f32, f32),
     pub external_ids: HashSet<String>,
     pub herdr_bin: Option<PathBuf>,
+    herdr_refreshing: bool,
+    herdr_snapshot_ready: bool,
+    pending_restore: bool,
     pub herdr_server: HerdrServerInfo,
     pub herdr_terminals: Vec<HerdrTerminalInfo>,
     pub herdr_section_collapsed: bool,
@@ -523,6 +544,9 @@ impl Default for WorkspaceHost {
             viewport_size: (1200., 760.),
             external_ids: HashSet::new(),
             herdr_bin: None,
+            herdr_refreshing: false,
+            herdr_snapshot_ready: false,
+            pending_restore: false,
             herdr_server: HerdrServerInfo::default(),
             herdr_terminals: Vec::new(),
             herdr_section_collapsed: false,
@@ -558,6 +582,28 @@ impl WorkspaceHost {
             .current_group_mut()
             .expect("active workspace group")
             .layout
+    }
+
+    fn focus_pane_in_owner(&mut self, pane: PaneId) -> bool {
+        let Some(group_index) = self.find_pane_group(pane) else {
+            return false;
+        };
+        self.active_workspace = group_index;
+        self.workspaces[group_index].layout.focus_pane(pane).is_ok()
+    }
+
+    fn prune_stale_layout_bounds(&self) {
+        let mut live_panes = HashSet::new();
+        let mut live_splits = HashSet::new();
+        for group in &self.workspaces {
+            collect_layout_ids(group.layout.root(), &mut live_panes, &mut live_splits);
+        }
+        if let Ok(mut map) = self.pane_bounds.lock() {
+            map.retain(|id, _| live_panes.contains(id));
+        }
+        if let Ok(mut map) = self.split_bounds.lock() {
+            map.retain(|id, _| live_splits.contains(id));
+        }
     }
 
     fn active(&self) -> Option<TabId> {
@@ -999,8 +1045,7 @@ impl AppView {
                 if this
                     .update(cx, |this, cx| {
                         let target_tab = parse_hook_tab_id(&payload.tab_id)
-                            .filter(|id| this.workspace.tabs.contains_key(id))
-                            .or_else(|| this.workspace.active());
+                            .filter(|id| this.workspace.tabs.contains_key(id));
                         if let Some(tab_id) = target_tab {
                             if let Some(entry) = this.workspace.tabs.get(&tab_id) {
                                 entry.view.update(cx, |view, cx| {
@@ -1051,9 +1096,12 @@ impl AppView {
 
     pub fn shutdown_terminals(&mut self, cx: &mut Context<Self>) {
         self.save_workspace_session(cx);
+        if let Some(cancel) = self.update_cancel.take() {
+            cancel.store(true, std::sync::atomic::Ordering::Release);
+        }
         self.workspace.hook_server = None;
         for entry in self.workspace.tabs.values() {
-            entry.view.update(cx, |view, _| view.shutdown());
+            entry.view.update(cx, |view, cx| view.shutdown(cx));
         }
         self.workspace.tabs.clear();
         self.workspace.pending_restore_tabs.clear();
@@ -1119,6 +1167,36 @@ impl AppView {
             || snapshot.tab_count() == 0
         {
             return;
+        }
+        if self.workspace.herdr_refreshing {
+            self.workspace.pending_restore = true;
+            return;
+        }
+        self.workspace.pending_restore = false;
+        if !self.workspace.herdr_snapshot_ready {
+            let bin = self.workspace.herdr_bin.clone();
+            if let Some(bin) = bin {
+                self.workspace.herdr_refreshing = true;
+                self.workspace.pending_restore = true;
+                let worker_bin = bin.clone();
+                let worker = cx.background_executor().spawn(async move {
+                    herdr_bridge::refresh_herdr_snapshot(Some(&worker_bin))
+                });
+                cx.spawn(async move |this, cx| {
+                    let (server, terminals) = worker.await;
+                    let _ = this.update(cx, |this, cx| {
+                        this.workspace.herdr_refreshing = false;
+                        this.workspace.herdr_snapshot_ready = true;
+                        this.workspace.herdr_server = server;
+                        this.workspace.herdr_terminals = terminals;
+                        if std::mem::take(&mut this.workspace.pending_restore) {
+                            this.restore_saved_workspace(cx);
+                        }
+                    });
+                })
+                .detach();
+                return;
+            }
         }
         let launches = self.workspace.restore_session_layouts(&snapshot);
         self.sidebar_hidden = snapshot.sidebar_hidden;
@@ -1186,13 +1264,6 @@ impl AppView {
             let (server, terminals) = worker.await;
             let _ = this.update(cx, |this, cx| {
                 this.workspace.herdr_server = server;
-                let terminals = if terminals.is_empty()
-                    && !this.workspace.herdr_terminals.is_empty()
-                {
-                    this.workspace.herdr_terminals.clone()
-                } else {
-                    terminals
-                };
                 this.workspace.herdr_terminals = terminals.clone();
                 let live_by_address: HashMap<String, HerdrTerminalInfo> = terminals
                     .into_iter()
@@ -1411,7 +1482,12 @@ impl AppView {
     }
 
     fn project_terminal_request(&self, project: &Project) -> Result<OpenEmbeddedTerminal, String> {
-        let tab = crate::state::external_tab(project, &self.state.groups, &self.state.settings)?;
+        let tab = crate::state::external_tab_with_projects(
+            project,
+            &self.state.groups,
+            &self.state.projects,
+            &self.state.settings,
+        )?;
         let mut spec = build_shell_launch(
             &tab.shell,
             tab.cwd.as_deref(),
@@ -1719,6 +1795,9 @@ impl AppView {
     }
 
     pub fn sync_running(&mut self, cx: &Context<Self>) {
+        self.workspace
+            .external_ids
+            .retain(|id| self.state.project(id).is_some());
         self.state.open_ids = self.workspace.external_ids.clone();
         for entry in self.workspace.tabs.values() {
             let terminal = entry.view.read(cx);
@@ -1835,6 +1914,10 @@ impl AppView {
     }
 
     pub fn init_herdr(&mut self, cx: &mut Context<Self>) {
+        if self.workspace.herdr_refreshing {
+            return;
+        }
+        self.workspace.herdr_refreshing = true;
         let worker = cx.background_executor().spawn(async {
             let bin = herdr_bridge::find_herdr_core();
             let (server, terminals) = herdr_bridge::refresh_herdr_snapshot(bin.as_deref());
@@ -1844,9 +1927,17 @@ impl AppView {
             let (bin, server, terminals) = worker.await;
             let _ = this.update(cx, |this, cx| {
                 this.workspace.herdr_bin = bin;
+                this.workspace.herdr_refreshing = false;
+                this.workspace.herdr_snapshot_ready = true;
                 this.workspace.herdr_server = server;
                 this.workspace.herdr_terminals = terminals;
                 this.sync_herdr_tab_statuses(cx);
+                this.sync_running(cx);
+                if std::mem::take(&mut this.workspace.pending_restore)
+                    && this.workspace.workspaces.is_empty()
+                {
+                    this.restore_saved_workspace(cx);
+                }
                 cx.notify();
             });
         })
@@ -1854,22 +1945,37 @@ impl AppView {
     }
 
     pub fn refresh_herdr(&mut self, cx: &mut Context<Self>) {
+        if self.workspace.herdr_refreshing {
+            return;
+        }
         let bin = self.workspace.herdr_bin.clone();
         if bin.is_none() {
             return;
         }
+        self.workspace.herdr_refreshing = true;
         let worker = cx
             .background_executor()
             .spawn(async move { herdr_bridge::refresh_herdr_snapshot(bin.as_deref()) });
         cx.spawn(async move |this, cx| {
             let (server, terminals) = worker.await;
             let _ = this.update(cx, |this, cx| {
+                let external_ids_before = this.workspace.external_ids.len();
                 let changed = this.workspace.herdr_server != server
                     || this.workspace.herdr_terminals != terminals;
+                this.workspace.herdr_refreshing = false;
+                this.workspace.herdr_snapshot_ready = true;
                 this.workspace.herdr_server = server;
                 this.workspace.herdr_terminals = terminals;
                 let status_changed = this.sync_herdr_tab_statuses(cx);
-                if changed || status_changed {
+                this.sync_running(cx);
+                let external_ids_changed =
+                    this.workspace.external_ids.len() != external_ids_before;
+                if std::mem::take(&mut this.workspace.pending_restore)
+                    && this.workspace.workspaces.is_empty()
+                {
+                    this.restore_saved_workspace(cx);
+                }
+                if changed || status_changed || external_ids_changed {
                     cx.notify();
                 }
             });
@@ -1921,7 +2027,10 @@ impl AppView {
             .values()
             .filter_map(|entry| {
                 let addr = entry.view.read(cx).request.herdr_address.clone()?;
-                let (status, agent) = by_addr.get(addr.as_str()).copied()?;
+                let (status, agent) = by_addr
+                    .get(addr.as_str())
+                    .copied()
+                    .unwrap_or((AgentStatus::Idle, ""));
                 Some((entry.view.clone(), status, agent.to_owned()))
             })
             .collect();
@@ -1996,9 +2105,6 @@ impl AppView {
             self.fail_restored_tab(tab, "目标分屏已关闭".into(), cx);
             return;
         };
-        if let Some(server) = &self.workspace.hook_server {
-            server.inject_env(tab, &mut request.spec.env);
-        }
         let group = &mut self.workspace.workspaces[group_index];
         if group.layout.root().find_tab(tab).is_none() {
             let _ = group.layout.open_tab_in_pane(pane, tab);
@@ -2048,7 +2154,11 @@ impl AppView {
             let result = worker.await;
             let _ = this.update(cx, |this, cx| {
                 if !this.workspace.pending_restore_tabs.contains_key(&tab) {
-                    this.refresh_herdr(cx);
+                    if let Ok(address) = result {
+                        this.cleanup_orphan_herdr_address(&bin, address, cx);
+                    } else {
+                        this.refresh_herdr(cx);
+                    }
                     return;
                 }
                 match result {
@@ -2058,7 +2168,7 @@ impl AppView {
                         });
                         let Some(target_pane) = target_pane else {
                             this.fail_restored_tab(tab, "目标分屏已关闭".into(), cx);
-                            this.refresh_herdr(cx);
+                            this.cleanup_orphan_herdr_address(&bin, address, cx);
                             return;
                         };
                         request.spec = herdr_bridge::build_attach_spec(&bin, &address, cwd);
@@ -2073,6 +2183,23 @@ impl AppView {
                     Err(error) => this.fail_restored_tab(tab, error, cx),
                 }
             });
+        })
+        .detach();
+    }
+
+    fn cleanup_orphan_herdr_address(
+        &mut self,
+        bin: &Path,
+        address: String,
+        cx: &mut Context<Self>,
+    ) {
+        let bin = bin.to_path_buf();
+        let worker = cx
+            .background_executor()
+            .spawn(async move { herdr_bridge::kill_herdr_terminal(&bin, &address) });
+        cx.spawn(async move |this, cx| {
+            let _ = worker.await;
+            let _ = this.update(cx, |this, cx| this.refresh_herdr(cx));
         })
         .detach();
     }
@@ -2408,7 +2535,7 @@ impl AppView {
         let position = self.workspace.herdr_group_menu?;
         let mode = HerdrGroupMode::from_setting(&self.state.settings.herdr_group_mode);
         let t = self.t();
-        let teal: Hsla = rgb(0x14b8a6).into();
+        let teal = t.teal;
         let mut entries = div()
             .id("herdr-group-mode-menu")
             .w(px(164.))
@@ -2544,7 +2671,7 @@ impl AppView {
     fn release_terminal_tab(&mut self, tab: TabId, cx: &mut Context<Self>) {
         self.workspace.pending_restore_tabs.remove(&tab);
         if let Some(entry) = self.workspace.tabs.remove(&tab) {
-            entry.view.update(cx, |view, _| view.shutdown());
+            entry.view.update(cx, |view, cx| view.shutdown(cx));
         }
         if self.workspace.subagent_drawer_tab == Some(tab) {
             self.workspace.subagent_drawer_tab = None;
@@ -2567,6 +2694,7 @@ impl AppView {
         self.workspace.pane_menu = None;
         self.workspace.tab_drop = None;
         self.workspace.dragging = None;
+        self.workspace.prune_stale_layout_bounds();
         self.sync_active_tab_flags(cx);
         self.sync_running(cx);
         self.restore_terminal_focus(cx);
@@ -2610,7 +2738,7 @@ impl AppView {
         else {
             return;
         };
-        entry.view.update(cx, |view, _| view.shutdown());
+        entry.view.update(cx, |view, cx| view.shutdown(cx));
         self.open_embedded_with_id_in_pane(tab, request, pane, true, cx);
     }
 
@@ -2627,7 +2755,7 @@ impl AppView {
         }
     }
 
-    fn toggle_broadcast_input(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn toggle_broadcast_input(&mut self, cx: &mut Context<Self>) {
         let Some(group) = self.workspace.current_group_mut() else {
             return;
         };
@@ -2778,6 +2906,14 @@ impl AppView {
             self.workspace.workspaces[group_index].maximized = None;
         }
         self.sync_active_tab_flags(cx);
+        if self.workspace.find_open
+            && let Some(input) = self.workspace.find_input.clone()
+        {
+            let query = input.read(cx).value().to_string();
+            if !query.is_empty() {
+                self.apply_terminal_find(&query, cx);
+            }
+        }
         if let Some(entry) = self.workspace.tabs.get(&tab) {
             window.focus(&entry.view.read(cx).focus);
             let id = &entry.view.read(cx).request.project_id;
@@ -2825,6 +2961,14 @@ impl AppView {
         self.workspace.dragging = None;
         let tab = self.workspace.active();
         self.sync_active_tab_flags(cx);
+        if self.workspace.find_open
+            && let Some(input) = self.workspace.find_input.clone()
+        {
+            let query = input.read(cx).value().to_string();
+            if !query.is_empty() {
+                self.apply_terminal_find(&query, cx);
+            }
+        }
         if let Some(tab) = tab
             && let Some(entry) = self.workspace.tabs.get(&tab)
         {
@@ -2866,7 +3010,7 @@ impl AppView {
         self.set_right_drawer(next, cx);
     }
 
-    fn sync_file_explorer_root(&mut self, cx: &Context<Self>) {
+    pub(crate) fn sync_file_explorer_root(&mut self, cx: &mut Context<Self>) {
         let (cwd, linked_roots) = self
             .workspace
             .active()
@@ -2887,12 +3031,14 @@ impl AppView {
                 (req.spec.cwd.clone(), linked)
             })
             .unwrap_or((None, Vec::new()));
-        self.workspace.file_explorer.set_linked_roots(linked_roots);
-        if self.workspace.file_explorer.root() == cwd.as_deref() {
-            return;
+        let roots_changed = self.workspace.file_explorer.set_linked_roots(linked_roots);
+        let root_changed = self.workspace.file_explorer.set_root(cwd);
+        if root_changed {
+            self.workspace.file_tree_scroll = gpui::ScrollHandle::new();
         }
-        self.workspace.file_explorer.set_root(cwd);
-        self.workspace.file_tree_scroll = gpui::ScrollHandle::new();
+        if roots_changed || root_changed {
+            self.request_file_explorer_scan(cx);
+        }
         // Pasted session images remain useful while chatting in another project.
         let clipboard_dir = self.state.paths.clipboard_dir();
         if !self
@@ -2903,6 +3049,20 @@ impl AppView {
         {
             self.workspace.inline_preview = None;
         }
+    }
+
+    fn request_file_explorer_scan(&mut self, cx: &mut Context<Self>) {
+        let scan = self.workspace.file_explorer.refresh();
+        let worker = cx.background_executor().spawn(async move { scan.run() });
+        cx.spawn(async move |this, cx| {
+            let (generation, entries, last_error) = worker.await;
+            let _ = this.update(cx, |this, cx| {
+                if this.workspace.file_explorer.apply_scan_result(generation, entries, last_error) {
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
     }
 
     pub(crate) fn set_right_drawer(&mut self, next: Option<RightDrawerTab>, cx: &mut Context<Self>) {
@@ -3161,7 +3321,7 @@ impl AppView {
         );
     }
 
-    fn split_terminal(&mut self, axis: SplitAxis, cx: &mut Context<Self>) {
+    pub(crate) fn split_terminal(&mut self, axis: SplitAxis, cx: &mut Context<Self>) {
         if self.workspace.active().is_none() {
             self.new_terminal(cx);
             if self.workspace.active().is_none() {
@@ -3350,17 +3510,20 @@ impl AppView {
             self.split_terminal(SplitAxis::Vertical, cx);
         }
     }
+    pub(crate) fn toggle_sidebar(&mut self, cx: &mut Context<Self>) {
+        self.sidebar_hidden = !self.sidebar_hidden;
+        if !self.workspace.tabs.is_empty() {
+            self.save_workspace_session(cx);
+        }
+        cx.notify();
+    }
     pub fn workspace_sidebar_action(
         &mut self,
         _: &ToggleSidebar,
         _: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.sidebar_hidden = !self.sidebar_hidden;
-        if !self.workspace.tabs.is_empty() {
-            self.save_workspace_session(cx);
-        }
-        cx.notify();
+        self.toggle_sidebar(cx);
     }
     pub fn workspace_zoom_in(&mut self, _: &ZoomIn, _: &mut Window, cx: &mut Context<Self>) {
         if self.modal.is_none() {
@@ -3574,7 +3737,7 @@ impl AppView {
                         .rounded(px(7.))
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.workspace.pane_menu = None;
-                            let _ = this.workspace.layout_mut().focus_pane(pane);
+                            this.workspace.focus_pane_in_owner(pane);
                             let current_maximized = this.workspace.maximized();
                             this.workspace
                                 .set_maximized(if current_maximized == Some(pane) {
@@ -3606,24 +3769,28 @@ impl AppView {
                             .border_1()
                             .border_color(t.accent.opacity(0.35))
                     })
-                    .on_click(cx.listener(
-                        move |this, event: &gpui::ClickEvent, _, cx| {
-                            let _ = this.workspace.layout_mut().focus_pane(pane);
-                            if this.workspace.pane_menu.is_some_and(|m| m.pane == pane) {
-                                this.workspace.pane_menu = None;
-                            } else {
-                                let pos = event.position();
-                                this.workspace.pane_menu = Some(PaneMenu {
-                                    pane,
-                                    position: point(
-                                        (pos.x - px(244.)).max(px(10.)),
-                                        pos.y + px(18.),
-                                    ),
-                                });
-                            }
-                            cx.notify();
-                        },
-                    )),
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(
+                            move |this, event: &gpui::MouseDownEvent, _, cx| {
+                                cx.stop_propagation();
+                                this.workspace.focus_pane_in_owner(pane);
+                                if this.workspace.pane_menu.is_some_and(|m| m.pane == pane) {
+                                    this.workspace.pane_menu = None;
+                                } else {
+                                    let pos = event.position;
+                                    this.workspace.pane_menu = Some(PaneMenu {
+                                        pane,
+                                        position: point(
+                                            (pos.x - px(244.)).max(px(10.)),
+                                            pos.y + px(18.),
+                                        ),
+                                    });
+                                }
+                                cx.notify();
+                            },
+                        ),
+                    ),
                 );
                 if let Some((tab, _, _, _, _, herdr_address)) = &active_pane_details {
                     let close_tab_id = *tab;
@@ -3666,6 +3833,23 @@ impl AppView {
                 let content = active_tab
                     .and_then(|tab| self.workspace.tabs.get(&tab))
                     .map(|entry| entry.view.clone());
+                let pending_restore = if content.is_none() {
+                    active_tab
+                        .and_then(|tab| self.workspace.pending_restore_tabs.get(&tab))
+                        .map(|saved| {
+                            let title = display_tab_title(
+                                saved
+                                    .project_id
+                                    .as_deref()
+                                    .and_then(|id| self.state.project(id))
+                                    .map(|project| project.name.as_str()),
+                                &saved.title,
+                            );
+                            (title, saved.herdr_address.clone())
+                        })
+                } else {
+                    None
+                };
                 if let Some(view) = &content {
                     let family = settings.terminal_font_family.clone();
                     let size = (settings.terminal_font_size + self.workspace.zoom).clamp(8., 40.);
@@ -3815,7 +3999,7 @@ impl AppView {
                                                 .child(details.1.clone()),
                                         )
                                         .when_some(details.5.clone(), |header, address| {
-                                            let teal: Hsla = rgb(0x14b8a6).into();
+                                            let teal = t.teal;
                                             header.child(
                                                 div()
                                                     .h(px(15.))
@@ -3835,12 +4019,13 @@ impl AppView {
                                         })
                                 })
                                 .when(broadcast_input, |header| {
-                                    let amber: Hsla = rgb(0xf59e0b).into();
+                                    let amber = t.amber;
+                                    let compact_pill = width < 340.;
                                     header.child(
                                         div()
                                             .id(("pane-broadcast-input", pane.0))
                                             .h(px(17.))
-                                            .px(px(5.))
+                                            .px(px(if compact_pill { 4. } else { 5. }))
                                             .rounded(px(5.))
                                             .bg(amber.opacity(0.15))
                                             .border_1()
@@ -3854,6 +4039,10 @@ impl AppView {
                                             .text_color(amber)
                                             .cursor_pointer()
                                             .hover(|style| style.bg(amber.opacity(0.26)))
+                                            .tooltip(move |_, cx| {
+                                                cx.new(|_| crate::ui::components::Tip("关闭同步输入", t))
+                                                    .into()
+                                            })
                                             .on_mouse_down(
                                                 MouseButton::Left,
                                                 cx.listener(|_, _, _, cx| cx.stop_propagation()),
@@ -3863,7 +4052,9 @@ impl AppView {
                                                 this.toggle_broadcast_input(cx);
                                             }))
                                             .child(icon(Icon::Keyboard, 11., amber))
-                                            .child(crate::i18n::tr("同步输入")),
+                                            .when(!compact_pill, |pill| {
+                                                pill.child(crate::i18n::tr("同步输入"))
+                                            }),
                                     )
                                 })
                                 .child(tools),
@@ -3907,6 +4098,48 @@ impl AppView {
                             )
                             .when_some(content, |s, view| {
                                 s.child(div().relative().size_full().child(view))
+                            })
+                            .when_some(pending_restore, |s, (title, herdr_addr)| {
+                                s.child(
+                                    div()
+                                        .relative()
+                                        .size_full()
+                                        .flex()
+                                        .flex_col()
+                                        .items_center()
+                                        .justify_center()
+                                        .gap(px(8.))
+                                        .child(icon(
+                                            if herdr_addr.is_some() {
+                                                Icon::Link
+                                            } else {
+                                                Icon::Terminal
+                                            },
+                                            20.,
+                                            t.teal,
+                                        ))
+                                        .child(
+                                            div()
+                                                .text_size(px(12.5))
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(t.text_secondary)
+                                                .child(crate::i18n::tr(if herdr_addr.is_some() {
+                                                    "正在连接 Herdr Core…"
+                                                } else {
+                                                    "正在恢复会话…"
+                                                })),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_size(px(10.5))
+                                                .font_family("Cascadia Mono")
+                                                .text_color(t.muted)
+                                                .child(match herdr_addr {
+                                                    Some(addr) => format!("{title} · {addr}"),
+                                                    None => title,
+                                                }),
+                                        ),
+                                )
                             })
                             .on_drag_move::<WorkspaceGroupDrag>(cx.listener(
                                 move |this,
@@ -4208,7 +4441,7 @@ impl AppView {
                         .justify_start()
                         .text_color(t.text_secondary)
                         .child(icon(mark, 13., t.muted))
-                        .child(label)
+                        .child(crate::i18n::tr(label))
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.workspace.tab_menu = None;
                             this.split_existing_tab(menu.tab, menu.pane, edge, cx);
@@ -4278,7 +4511,7 @@ impl AppView {
                     .child(icon(mark, 13., if danger {
                         t.danger
                     } else if id == "tab-reset-terminal" {
-                        rgb(0x22d3ee).into()
+                        t.info
                     } else {
                         t.muted
                     }))
@@ -4343,7 +4576,7 @@ impl AppView {
             })
             .unwrap_or((false, None));
         let has_herdr_bin = self.workspace.herdr_bin.is_some();
-        let teal: Hsla = rgb(0x14b8a6).into();
+        let teal = t.teal;
 
         let is_focused_pane = layout.focused_pane() == pane;
         let timeline_exposed_on_header = !multi_pane || is_focused_pane;
@@ -4480,7 +4713,7 @@ impl AppView {
                 menu_row(
                     "pane-menu-reset-terminal",
                     Icon::RotateCw,
-                    rgb(0x22d3ee).into(),
+                    t.info,
                     "重置终端状态",
                     None,
                     false,
@@ -4516,12 +4749,12 @@ impl AppView {
                 } else {
                     "向右分屏"
                 },
-                Some("Ctrl+\\"),
+                Some("Ctrl+Shift+D"),
                 false,
             )
             .on_click(cx.listener(move |this, _, _, cx| {
                 this.workspace.pane_menu = None;
-                let _ = this.workspace.layout_mut().focus_pane(pane);
+                this.workspace.focus_pane_in_owner(pane);
                 this.split_terminal(SplitAxis::Horizontal, cx);
             })),
         );
@@ -4541,7 +4774,7 @@ impl AppView {
             )
             .on_click(cx.listener(move |this, _, _, cx| {
                 this.workspace.pane_menu = None;
-                let _ = this.workspace.layout_mut().focus_pane(pane);
+                this.workspace.focus_pane_in_owner(pane);
                 this.split_terminal(SplitAxis::Vertical, cx);
             })),
         );
@@ -4558,7 +4791,7 @@ impl AppView {
                 )
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.workspace.pane_menu = None;
-                    let _ = this.workspace.layout_mut().focus_pane(pane);
+                    this.workspace.focus_pane_in_owner(pane);
                     this.split_herdr_terminal(SplitAxis::Horizontal, cx);
                 })),
             );
@@ -4570,7 +4803,7 @@ impl AppView {
                     menu_row(
                         "pane-menu-broadcast-input",
                         Icon::Keyboard,
-                        rgb(0xf59e0b).into(),
+                        t.amber,
                         if broadcast_input {
                             "关闭同步输入"
                         } else {
@@ -4629,7 +4862,7 @@ impl AppView {
             )
             .on_click(cx.listener(move |this, _, window, cx| {
                 this.workspace.pane_menu = None;
-                let _ = this.workspace.layout_mut().focus_pane(pane);
+                this.workspace.focus_pane_in_owner(pane);
                 this.open_terminal_find(window, cx);
             })),
         );
@@ -4649,7 +4882,7 @@ impl AppView {
                 )
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.workspace.pane_menu = None;
-                    let _ = this.workspace.layout_mut().focus_pane(pane);
+                    this.workspace.focus_pane_in_owner(pane);
                     this.toggle_timeline_drawer(cx);
                 })),
             );
@@ -4668,7 +4901,7 @@ impl AppView {
                 )
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.workspace.pane_menu = None;
-                    let _ = this.workspace.layout_mut().focus_pane(pane);
+                    this.workspace.focus_pane_in_owner(pane);
                     this.toggle_files_drawer(cx);
                 })),
             );
@@ -4684,7 +4917,7 @@ impl AppView {
             )
             .on_click(cx.listener(move |this, _, _, cx| {
                 this.workspace.pane_menu = None;
-                let _ = this.workspace.layout_mut().focus_pane(pane);
+                this.workspace.focus_pane_in_owner(pane);
                 if let Some(tab) = this.workspace.active() {
                     this.external_terminal(tab, cx);
                 }
@@ -4732,9 +4965,9 @@ impl AppView {
         let tab_title = display_tab_title(custom_name, &view.request.title);
         let subagents: Vec<SubagentEntry> = view.agent.subagents.clone();
         let active_count = view.agent.active_subagents();
-        let status_label = view.agent.status.label();
+        let status_label = crate::i18n::tr(view.agent.status.label());
         let status_detail = view.agent.status_detail.clone();
-        let purple: Hsla = rgb(0xa78bfa).into();
+        let purple = t.violet;
 
         Some(
             div()
@@ -4778,7 +5011,10 @@ impl AppView {
                                         .text_size(px(12.))
                                         .font_weight(FontWeight::SEMIBOLD)
                                         .text_color(t.text)
-                                        .child(format!("{tab_title} · 智能体运行态")),
+                                        .child(format!(
+                                            "{tab_title} · {}",
+                                            crate::i18n::tr("智能体运行态")
+                                        )),
                                 ),
                         )
                         .child(
@@ -4806,8 +5042,14 @@ impl AppView {
                                 .text_size(px(11.))
                                 .text_color(t.muted)
                                 .child(match status_detail {
-                                    Some(detail) => format!("当前状态：{status_label} · {detail}"),
-                                    None => format!("当前状态：{status_label}"),
+                                    Some(detail) => format!(
+                                        "{}{status_label} · {detail}",
+                                        crate::i18n::tr("当前状态：")
+                                    ),
+                                    None => format!(
+                                        "{}{status_label}",
+                                        crate::i18n::tr("当前状态：")
+                                    ),
                                 }),
                         )
                         .when(subagents.is_empty(), |s| {
@@ -4817,9 +5059,14 @@ impl AppView {
                                     .text_size(px(11.))
                                     .text_color(t.muted)
                                     .child(if active_count > 0 {
-                                        format!("检测到 {active_count} 个子代理正在后台运行")
+                                        match crate::i18n::current_locale() {
+                                            crate::i18n::Locale::En => format!("{active_count} subagents running in background"),
+                                            crate::i18n::Locale::ZhTw => format!("偵測到 {active_count} 個子代理正在背景執行"),
+                                            crate::i18n::Locale::Ja => format!("{active_count} 件のサブエージェントが実行中"),
+                                            crate::i18n::Locale::ZhCn => format!("检测到 {active_count} 个子代理正在后台运行"),
+                                        }
                                     } else {
-                                        "当前暂无活跃子代理".into()
+                                        crate::i18n::tr("当前暂无活跃子代理").into()
                                     }),
                             )
                         })
@@ -4874,7 +5121,11 @@ impl AppView {
                                         .bg(color.opacity(0.14))
                                         .text_size(px(9.5))
                                         .text_color(color)
-                                        .child(if sub.active { "运行中" } else { "已完成" }),
+                                        .child(crate::i18n::tr(if sub.active {
+                                            "运行中"
+                                        } else {
+                                            "已完成"
+                                        })),
                                 )
                         })),
                 )
@@ -4898,9 +5149,9 @@ impl AppView {
         } else {
             t.surface
         };
-        let sky: Hsla = rgb(0x38bdf8).into();
-        let violet: Hsla = rgb(0xa78bfa).into();
-        let teal: Hsla = rgb(0x2dd4bf).into();
+        let sky = t.info;
+        let violet = t.violet;
+        let teal = t.teal;
 
         let tab_switcher = div()
             .h(px(28.))
@@ -4940,39 +5191,6 @@ impl AppView {
             .items_center()
             .gap(px(3.))
             .flex_shrink_0()
-            .when(has_project, |actions| {
-                let pid = active_project_id.clone();
-                actions.child(
-                    icon_button("manage-linked-dirs", Icon::Link, "管理关联文件夹", t)
-                        .w(px(22.))
-                        .h(px(22.))
-                        .rounded(px(6.))
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.open_linked_dirs(&pid, cx);
-                        })),
-                )
-            })
-            .child(
-                icon_button("refresh-file-tree", Icon::RotateCw, "刷新目录", t)
-                    .w(px(22.))
-                    .h(px(22.))
-                    .rounded(px(6.))
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.workspace.file_explorer.refresh();
-                        cx.notify();
-                    })),
-            )
-            .when_some(root.clone(), |actions, cwd| {
-                actions.child(
-                    icon_button("open-file-tree-explorer", Icon::FolderSearch, "在资源管理器打开", t)
-                        .w(px(22.))
-                        .h(px(22.))
-                        .rounded(px(6.))
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.open_explorer(cwd.clone(), cx);
-                        })),
-                )
-            })
             .child(
                 icon_button("close-file-drawer", Icon::X, "收起工作区面板", t)
                     .w(px(22.))
@@ -4980,6 +5198,47 @@ impl AppView {
                     .rounded(px(6.))
                     .on_click(cx.listener(|this, _, _, cx| this.set_right_drawer(None, cx))),
             );
+
+        let cwd_toolbar_actions = div()
+            .flex()
+            .items_center()
+            .gap(px(2.))
+            .flex_shrink_0()
+            .when(has_project, |actions| {
+                let pid = active_project_id.clone();
+                actions.child(
+                    icon_button("manage-linked-dirs", Icon::Link, "管理关联文件夹", t)
+                        .w(px(21.))
+                        .h(px(21.))
+                        .rounded(px(5.))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.open_linked_dirs(&pid, cx);
+                        })),
+                )
+            })
+            .child(
+                icon_button("refresh-file-tree", Icon::RotateCw, "刷新目录", t)
+                    .w(px(21.))
+                    .h(px(21.))
+                    .rounded(px(5.))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        cx.stop_propagation();
+                        this.request_file_explorer_scan(cx);
+                    })),
+            )
+            .when_some(root.clone(), |actions, cwd| {
+                actions.child(
+                    icon_button("open-file-tree-explorer", Icon::FolderSearch, "在资源管理器打开", t)
+                        .w(px(21.))
+                        .h(px(21.))
+                        .rounded(px(5.))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.open_explorer(cwd.clone(), cx);
+                        })),
+                )
+            });
 
         let mut sections = div()
             .flex_1()
@@ -5134,8 +5393,7 @@ impl AppView {
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     cx.stop_propagation();
                                     if is_image {
-                                        let result = clipboard_media::copy_image_file_to_clipboard(&copy_path);
-                                        this.message(result.map(|()| "已复制图片到剪贴板".into()), cx);
+                                        this.copy_image_file_async(copy_path.clone(), cx);
                                     } else {
                                         cx.write_to_clipboard(gpui::ClipboardItem::new_string(copy_path.to_string_lossy().into_owned()));
                                         this.message(Ok("已复制路径".into()), cx);
@@ -5228,40 +5486,53 @@ impl AppView {
         let root_copy = root.clone();
         sections = sections.child(
             div()
-                .id("file-drawer-cwd-bar")
-                .h(px(28.))
+                .h(px(30.))
                 .flex_shrink_0()
-                .px(px(10.))
+                .px(px(8.))
                 .bg(t.pane_header.opacity(0.45))
                 .border_b_1()
                 .border_color(t.border_subtle)
                 .flex()
                 .items_center()
+                .justify_between()
                 .gap(px(5.))
-                .cursor_pointer()
-                .hover(|s| s.bg(t.surface_hover.opacity(0.6)))
-                .text_size(px(10.5))
-                .text_color(t.muted)
-                .child(icon(Icon::Folder, 11.5, default_folder_color(t.is_dark)))
                 .child(
                     div()
+                        .id("file-drawer-cwd-bar")
                         .flex_1()
                         .min_w_0()
-                        .overflow_hidden()
-                        .whitespace_nowrap()
-                        .child(root.as_ref().map_or_else(
-                            || crate::i18n::tr("当前目录未设置").to_owned(),
-                            |path| shorten_display_path(path),
-                        )),
+                        .h(px(22.))
+                        .px(px(4.))
+                        .rounded(px(5.))
+                        .flex()
+                        .items_center()
+                        .gap(px(5.))
+                        .cursor_pointer()
+                        .hover(|s| s.bg(t.surface_hover.opacity(0.6)))
+                        .text_size(px(10.5))
+                        .text_color(t.muted)
+                        .child(icon(Icon::Folder, 11.5, default_folder_color(t.is_dark)))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .overflow_hidden()
+                                .whitespace_nowrap()
+                                .child(root.as_ref().map_or_else(
+                                    || crate::i18n::tr("当前目录未设置").to_owned(),
+                                    |path| shorten_display_path(path),
+                                )),
+                        )
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            if let Some(cwd) = &root_copy {
+                                cx.write_to_clipboard(gpui::ClipboardItem::new_string(
+                                    cwd.to_string_lossy().into_owned(),
+                                ));
+                                this.message(Ok("已复制当前目录路径".into()), cx);
+                            }
+                        })),
                 )
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    if let Some(cwd) = &root_copy {
-                        cx.write_to_clipboard(gpui::ClipboardItem::new_string(
-                            cwd.to_string_lossy().into_owned(),
-                        ));
-                        this.message(Ok("已复制当前目录路径".into()), cx);
-                    }
-                })),
+                .child(cwd_toolbar_actions),
         );
 
         let tree_rows = entries.iter().enumerate().map(|(index, entry)| {
@@ -5289,21 +5560,6 @@ impl AppView {
                 ExplorerFileKind::Code => Icon::FileCode,
                 ExplorerFileKind::Text | ExplorerFileKind::Binary => Icon::File,
             };
-            let preview_gallery = entries
-                .iter()
-                .filter(|sibling| {
-                    !sibling.is_dir
-                        && sibling.path.parent() == path.parent()
-                        && matches!(
-                            sibling.kind,
-                            ExplorerFileKind::Markdown
-                                | ExplorerFileKind::Image
-                                | ExplorerFileKind::Code
-                                | ExplorerFileKind::Text
-                        )
-                })
-                .map(|sibling| (None, sibling.path.clone()))
-                .collect::<Vec<_>>();
             let row_group = format!("file-row-group-{index}");
             div()
                 .id(("file-row", index))
@@ -5320,10 +5576,38 @@ impl AppView {
                 .hover(|style| style.bg(t.surface_hover).opacity(1.))
                 .on_click(cx.listener(move |this, _, _, cx| {
                     if is_dir {
-                        this.workspace.file_explorer.toggle_dir(&path);
-                        cx.notify();
+                        let scan = this.workspace.file_explorer.toggle_dir(&path);
+                        let worker = cx.background_executor().spawn(async move { scan.run() });
+                        cx.spawn(async move |this, cx| {
+                            let (generation, entries, last_error) = worker.await;
+                            let _ = this.update(cx, |this, cx| {
+                                if this.workspace.file_explorer.apply_scan_result(generation, entries, last_error) {
+                                    cx.notify();
+                                }
+                            });
+                        })
+                        .detach();
                     } else {
-                        this.open_inline_file_preview(path.clone(), None, preview_gallery.clone(), cx);
+                        let parent = path.parent();
+                        let preview_gallery = this
+                            .workspace
+                            .file_explorer
+                            .entries()
+                            .iter()
+                            .filter(|sibling| {
+                                !sibling.is_dir
+                                    && sibling.path.parent() == parent
+                                    && matches!(
+                                        sibling.kind,
+                                        ExplorerFileKind::Markdown
+                                            | ExplorerFileKind::Image
+                                            | ExplorerFileKind::Code
+                                            | ExplorerFileKind::Text
+                                    )
+                            })
+                            .map(|sibling| (None, sibling.path.clone()))
+                            .collect::<Vec<_>>();
+                        this.open_inline_file_preview(path.clone(), None, preview_gallery, cx);
                     }
                 }))
                 .child(if is_dir {
@@ -5397,11 +5681,7 @@ impl AppView {
                                 .child("@")
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     cx.stop_propagation();
-                                    this.insert_path_into_active_terminal(
-                                        &insert_path,
-                                        kind == ExplorerFileKind::Image,
-                                        cx,
-                                    );
+                                    this.insert_path_into_active_terminal(&insert_path, true, cx);
                                 })),
                         )
                         .when(!is_dir, |right| {
@@ -5530,7 +5810,7 @@ impl AppView {
             (Some(TimelineKind::Subagent), "子代理"),
         ];
 
-        let sky: Hsla = rgb(0x38bdf8).into();
+        let sky = t.info;
         let history_for_tab = match &self.workspace.history_timeline {
             HistoryTimelineState::Loading { tab } if *tab == active_tab => Some((true, None, None)),
             HistoryTimelineState::Loaded {
@@ -5628,55 +5908,6 @@ impl AppView {
                                 .gap(px(5.))
                                 .flex_shrink_0()
                                 .child(
-                                    div()
-                                        .id("timeline-load-history")
-                                        .h(px(23.))
-                                        .px(px(8.))
-                                        .rounded_full()
-                                        .bg(if history_loaded.is_some() {
-                                            sky.opacity(if t.is_dark { 0.16 } else { 0.12 })
-                                        } else {
-                                            t.surface
-                                        })
-                                        .border_1()
-                                        .border_color(if history_loaded.is_some() {
-                                            sky.opacity(0.38)
-                                        } else {
-                                            t.border_strong.opacity(0.75)
-                                        })
-                                        .flex()
-                                        .items_center()
-                                        .gap(px(4.))
-                                        .cursor_pointer()
-                                        .text_size(px(10.))
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .text_color(if history_loaded.is_some() {
-                                            sky
-                                        } else {
-                                            t.text_secondary
-                                        })
-                                        .hover(|h| h.bg(t.surface_hover).text_color(t.text))
-                                        .child(icon(
-                                            Icon::History,
-                                            11.,
-                                            if history_loaded.is_some() {
-                                                sky
-                                            } else {
-                                                t.muted
-                                            },
-                                        ))
-                                        .child(crate::i18n::tr(if history_loading {
-                                            "读取中…"
-                                        } else if history_loaded.is_some() {
-                                            "刷新历史"
-                                        } else {
-                                            "近期历史"
-                                        }))
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            this.load_active_history_timeline(active_tab, cx);
-                                        })),
-                                )
-                                .child(
                                     icon_button("close-timeline-drawer", Icon::X, "收起工作区面板", t)
                                         .w(px(22.))
                                         .h(px(22.))
@@ -5685,6 +5916,80 @@ impl AppView {
                                             this.toggle_timeline_drawer(cx);
                                         })),
                                 ),
+                        ),
+                )
+                .child(
+                    div()
+                        .h(px(30.))
+                        .flex_shrink_0()
+                        .px(px(10.))
+                        .bg(t.pane_header.opacity(0.45))
+                        .border_b_1()
+                        .border_color(t.border_subtle)
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(6.))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .overflow_hidden()
+                                .whitespace_nowrap()
+                                .text_size(px(10.5))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(t.muted)
+                                .child(tab_title.clone()),
+                        )
+                        .child(
+                            div()
+                                .id("timeline-load-history")
+                                .h(px(22.))
+                                .px(px(8.))
+                                .rounded_full()
+                                .flex_shrink_0()
+                                .bg(if history_loaded.is_some() {
+                                    sky.opacity(if t.is_dark { 0.16 } else { 0.12 })
+                                } else {
+                                    t.surface
+                                })
+                                .border_1()
+                                .border_color(if history_loaded.is_some() {
+                                    sky.opacity(0.38)
+                                } else {
+                                    t.border_strong.opacity(0.75)
+                                })
+                                .flex()
+                                .items_center()
+                                .gap(px(4.))
+                                .cursor_pointer()
+                                .text_size(px(10.))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(if history_loaded.is_some() {
+                                    sky
+                                } else {
+                                    t.text_secondary
+                                })
+                                .hover(|h| h.bg(t.surface_hover).text_color(t.text))
+                                .child(icon(
+                                    Icon::History,
+                                    11.,
+                                    if history_loaded.is_some() {
+                                        sky
+                                    } else {
+                                        t.muted
+                                    },
+                                ))
+                                .child(crate::i18n::tr(if history_loading {
+                                    "读取中…"
+                                } else if history_loaded.is_some() {
+                                    "刷新历史"
+                                } else {
+                                    "近期历史"
+                                }))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.load_active_history_timeline(active_tab, cx);
+                                })),
                         ),
                 )
                 .child(
@@ -5876,7 +6181,7 @@ impl AppView {
                                                                 .text_size(px(10.))
                                                                 .font_weight(FontWeight::SEMIBOLD)
                                                                 .text_color(dot_color)
-                                                                .child(ev.kind.label()),
+                                                                .child(crate::i18n::tr(ev.kind.label())),
                                                         ),
                                                 )
                                                 .child(
@@ -6073,7 +6378,7 @@ impl AppView {
                                         .border_color(t.border_subtle)
                                         .text_size(px(10.5))
                                         .text_color(t.muted)
-                                        .child("匹配到的历史会话尾部暂无用户提问记录"),
+                                        .child(crate::i18n::tr("匹配到的历史会话尾部暂无用户提问记录")),
                                 );
                             } else {
                                 for (idx, item) in result.items.into_iter().enumerate().rev() {
@@ -6275,13 +6580,9 @@ impl AppView {
             return None;
         }
         let active_tab = self.workspace.active();
-        let indigo: Hsla = if t.is_dark {
-            rgb(0x8b7cf6).into()
-        } else {
-            rgb(0x6366f1).into()
-        };
-        let amber: Hsla = rgb(0xf59e0b).into();
-        let teal: Hsla = rgb(0x14b8a6).into();
+        let indigo = t.violet;
+        let amber = t.amber;
+        let teal = t.teal;
 
         struct AgentSessionRow {
             tab: TabId,
@@ -6542,7 +6843,7 @@ impl AppView {
                                                         .rounded_full()
                                                         .bg(status_color),
                                                 )
-                                                .child(status_label),
+                                                .child(crate::i18n::tr(status_label)),
                                         ),
                                 )
                         })),
@@ -6688,7 +6989,7 @@ impl AppView {
                 visible_cli_tools.push(active_cli_tool.clone());
             }
             if titles.is_empty() {
-                titles.push("终端".into());
+                titles.push(crate::i18n::tr("终端").into());
             }
             let title = titles.join(" · ");
             let status_color: Hsla = if aggregate_status == AgentStatus::Idle && !any_running {
@@ -6702,7 +7003,15 @@ impl AppView {
                 if herdr_addresses.len() > 1 {
                     Some((herdr_addresses.join("↔"), true))
                 } else {
-                    Some((format!("{pane_count}分屏"), false))
+                    Some((
+                        match crate::i18n::current_locale() {
+                            crate::i18n::Locale::En => format!("{pane_count} panes"),
+                            crate::i18n::Locale::ZhTw => format!("{pane_count}分割"),
+                            crate::i18n::Locale::Ja => format!("{pane_count}分割"),
+                            crate::i18n::Locale::ZhCn => format!("{pane_count}分屏"),
+                        },
+                        false,
+                    ))
                 }
             } else {
                 herdr_addresses
@@ -7035,16 +7344,27 @@ impl AppView {
                     .w(px(27.))
                     .h(px(27.))
                     .rounded(px(7.))
-                    .on_click(cx.listener(move |this, event: &gpui::ClickEvent, _, cx| {
-                        if let Some(pane) = focused_pane {
-                            let pos = event.position();
-                            this.workspace.pane_menu = Some(PaneMenu {
-                                pane,
-                                position: point((pos.x - px(244.)).max(px(10.)), pos.y + px(18.)),
-                            });
-                        }
-                        cx.notify();
-                    })),
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, event: &gpui::MouseDownEvent, _, cx| {
+                            cx.stop_propagation();
+                            if let Some(pane) = focused_pane {
+                                if this.workspace.pane_menu.is_some_and(|m| m.pane == pane) {
+                                    this.workspace.pane_menu = None;
+                                } else {
+                                    let pos = event.position;
+                                    this.workspace.pane_menu = Some(PaneMenu {
+                                        pane,
+                                        position: point(
+                                            (pos.x - px(244.)).max(px(10.)),
+                                            pos.y + px(18.),
+                                        ),
+                                    });
+                                }
+                            }
+                            cx.notify();
+                        }),
+                    ),
             );
         let header_top = if t.is_dark {
             t.surface.opacity(0.92)
@@ -7633,13 +7953,9 @@ impl AppView {
         let running_agent_tools =
             dedupe_brand_tools(running_agent_tool_values.iter().map(String::as_str));
 
-        let purple: Hsla = if t.is_dark {
-            rgb(0x8b7cf6).into()
-        } else {
-            rgb(0x6366f1).into()
-        };
-        let amber: Hsla = rgb(0xff9e64).into();
-        let teal: Hsla = rgb(0x14b8a6).into();
+        let purple = t.violet;
+        let amber = t.amber;
+        let teal = t.teal;
         let tab_menu = self.render_tab_context_menu(t, cx);
         let pane_menu = self.render_pane_menu(t, cx);
         let close_confirm_popover = self.render_close_confirm_popover(t, cx);
@@ -7788,6 +8104,7 @@ impl AppView {
                         div()
                             .flex_1()
                             .min_w_0()
+                            .overflow_hidden()
                             .flex()
                             .items_center()
                             .gap(px(2.))
@@ -7840,6 +8157,7 @@ impl AppView {
                                     .child(
                                         div()
                                             .h(px(20.))
+                                            .max_w(px(160.))
                                             .px(px(6.))
                                             .rounded(px(5.))
                                             .flex()
@@ -7848,7 +8166,13 @@ impl AppView {
                                             .text_size(px(11.))
                                             .text_color(t.green)
                                             .child(icon(Icon::GitBranch, 11., t.green))
-                                            .child(branch),
+                                            .child(
+                                                div()
+                                                    .min_w_0()
+                                                    .overflow_hidden()
+                                                    .whitespace_nowrap()
+                                                    .child(branch),
+                                            ),
                                     )
                             })
                             .when_some(herdr_status_pill, |s, (label, linked, copy_text)| {
@@ -7926,11 +8250,15 @@ impl AppView {
                                             .gap(px(5.))
                                             .cursor_pointer()
                                             .hover(|h| h.bg(t.surface_hover))
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                this.workspace.agents_popover_open =
-                                                    !this.workspace.agents_popover_open;
-                                                cx.notify();
-                                            }))
+                                            .on_mouse_down(
+                                                MouseButton::Left,
+                                                cx.listener(|this, _, _, cx| {
+                                                    cx.stop_propagation();
+                                                    this.workspace.agents_popover_open =
+                                                        !this.workspace.agents_popover_open;
+                                                    cx.notify();
+                                                }),
+                                            )
                                             .child(
                                                 div()
                                                     .w(px(5.5))
@@ -8002,19 +8330,23 @@ impl AppView {
                                                     .text_color(t.text_secondary)
                                                     .child(crate::i18n::tr("子代理")),
                                             )
-                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                if let Some(tab) = target {
-                                                    this.workspace.subagent_drawer_tab =
-                                                        if this.workspace.subagent_drawer_tab
-                                                            == Some(tab)
-                                                        {
-                                                            None
-                                                        } else {
-                                                            Some(tab)
-                                                        };
-                                                    cx.notify();
-                                                }
-                                            })),
+                                            .on_mouse_down(
+                                                MouseButton::Left,
+                                                cx.listener(move |this, _, _, cx| {
+                                                    cx.stop_propagation();
+                                                    if let Some(tab) = target {
+                                                        this.workspace.subagent_drawer_tab =
+                                                            if this.workspace.subagent_drawer_tab
+                                                                == Some(tab)
+                                                            {
+                                                                None
+                                                            } else {
+                                                                Some(tab)
+                                                            };
+                                                        cx.notify();
+                                                    }
+                                                }),
+                                            ),
                                     )
                             })
                             .when(attention_count > 0, |s| {
@@ -8069,18 +8401,43 @@ impl AppView {
                             .when_some(
                                 match &self.update_state {
                                     crate::updater::UpdateState::Available(info) => {
-                                        Some(format!("发现新版本 v{}", info.version))
+                                        let v = &info.version;
+                                        Some(match crate::i18n::current_locale() {
+                                            crate::i18n::Locale::En => format!("Update v{v}"),
+                                            crate::i18n::Locale::ZhTw => format!("發現新版本 v{v}"),
+                                            crate::i18n::Locale::Ja => format!("新バージョン v{v}"),
+                                            crate::i18n::Locale::ZhCn => format!("发现新版本 v{v}"),
+                                        })
                                     }
                                     crate::updater::UpdateState::Downloading { info, progress } => {
+                                        let v = &info.version;
                                         let label = match progress.percent() {
-                                            Some(p) => format!("下载 v{} · {p}%", info.version),
-                                            None => format!("正在下载 v{}…", info.version),
+                                            Some(p) => match crate::i18n::current_locale() {
+                                                crate::i18n::Locale::En => format!("Downloading v{v} · {p}%"),
+                                                crate::i18n::Locale::ZhTw => format!("下載 v{v} · {p}%"),
+                                                crate::i18n::Locale::Ja => format!("ダウンロード中 v{v} · {p}%"),
+                                                crate::i18n::Locale::ZhCn => format!("下载 v{v} · {p}%"),
+                                            },
+                                            None => match crate::i18n::current_locale() {
+                                                crate::i18n::Locale::En => format!("Downloading v{v}…"),
+                                                crate::i18n::Locale::ZhTw => format!("正在下載 v{v}…"),
+                                                crate::i18n::Locale::Ja => format!("v{v} をダウンロード中…"),
+                                                crate::i18n::Locale::ZhCn => format!("正在下载 v{v}…"),
+                                            },
                                         };
                                         Some(label)
                                     }
                                     crate::updater::UpdateState::ReadyToInstall {
                                         info, ..
-                                    } => Some(format!("v{} 已就绪 · 点击安装", info.version)),
+                                    } => {
+                                        let v = &info.version;
+                                        Some(match crate::i18n::current_locale() {
+                                            crate::i18n::Locale::En => format!("v{v} ready · Install"),
+                                            crate::i18n::Locale::ZhTw => format!("v{v} 已就緒 · 點擊安裝"),
+                                            crate::i18n::Locale::Ja => format!("v{v} 準備完了・インストール"),
+                                            crate::i18n::Locale::ZhCn => format!("v{v} 已就绪 · 点击安装"),
+                                        })
+                                    }
                                     _ => None,
                                 },
                                 |s, label| {
@@ -8107,8 +8464,10 @@ impl AppView {
                                             )
                                             .child(label)
                                             .on_click(cx.listener(|this, _, _, cx| {
-                                                this.modal = Some(crate::modals::Modal::Update);
-                                                cx.notify();
+                                                this.open_modal_with_focus(
+                                                    crate::modals::Modal::Update,
+                                                    cx,
+                                                );
                                             })),
                                     )
                                     .child(div().w(px(1.)).h(px(10.)).mx(px(4.)).bg(t.border_subtle))
@@ -8182,13 +8541,7 @@ impl AppView {
                                     .map(|(n, u)| (n.to_owned(), u.to_owned()))
                                     .unwrap_or((label, String::new()));
                                 let high = bytes >= 1_073_741_824;
-                                let mem_tint: Hsla = if high {
-                                    amber
-                                } else if t.is_dark {
-                                    rgb(0x7cc4fa).into()
-                                } else {
-                                    rgb(0x0284c7).into()
-                                };
+                                let mem_tint: Hsla = if high { amber } else { t.info };
                                 s.child(
                                     div()
                                         .id("status-memory")
@@ -8238,53 +8591,7 @@ impl AppView {
                             }),
                     ),
             )
-            // Auto-dismissing floating toast (never occupies permanent bottom-bar space!)
-            .when_some(self.notice.clone(), |s, (message, error)| {
-                let badge_color = if error { t.danger } else { t.green };
-                s.child(
-                    div()
-                        .id("floating-toast")
-                        .absolute()
-                        .bottom(px(34.))
-                        .right(px(14.))
-                        .max_w(px(360.))
-                        .px(px(12.))
-                        .py(px(7.))
-                        .rounded_full()
-                        .bg(t.surface)
-                        .border_1()
-                        .border_color(badge_color.opacity(0.45))
-                        .shadow_lg()
-                        .flex()
-                        .items_center()
-                        .gap(px(8.))
-                        .cursor_pointer()
-                        .occlude()
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.notice = None;
-                            cx.notify();
-                        }))
-                        .child(
-                            div()
-                                .w(px(7.))
-                                .h(px(7.))
-                                .flex_shrink_0()
-                                .rounded_full()
-                                .bg(badge_color),
-                        )
-                        .child(
-                            div()
-                                .min_w_0()
-                                .overflow_hidden()
-                                .whitespace_nowrap()
-                                .text_size(px(11.5))
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(t.text)
-                                .child(message),
-                        )
-                        .child(icon(Icon::X, 11., t.muted)),
-                )
-            })
+            // Floating toast is rendered at the top AppView layer (above modals & backdrops).
             // Floating In-Terminal Search Bar (Ctrl+Shift+F)
             .when(self.workspace.find_open, |s| {
                 let Some(input) = self.workspace.find_input.clone() else {
@@ -8301,12 +8608,13 @@ impl AppView {
                     })
                     .unwrap_or((0, 0));
                 let has_query = !input.read(cx).value().trim().is_empty();
+                let find_right = 20. + if drawer_w > 0. { drawer_w + 14. } else { 0. };
                 s.child(
                     div()
                         .id("terminal-find-bar")
                         .absolute()
                         .top(px(54.))
-                        .right(px(20.))
+                        .right(px(find_right))
                         .w(px(310.))
                         .h(px(36.))
                         .px(px(8.))
@@ -8369,11 +8677,45 @@ fn shorten_display_path(path: &Path) -> String {
     let text = path.to_string_lossy().to_string();
     if let Some(home) = std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME")) {
         let home_str = PathBuf::from(home).to_string_lossy().to_string();
-        if !home_str.is_empty() && text.starts_with(&home_str) {
-            return format!("~{}", &text[home_str.len()..]);
+        let home_trimmed = home_str.trim_end_matches(['\\', '/']);
+        if !home_trimmed.is_empty() && text.len() >= home_trimmed.len() {
+            let prefix = text.get(..home_trimmed.len());
+            let rest = text.get(home_trimmed.len()..);
+            if let (Some(prefix), Some(rest)) = (prefix, rest) {
+                let matches = if cfg!(windows) {
+                    prefix.eq_ignore_ascii_case(home_trimmed)
+                } else {
+                    prefix == home_trimmed
+                };
+                if matches && (rest.is_empty() || rest.starts_with('\\') || rest.starts_with('/')) {
+                    return format!("~{rest}");
+                }
+            }
         }
     }
     text
+}
+
+fn collect_layout_ids(
+    node: &PaneNode,
+    panes: &mut HashSet<PaneId>,
+    splits: &mut HashSet<SplitId>,
+) {
+    match node {
+        PaneNode::Leaf { pane_id, .. } => {
+            panes.insert(*pane_id);
+        }
+        PaneNode::Split {
+            split_id,
+            first,
+            second,
+            ..
+        } => {
+            splits.insert(*split_id);
+            collect_layout_ids(first, panes, splits);
+            collect_layout_ids(second, panes, splits);
+        }
+    }
 }
 
 fn save_pane_node(

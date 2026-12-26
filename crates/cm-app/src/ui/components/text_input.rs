@@ -16,6 +16,8 @@ actions!(
         Delete,
         Left,
         Right,
+        Up,
+        Down,
         SelectLeft,
         SelectRight,
         SelectAll,
@@ -44,6 +46,8 @@ pub(crate) fn bind_keys(cx: &mut App) {
         KeyBinding::new("home", Home, Some("TextInput")),
         KeyBinding::new("end", End, Some("TextInput")),
         KeyBinding::new("enter", InsertNewline, Some("MultilineTextInput")),
+        KeyBinding::new("up", Up, Some("MultilineTextInput")),
+        KeyBinding::new("down", Down, Some("MultilineTextInput")),
     ]);
 }
 
@@ -53,6 +57,14 @@ pub(crate) struct Editor {
     selection: Range<usize>,
     reversed: bool,
     marked: Option<Range<usize>>,
+}
+
+fn clamp_char_boundary(text: &str, byte: usize) -> usize {
+    let mut idx = byte.min(text.len());
+    while idx > 0 && !text.is_char_boundary(idx) {
+        idx -= 1;
+    }
+    idx
 }
 
 impl Editor {
@@ -78,7 +90,8 @@ impl Editor {
         text.len()
     }
     fn to_utf16(&self, byte: usize) -> usize {
-        self.text[..byte].encode_utf16().count()
+        let safe = clamp_char_boundary(&self.text, byte);
+        self.text[..safe].encode_utf16().count()
     }
     fn utf16_range(&self, range: &Range<usize>) -> Range<usize> {
         self.to_utf16(range.start)..self.to_utf16(range.end)
@@ -88,6 +101,7 @@ impl Editor {
         start..Self::from_utf16(&self.text, range.end).max(start)
     }
     fn move_to(&mut self, offset: usize, extend: bool) {
+        let offset = clamp_char_boundary(&self.text, offset);
         let anchor = if extend {
             if self.reversed {
                 self.selection.end
@@ -99,6 +113,41 @@ impl Editor {
         };
         self.selection = anchor.min(offset)..anchor.max(offset);
         self.reversed = offset < anchor;
+    }
+    fn move_vertical(&mut self, delta: isize) {
+        let cursor = clamp_char_boundary(&self.text, self.cursor());
+        let mut lines: Vec<(usize, usize)> = Vec::new();
+        let mut start = 0usize;
+        for raw in self.text.split_inclusive('\n') {
+            let len = raw.strip_suffix('\n').unwrap_or(raw).len();
+            lines.push((start, len));
+            start += raw.len();
+        }
+        if lines.is_empty() || self.text.ends_with('\n') {
+            lines.push((self.text.len(), 0));
+        }
+        let current_row = lines
+            .iter()
+            .position(|&(s, len)| cursor >= s && cursor <= s + len)
+            .unwrap_or(lines.len() - 1);
+        let target_row = if delta < 0 {
+            current_row.saturating_sub(delta.unsigned_abs())
+        } else {
+            (current_row + delta as usize).min(lines.len() - 1)
+        };
+        if target_row == current_row {
+            return;
+        }
+        let (cur_start, _) = lines[current_row];
+        let col_graphemes = self.text[cur_start..cursor].graphemes(true).count();
+        let (dst_start, dst_len) = lines[target_row];
+        let dst_slice = &self.text[dst_start..dst_start + dst_len];
+        let dst_offset = dst_slice
+            .grapheme_indices(true)
+            .nth(col_graphemes)
+            .map(|(idx, _)| dst_start + idx)
+            .unwrap_or(dst_start + dst_len);
+        self.move_to(dst_offset, false);
     }
     fn previous(&self) -> usize {
         self.text
@@ -147,7 +196,7 @@ pub(crate) struct TextInput {
     multiline: bool,
     multiline_height: f32,
     borderless: bool,
-    layouts: Vec<(ShapedLine, usize, usize)>,
+    layouts: Vec<(ShapedLine, usize, usize, usize)>,
     bounds: Option<Bounds<Pixels>>,
     scroll_x: Pixels,
     scroll_y: usize,
@@ -213,6 +262,7 @@ impl TextInput {
             selection: value.len()..value.len(),
             ..Default::default()
         };
+        self.layouts.clear();
         self.scroll_x = px(0.);
         self.scroll_y = 0;
         cx.notify();
@@ -221,16 +271,20 @@ impl TextInput {
         let Some(bounds) = self.bounds else {
             return 0;
         };
+        if self.editor.text.is_empty() {
+            return 0;
+        }
         let row = (f32::from(pos.y - bounds.top()) / 18.).floor().max(0.) as usize + self.scroll_y;
-        let Some((line, start, len)) = self
+        let Some((line, start, len, _)) = self
             .layouts
             .get(row.min(self.layouts.len().saturating_sub(1)))
         else {
             return 0;
         };
-        (*start + line.closest_index_for_x(pos.x - bounds.left() + self.scroll_x))
+        let raw = (*start + line.closest_index_for_x(pos.x - bounds.left() + self.scroll_x))
             .min(*start + *len)
-            .min(self.editor.text.len())
+            .min(self.editor.text.len());
+        clamp_char_boundary(&self.editor.text, raw)
     }
     fn left(&mut self, _: &Left, _: &mut Window, cx: &mut Context<Self>) {
         let pos = if self.editor.selection.is_empty() {
@@ -304,6 +358,19 @@ impl TextInput {
     fn insert_newline(&mut self, _: &InsertNewline, _: &mut Window, cx: &mut Context<Self>) {
         if self.multiline {
             self.editor.replace(None, "\n", false, None);
+            self.layouts.clear();
+            cx.notify();
+        }
+    }
+    fn up(&mut self, _: &Up, _: &mut Window, cx: &mut Context<Self>) {
+        if self.multiline {
+            self.editor.move_vertical(-1);
+            cx.notify();
+        }
+    }
+    fn down(&mut self, _: &Down, _: &mut Window, cx: &mut Context<Self>) {
+        if self.multiline {
+            self.editor.move_vertical(1);
             cx.notify();
         }
     }
@@ -355,6 +422,7 @@ impl EntityInputHandler for TextInput {
             text.replace(['\r', '\n'], " ")
         };
         self.editor.replace(range, &text, false, None);
+        self.layouts.clear();
         cx.notify();
     }
     fn replace_and_mark_text_in_range(
@@ -366,6 +434,7 @@ impl EntityInputHandler for TextInput {
         cx: &mut Context<Self>,
     ) {
         self.editor.replace(range, text, true, selected);
+        self.layouts.clear();
         cx.notify();
     }
     fn bounds_for_range(
@@ -376,34 +445,34 @@ impl EntityInputHandler for TextInput {
         _: &mut Context<Self>,
     ) -> Option<Bounds<Pixels>> {
         let bounds = self.bounds?;
+        if self.layouts.is_empty() {
+            return Some(Bounds::new(bounds.origin, size(px(2.), px(18.))));
+        }
         let range = self.editor.byte_range(range);
         let (line_start, line_end) = self
             .layouts
             .iter()
-            .find(|(_, start, len)| range.start >= *start && range.start <= *start + *len)
-            .map(|(line, start, len)| {
-                let begin = line.x_for_index(range.start - *start);
+            .find(|(_, start, len, _)| range.start >= *start && range.start <= *start + *len)
+            .or_else(|| self.layouts.last())
+            .map(|(line, start, len, row_idx)| {
+                let start_in_line = clamp_char_boundary(
+                    line.text.as_ref(),
+                    range.start.saturating_sub(*start).min(line.text.len()),
+                );
+                let begin = line.x_for_index(start_in_line);
                 let end = if range.end <= *start + *len {
-                    line.x_for_index(range.end - *start)
+                    let end_in_line = clamp_char_boundary(
+                        line.text.as_ref(),
+                        range.end.saturating_sub(*start).min(line.text.len()),
+                    );
+                    line.x_for_index(end_in_line)
                 } else {
                     begin
                 };
+                let rel_row = (*row_idx as f32) - (self.scroll_y as f32);
                 (
-                    point(
-                        begin,
-                        bounds.top()
-                            + px(18.)
-                                * (self.editor.text[..*start].matches('\n').count() as f32
-                                    - self.scroll_y as f32),
-                    ),
-                    point(
-                        end,
-                        bounds.top()
-                            + px(18.)
-                                * (self.editor.text[..*start].matches('\n').count() as f32
-                                    - self.scroll_y as f32
-                                    + 1.),
-                    ),
+                    point(begin, bounds.top() + px(18.) * rel_row),
+                    point(end, bounds.top() + px(18.) * (rel_row + 1.)),
                 )
             })?;
         Some(Bounds::from_corners(
@@ -431,11 +500,12 @@ struct InputElement {
     input: Entity<TextInput>,
 }
 struct PaintState {
-    lines: Vec<(ShapedLine, usize, usize)>,
+    lines: Vec<(ShapedLine, usize, usize, usize)>,
     cursor: Option<PaintQuad>,
     selections: Vec<PaintQuad>,
     scroll_x: Pixels,
     scroll_y: usize,
+    visible: usize,
 }
 impl IntoElement for InputElement {
     type Element = Self;
@@ -461,8 +531,9 @@ impl Element for InputElement {
     ) -> (LayoutId, ()) {
         let mut style = Style::default();
         style.size.width = relative(1.).into();
-        style.size.height = px(if self.input.read(cx).multiline {
-            78.
+        let input = self.input.read(cx);
+        style.size.height = px(if input.multiline {
+            (input.multiline_height - 12.).max(78.)
         } else {
             22.
         })
@@ -544,7 +615,8 @@ impl Element for InputElement {
                 &runs,
                 None,
             );
-            lines.push((line, start, len));
+            let row_idx = lines.len();
+            lines.push((line, start, len, row_idx));
             start += raw.len();
             if !input.multiline {
                 break;
@@ -572,6 +644,7 @@ impl Element for InputElement {
                 ),
                 0,
                 0,
+                0,
             ));
         }
         if input.multiline && editor.text.ends_with('\n') {
@@ -584,6 +657,7 @@ impl Element for InputElement {
                 underline: None,
                 strikethrough: None,
             };
+            let row_idx = lines.len();
             lines.push((
                 window.text_system().shape_line(
                     display,
@@ -593,12 +667,13 @@ impl Element for InputElement {
                 ),
                 editor.text.len(),
                 0,
+                row_idx,
             ));
         }
         let cursor_offset = editor.cursor();
         let cursor_index = lines
             .iter()
-            .position(|(_, start, len)| cursor_offset <= *start + *len)
+            .position(|(_, start, len, _)| cursor_offset <= *start + *len)
             .unwrap_or(lines.len() - 1);
         let visible = if input.multiline {
             (f32::from(bounds.size.height / row_height).floor() as usize).max(1)
@@ -614,12 +689,13 @@ impl Element for InputElement {
         } else {
             base_scroll_y
         };
-        let (cursor_line, cursor_start, _) = lines[cursor_index].clone();
-        let cursor_x = cursor_line.x_for_index(
+        let (cursor_line, cursor_start, _, _) = lines[cursor_index].clone();
+        let cursor_x = cursor_line.x_for_index(clamp_char_boundary(
+            cursor_line.text.as_ref(),
             cursor_offset
                 .saturating_sub(cursor_start)
                 .min(cursor_line.text.len()),
-        );
+        ));
         let scroll_x = if input.multiline {
             px(0.)
         } else {
@@ -632,11 +708,16 @@ impl Element for InputElement {
         };
         let mut selections = Vec::new();
         if !editor.selection.is_empty() {
-            for (index, (line, start, len)) in lines.iter().enumerate() {
+            for (index, (line, start, len, _)) in lines
+                .iter()
+                .enumerate()
+                .skip(scroll_y)
+                .take(visible + 1)
+            {
                 let a = editor.selection.start.max(*start).min(*start + *len);
                 let b = editor.selection.end.max(*start).min(*start + *len);
                 if b > a {
-                    let y = bounds.top() + row_height * (index.saturating_sub(scroll_y) as f32);
+                    let y = bounds.top() + row_height * ((index - scroll_y) as f32);
                     selections.push(fill(
                         Bounds::from_corners(
                             point(bounds.left() - scroll_x + line.x_for_index(a - *start), y),
@@ -650,24 +731,28 @@ impl Element for InputElement {
                 }
             }
         }
-        let cursor = editor.selection.is_empty().then(|| {
-            fill(
-                Bounds::new(
-                    point(
-                        bounds.left() - scroll_x + cursor_x,
-                        bounds.top() + row_height * (cursor_index.saturating_sub(scroll_y) as f32),
+        let cursor = (editor.selection.is_empty()
+            && cursor_index >= scroll_y
+            && cursor_index < scroll_y + visible)
+            .then(|| {
+                fill(
+                    Bounds::new(
+                        point(
+                            bounds.left() - scroll_x + cursor_x,
+                            bounds.top() + row_height * ((cursor_index - scroll_y) as f32),
+                        ),
+                        size(px(1.5), row_height),
                     ),
-                    size(px(1.5), row_height),
-                ),
-                input.theme.accent,
-            )
-        });
+                    input.theme.accent,
+                )
+            });
         PaintState {
             lines,
             cursor,
             selections,
             scroll_x,
             scroll_y,
+            visible,
         }
     }
     fn paint(
@@ -691,11 +776,17 @@ impl Element for InputElement {
         for quad in state.selections.drain(..) {
             window.paint_quad(quad);
         }
-        for (index, (line, _, _)) in state.lines.iter().enumerate() {
+        for (index, (line, _, _, _)) in state
+            .lines
+            .iter()
+            .enumerate()
+            .skip(state.scroll_y)
+            .take(state.visible + 1)
+        {
             let _ = line.paint(
                 point(
                     bounds.left() - state.scroll_x,
-                    bounds.top() + px(18.) * (index.saturating_sub(state.scroll_y) as f32),
+                    bounds.top() + px(18.) * ((index - state.scroll_y) as f32),
                 ),
                 px(18.),
                 window,
@@ -722,7 +813,7 @@ impl Render for TextInput {
         div()
             .id("input")
             .key_context(if self.multiline {
-                "MultilineTextInput"
+                "TextInput MultilineTextInput"
             } else {
                 "TextInput"
             })
@@ -737,7 +828,8 @@ impl Render for TextInput {
                 34.
             }))
             .flex()
-            .items_center()
+            .when(self.multiline, |s| s.items_start())
+            .when(!self.multiline, |s| s.items_center())
             .when(self.borderless, |s| s.bg(gpui::transparent_black()))
             .when(!self.borderless, |s| {
                 s.px(px(9.))
@@ -755,6 +847,8 @@ impl Render for TextInput {
             .on_action(cx.listener(Self::delete))
             .on_action(cx.listener(Self::left))
             .on_action(cx.listener(Self::right))
+            .on_action(cx.listener(Self::up))
+            .on_action(cx.listener(Self::down))
             .on_action(cx.listener(Self::select_left))
             .on_action(cx.listener(Self::select_right))
             .on_action(cx.listener(Self::select_all))
@@ -764,6 +858,22 @@ impl Render for TextInput {
             .on_action(cx.listener(Self::copy))
             .on_action(cx.listener(Self::cut))
             .on_action(cx.listener(Self::insert_newline))
+            .when(self.multiline, |s| {
+                s.on_scroll_wheel(cx.listener(|this, event: &gpui::ScrollWheelEvent, _, cx| {
+                    let delta = f32::from(event.delta.pixel_delta(px(18.)).y);
+                    let visible = this
+                        .bounds
+                        .map(|b| (f32::from(b.size.height) / 18.).floor().max(1.) as usize)
+                        .unwrap_or(4);
+                    let max_scroll = this.layouts.len().saturating_sub(visible);
+                    if delta < 0.0 {
+                        this.scroll_y = (this.scroll_y + 1).min(max_scroll);
+                    } else if delta > 0.0 {
+                        this.scroll_y = this.scroll_y.saturating_sub(1);
+                    }
+                    cx.notify();
+                }))
+            })
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, event: &gpui::MouseDownEvent, window, cx| {
@@ -887,5 +997,26 @@ mod tests {
         assert_eq!(clamp_horizontal_scroll(200.0, 180.0, 180.0, 124.0), 60.0);
         // Moving cursor left reveals earlier characters.
         assert_eq!(clamp_horizontal_scroll(60.0, 25.0, 180.0, 124.0), 25.0);
+    }
+
+    #[test]
+    fn clamp_char_boundary_and_multiline_vertical_navigation_never_panic_on_cjk() {
+        use super::clamp_char_boundary;
+        let sample = "你好\n世界";
+        assert_eq!(clamp_char_boundary(sample, 1), 0);
+        assert_eq!(clamp_char_boundary(sample, 4), 3);
+        assert_eq!(clamp_char_boundary(sample, 999), sample.len());
+
+        let mut e = Editor {
+            text: "你好世界\n测试\n第三行".into(),
+            ..Default::default()
+        };
+        e.move_to(e.text.len(), false);
+        e.move_vertical(-1);
+        assert_eq!(e.cursor(), "你好世界\n测试".len());
+        e.move_vertical(-1);
+        assert_eq!(e.cursor(), "你好".len());
+        e.move_vertical(2);
+        assert_eq!(e.cursor(), "你好世界\n测试\n第三".len());
     }
 }

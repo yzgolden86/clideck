@@ -61,6 +61,7 @@ pub enum LayoutError {
     SplitNotFound(SplitId),
     DuplicateTab(TabId),
     DuplicatePane(PaneId),
+    DuplicateSplit(SplitId),
 }
 
 impl fmt::Display for LayoutError {
@@ -71,6 +72,7 @@ impl fmt::Display for LayoutError {
             Self::SplitNotFound(id) => write!(f, "split {:?} not found", id),
             Self::DuplicateTab(id) => write!(f, "tab {:?} already exists", id),
             Self::DuplicatePane(id) => write!(f, "pane {:?} already exists", id),
+            Self::DuplicateSplit(id) => write!(f, "split {:?} already exists", id),
         }
     }
 }
@@ -100,6 +102,15 @@ impl PaneNode {
             } => *current == pane_id,
             Self::Split { first, second, .. } => {
                 first.contains_pane(pane_id) || second.contains_pane(pane_id)
+            }
+        }
+    }
+
+    pub fn contains_split(&self, split_id: SplitId) -> bool {
+        match self {
+            Self::Leaf { .. } => false,
+            Self::Split { split_id: current, first, second, .. } => {
+                *current == split_id || first.contains_split(split_id) || second.contains_split(split_id)
             }
         }
     }
@@ -158,6 +169,9 @@ impl PaneNode {
         axis: SplitAxis,
         new_pane_id: PaneId,
     ) -> Result<(), LayoutError> {
+        if self.contains_split(split_id) {
+            return Err(LayoutError::DuplicateSplit(split_id));
+        }
         if self.contains_pane(new_pane_id) {
             return Err(LayoutError::DuplicatePane(new_pane_id));
         }
@@ -228,6 +242,9 @@ impl PaneNode {
         split_id: SplitId,
         new_pane_id: PaneId,
     ) -> Result<bool, LayoutError> {
+        if self.contains_split(split_id) {
+            return Err(LayoutError::DuplicateSplit(split_id));
+        }
         if self.contains_pane(new_pane_id) {
             return Err(LayoutError::DuplicatePane(new_pane_id));
         }
@@ -256,6 +273,32 @@ impl PaneNode {
         Ok(true)
     }
 
+    pub fn split_new_tab_to_edge(
+        &mut self,
+        tab_id: TabId,
+        target_pane: PaneId,
+        edge: DropEdge,
+        split_id: SplitId,
+        new_pane_id: PaneId,
+    ) -> Result<(), LayoutError> {
+        if self.find_tab(tab_id).is_some() {
+            return Err(LayoutError::DuplicateTab(tab_id));
+        }
+        if self.contains_split(split_id) {
+            return Err(LayoutError::DuplicateSplit(split_id));
+        }
+        if self.contains_pane(new_pane_id) {
+            return Err(LayoutError::DuplicatePane(new_pane_id));
+        }
+        if !self.contains_pane(target_pane) {
+            return Err(LayoutError::PaneNotFound(target_pane));
+        }
+        replace_leaf_with_oriented_split(
+            self, target_pane, split_id, edge.axis(), new_pane_id, edge.place_first(),
+        );
+        self.open_tab(new_pane_id, tab_id)
+    }
+
     /// Merge all tabs from `pane_id` into its sibling pane and remove the split.
     pub fn unsplit_pane_merge(&mut self, pane_id: PaneId) -> Result<Option<PaneId>, LayoutError> {
         if !self.contains_pane(pane_id) {
@@ -264,28 +307,7 @@ impl PaneNode {
         if self.leaf_count() <= 1 {
             return Ok(None);
         }
-        let Some((tabs, active)) = self
-            .find_leaf(pane_id)
-            .map(|(t, a)| (t.to_vec(), a))
-        else {
-            return Ok(None);
-        };
-        let Some(merged_node) = remove_leaf_promote_sibling(self, pane_id) else {
-            return Ok(None);
-        };
-        *self = merged_node;
-        let dest = first_pane(self);
-        if let Some((dest_tabs, dest_active)) = self.leaf_mut(dest) {
-            for tab in tabs {
-                if !dest_tabs.contains(&tab) {
-                    dest_tabs.push(tab);
-                }
-            }
-            if active.is_some() {
-                *dest_active = active;
-            }
-        }
-        Ok(Some(dest))
+        Ok(merge_into_sibling(self, pane_id))
     }
 
     pub fn next_tab(&mut self, pane_id: PaneId) -> Result<Option<TabId>, LayoutError> {
@@ -433,37 +455,28 @@ fn replace_leaf_with_oriented_split(
     }
 }
 
-fn remove_leaf_promote_sibling(node: &mut PaneNode, pane_id: PaneId) -> Option<PaneNode> {
-    match node {
-        PaneNode::Leaf {
-            pane_id: current, ..
-        } => {
-            if *current == pane_id {
-                None
-            } else {
-                Some(node.clone())
-            }
-        }
-        PaneNode::Split { first, second, .. } => {
-            if first.contains_pane(pane_id) {
-                if let Some(replacement) = remove_leaf_promote_sibling(first, pane_id) {
-                    **first = replacement;
-                    Some(node.clone())
-                } else {
-                    Some((**second).clone())
-                }
-            } else if second.contains_pane(pane_id) {
-                if let Some(replacement) = remove_leaf_promote_sibling(second, pane_id) {
-                    **second = replacement;
-                    Some(node.clone())
-                } else {
-                    Some((**first).clone())
-                }
-            } else {
-                Some(node.clone())
-            }
-        }
+fn merge_into_sibling(node: &mut PaneNode, pane_id: PaneId) -> Option<PaneId> {
+    let PaneNode::Split { first, second, .. } = node else {
+        return None;
+    };
+    let (source, sibling) = if first.pane_id() == Some(pane_id) {
+        (first, second)
+    } else if second.pane_id() == Some(pane_id) {
+        (second, first)
+    } else {
+        return merge_into_sibling(first, pane_id).or_else(|| merge_into_sibling(second, pane_id));
+    };
+    let PaneNode::Leaf { tabs, active_tab, .. } = source.as_mut() else {
+        return None;
+    };
+    let destination = first_pane(sibling);
+    let (destination_tabs, destination_active) = sibling.leaf_mut(destination)?;
+    destination_tabs.append(tabs);
+    if active_tab.is_some() {
+        *destination_active = *active_tab;
     }
+    *node = std::mem::replace(sibling.as_mut(), PaneNode::leaf(pane_id));
+    Some(destination)
 }
 
 fn set_split_ratio_recursive(node: &mut PaneNode, split_id: SplitId, ratio: f32) -> bool {
@@ -599,6 +612,18 @@ impl LayoutManager {
             self.focused_pane = pane_id;
         }
         Ok(changed)
+    }
+    pub fn split_new_tab_to_edge(
+        &mut self,
+        tab_id: TabId,
+        target_pane: PaneId,
+        edge: DropEdge,
+        split_id: SplitId,
+        new_pane_id: PaneId,
+    ) -> Result<(), LayoutError> {
+        self.root.split_new_tab_to_edge(tab_id, target_pane, edge, split_id, new_pane_id)?;
+        self.focused_pane = new_pane_id;
+        Ok(())
     }
     pub fn split_existing_tab_to_edge(
         &mut self,
@@ -806,5 +831,103 @@ mod tests {
             layout.root().tabs(PaneId(1)),
             Some([TabId(2), TabId(1)].as_slice())
         );
+    }
+
+    #[test]
+    fn unsplit_merges_into_the_promoted_sibling_not_an_unrelated_first_pane() {
+        let mut layout = LayoutManager::new(PaneId(1));
+        layout.open_tab_in_pane(PaneId(1), TabId(1)).unwrap();
+        layout.split_pane(SplitAxis::Horizontal, SplitId(1), PaneId(2)).unwrap();
+        layout.open_tab_in_pane(PaneId(2), TabId(2)).unwrap();
+        layout.focus_pane(PaneId(2)).unwrap();
+        layout.split_pane(SplitAxis::Vertical, SplitId(2), PaneId(3)).unwrap();
+        layout.open_tab_in_pane(PaneId(3), TabId(3)).unwrap();
+
+        assert_eq!(layout.root().tabs(PaneId(2)), Some([TabId(2)].as_slice()));
+        assert_eq!(layout.unsplit_pane_merge(PaneId(3)).unwrap(), Some(PaneId(2)));
+        assert_eq!(layout.root().tabs(PaneId(1)), Some([TabId(1)].as_slice()));
+        assert_eq!(layout.root().tabs(PaneId(2)), Some([TabId(2), TabId(3)].as_slice()));
+        assert_eq!(layout.root().active_tab(PaneId(2)), Some(TabId(3)));
+    }
+
+    #[test]
+    fn split_ids_are_unique_and_new_edge_split_validates_boundaries() {
+        let mut layout = LayoutManager::new(PaneId(1));
+        layout.open_tab(TabId(1)).unwrap();
+        layout.split_pane(SplitAxis::Horizontal, SplitId(4), PaneId(2)).unwrap();
+        assert_eq!(
+            layout.split_pane(SplitAxis::Vertical, SplitId(4), PaneId(3)),
+            Err(LayoutError::DuplicateSplit(SplitId(4)))
+        );
+        assert_eq!(layout.root().leaf_count(), 2);
+
+        layout
+            .split_new_tab_to_edge(TabId(2), PaneId(2), DropEdge::Left, SplitId(5), PaneId(3))
+            .unwrap();
+        assert_eq!(layout.root().tabs(PaneId(3)), Some([TabId(2)].as_slice()));
+        assert_eq!(layout.root().leaf_count(), 3);
+        let before = layout.root().clone();
+        assert_eq!(
+            layout.split_existing_tab_to_edge(TabId(2), PaneId(1), DropEdge::Right, SplitId(5), PaneId(4)),
+            Err(LayoutError::DuplicateSplit(SplitId(5)))
+        );
+        assert_eq!(
+            layout.split_new_tab_to_edge(TabId(4), PaneId(1), DropEdge::Right, SplitId(7), PaneId(3)),
+            Err(LayoutError::DuplicatePane(PaneId(3)))
+        );
+        assert_eq!(
+            layout.split_new_tab_to_edge(TabId(2), PaneId(1), DropEdge::Right, SplitId(6), PaneId(4)),
+            Err(LayoutError::DuplicateTab(TabId(2)))
+        );
+        assert_eq!(
+            layout.split_new_tab_to_edge(TabId(4), PaneId(99), DropEdge::Right, SplitId(7), PaneId(4)),
+            Err(LayoutError::PaneNotFound(PaneId(99)))
+        );
+        assert_eq!(
+            layout.split_new_tab_to_edge(TabId(4), PaneId(1), DropEdge::Right, SplitId(5), PaneId(4)),
+            Err(LayoutError::DuplicateSplit(SplitId(5)))
+        );
+        assert_eq!(layout.root(), &before);
+        assert_eq!(layout.focused_pane(), PaneId(3));
+    }
+
+    #[test]
+    fn new_tab_edges_preserve_both_tabs_and_focus_the_new_pane() {
+        for (edge, expected_axis, first_id) in [
+            (DropEdge::Left, SplitAxis::Horizontal, PaneId(2)),
+            (DropEdge::Right, SplitAxis::Horizontal, PaneId(1)),
+            (DropEdge::Top, SplitAxis::Vertical, PaneId(2)),
+            (DropEdge::Bottom, SplitAxis::Vertical, PaneId(1)),
+        ] {
+            let mut layout = LayoutManager::new(PaneId(1));
+            layout.open_tab(TabId(7)).unwrap();
+            layout.split_new_tab_to_edge(TabId(8), PaneId(1), edge, SplitId(1), PaneId(2)).unwrap();
+            assert!(matches!(layout.root(), PaneNode::Split { axis, first, .. }
+                if *axis == expected_axis && first.pane_id() == Some(first_id)));
+            assert_eq!(layout.focused_pane(), PaneId(2));
+            assert_eq!(layout.root().active_tab(PaneId(1)), Some(TabId(7)));
+            assert_eq!(layout.root().active_tab(PaneId(2)), Some(TabId(8)));
+        }
+    }
+
+    #[test]
+    fn unsplit_preserves_tab_order_and_active_tab_in_a_promoted_subtree() {
+        let mut layout = LayoutManager::new(PaneId(1));
+        layout.open_tab(TabId(1)).unwrap();
+        layout.open_tab(TabId(2)).unwrap();
+        layout.split_new_tab_to_edge(TabId(3), PaneId(1), DropEdge::Right, SplitId(1), PaneId(2)).unwrap();
+        layout.split_new_tab_to_edge(TabId(4), PaneId(2), DropEdge::Top, SplitId(2), PaneId(3)).unwrap();
+        layout.activate_tab(TabId(1)).unwrap();
+        assert_eq!(layout.unsplit_pane_merge(PaneId(1)), Ok(Some(PaneId(3))));
+        assert_eq!(layout.focused_pane(), PaneId(3));
+        assert_eq!(layout.root().tabs(PaneId(3)), Some([TabId(4), TabId(1), TabId(2)].as_slice()));
+        assert_eq!(layout.root().active_tab(PaneId(3)), Some(TabId(1)));
+        assert_eq!(layout.root().tabs(PaneId(2)), Some([TabId(3)].as_slice()));
+        assert!(!layout.root().contains_split(SplitId(1)));
+        assert!(layout.root().contains_split(SplitId(2)));
+        assert_eq!(layout.unsplit_pane_merge(PaneId(1)), Err(LayoutError::PaneNotFound(PaneId(1))));
+        layout.unsplit_pane_merge(PaneId(2)).unwrap();
+        assert_eq!(layout.unsplit_pane_merge(PaneId(3)), Ok(None));
+        assert_eq!(layout.root().tabs(PaneId(3)).unwrap().len(), 4);
     }
 }

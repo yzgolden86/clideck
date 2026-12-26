@@ -4,6 +4,8 @@ use std::{ffi::OsString, path::PathBuf};
 pub(crate) struct LaunchOptions {
     pub(crate) smoke_test_ms: Option<u32>,
     pub(crate) data_dir: Option<PathBuf>,
+    pub(crate) help: bool,
+    pub(crate) version: bool,
 }
 
 impl LaunchOptions {
@@ -12,18 +14,52 @@ impl LaunchOptions {
         let mut options = Self::default();
 
         while let Some(argument) = arguments.next() {
-            if argument == "--data-dir" {
+            let argument_text = argument.to_string_lossy();
+            if argument_text == "-h" || argument_text == "--help" {
+                options.help = true;
+                continue;
+            }
+            if argument_text == "-V" || argument_text == "--version" {
+                options.version = true;
+                continue;
+            }
+            if argument_text == "--data-dir" {
                 if options.data_dir.is_some() {
                     return Err("--data-dir may only be specified once".into());
                 }
                 let value = arguments.next().ok_or("--data-dir requires a directory")?;
-                if value.is_empty() || value.to_string_lossy().starts_with("--") {
+                if value.is_empty() {
                     return Err("--data-dir requires a nonempty directory".into());
                 }
                 options.data_dir = Some(value.into());
                 continue;
             }
-            if argument != "--smoke-test-ms" {
+            if argument_text == "--" {
+                let value = arguments.next().ok_or("-- requires a data directory")?;
+                if options.data_dir.is_some() || value.is_empty() {
+                    return Err("a single nonempty data directory is required after --".into());
+                }
+                options.data_dir = Some(value.into());
+                if arguments.next().is_some() {
+                    return Err("unexpected arguments after data directory".into());
+                }
+                break;
+            }
+            if let Some(value) = argument_text.strip_prefix("--data-dir=") {
+                if options.data_dir.is_some() || value.is_empty() {
+                    return Err("--data-dir may only be specified once with a nonempty directory".into());
+                }
+                options.data_dir = Some(value.into());
+                continue;
+            }
+            if let Some(value) = argument_text.strip_prefix("--smoke-test-ms=") {
+                if options.smoke_test_ms.is_some() {
+                    return Err("--smoke-test-ms may only be specified once".into());
+                }
+                options.smoke_test_ms = Some(value.parse::<u32>().map_err(|_| "--smoke-test-ms must be an integer between 0 and 4294967295")?);
+                continue;
+            }
+            if argument_text != "--smoke-test-ms" {
                 return Err(format!(
                     "unrecognized argument: {}",
                     argument.to_string_lossy()
@@ -108,5 +144,19 @@ mod tests {
             assert_eq!(options.data_dir, Some("C:/项目 folder".into()));
             assert_eq!(options.smoke_test_ms, Some(1200));
         }
+    }
+
+    #[test]
+    fn help_version_equals_and_dash_prefixed_paths_are_supported() {
+        assert!(LaunchOptions::parse(["--help"].map(OsString::from)).unwrap().help);
+        assert!(LaunchOptions::parse(["-V"].map(OsString::from)).unwrap().version);
+        assert_eq!(
+            LaunchOptions::parse(["--data-dir=--portable"].map(OsString::from)).unwrap().data_dir,
+            Some("--portable".into())
+        );
+        assert_eq!(
+            LaunchOptions::parse(["--smoke-test-ms=20"].map(OsString::from)).unwrap().smoke_test_ms,
+            Some(20)
+        );
     }
 }

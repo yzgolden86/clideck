@@ -51,12 +51,14 @@ pub(crate) fn current_process_memory_bytes() -> Option<u64> {
 
 /// Formats bytes as a compact status-bar label.
 pub(crate) fn format_memory_label(bytes: u64) -> String {
-    if bytes < 1_048_576 {
+    const MIB: u64 = 1_048_576;
+    const GIB: u64 = 1_073_741_824;
+    if bytes < MIB {
         "<1 MB".to_string()
-    } else if bytes < 1_073_741_824 {
-        format!("{} MB", (bytes + 524_288) / 1_048_576)
+    } else if bytes < GIB - (MIB / 2) {
+        format!("{} MB", (bytes + (MIB / 2)) / MIB)
     } else {
-        format!("{:.1} GB", bytes as f64 / 1_073_741_824.0)
+        format!("{:.1} GB", bytes as f64 / GIB as f64)
     }
 }
 
@@ -72,6 +74,8 @@ mod tests {
         assert_eq!(format_memory_label(1_048_576), "1 MB");
         assert_eq!(format_memory_label(42 * 1_048_576), "42 MB");
         assert_eq!(format_memory_label(42 * 1_048_576 + 524_288), "43 MB");
+        assert_eq!(format_memory_label(1_073_741_824 - 524_289), "1023 MB");
+        assert_eq!(format_memory_label(1_073_741_824 - 524_288), "1.0 GB");
         assert_eq!(format_memory_label(1_073_741_824), "1.0 GB");
         assert_eq!(format_memory_label(1_500_000_000), "1.4 GB");
         assert_eq!(format_memory_label(1_610_612_736), "1.5 GB");

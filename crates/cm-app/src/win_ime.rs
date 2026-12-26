@@ -16,10 +16,12 @@ mod windows_impl {
         ffi::c_void,
         sync::{Mutex, OnceLock},
     };
-    use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
+    use std::sync::atomic::{AtomicBool, Ordering};
 
-    const GWLP_WNDPROC: i32 = -4;
     const WM_NCDESTROY: u32 = 0x0082;
+    const WM_QUERYENDSESSION: u32 = 0x0011;
+    const WM_ENDSESSION: u32 = 0x0016;
+    const WM_KILLFOCUS: u32 = 0x0008;
     const WM_KEYDOWN: u32 = 0x0100;
     const WM_KEYUP: u32 = 0x0101;
     const WM_CHAR: u32 = 0x0102;
@@ -57,13 +59,24 @@ mod windows_impl {
     const GCS_COMPSTR: isize = 0x0008;
     const GCS_RESULTSTR: isize = 0x0800;
 
-    static SUBCLASSED_HWND: AtomicIsize = AtomicIsize::new(0);
-    static ORIGINAL_WNDPROC: AtomicIsize = AtomicIsize::new(0);
-    static HAS_IME_COMPSTR: AtomicBool = AtomicBool::new(false);
+    const SUBCLASS_ID: usize = 0x434c_4944;
+    static SHUTDOWN_REQUESTED: AtomicBool = AtomicBool::new(false);
     static WINDOW_SIZING: AtomicBool = AtomicBool::new(false);
     static IME_LOG_ENABLED: OnceLock<bool> = OnceLock::new();
     static SIZING_EXIT_TX: OnceLock<Mutex<Option<async_channel::Sender<()>>>> = OnceLock::new();
-    static TOUCH_STATE: Mutex<TouchPanState> = Mutex::new(TouchPanState::new());
+    struct WindowState {
+        has_ime_compstr: AtomicBool,
+        touch: Mutex<TouchPanState>,
+    }
+
+    impl Default for WindowState {
+        fn default() -> Self {
+            Self {
+                has_ime_compstr: AtomicBool::new(false),
+                touch: Mutex::new(TouchPanState::new()),
+            }
+        }
+    }
 
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub(super) struct WheelDeltas {
@@ -104,6 +117,9 @@ mod windows_impl {
         }
 
         pub(super) fn pointer_down(&mut self, pointer_id: u32, x: i32, y: i32) {
+            if self.active_pointer_id.is_some() {
+                self.reset();
+            }
             if self.active_pointer_id.is_none() {
                 self.active_pointer_id = Some(pointer_id);
                 self.start_x = x;
@@ -209,6 +225,7 @@ mod windows_impl {
                 let clamped = raw_v.clamp(i16::MIN as i32, i16::MAX as i32);
                 self.accum_y -= clamped * TOUCH_PIXELS_PER_WHEEL_NOTCH;
                 vertical = clamped as i16;
+                self.accum_x = 0;
             }
             let raw_h = self.accum_x / TOUCH_PIXELS_PER_WHEEL_NOTCH;
             if raw_h.abs() >= TOUCH_MIN_WHEEL_STEP && vertical == 0 {
@@ -270,20 +287,25 @@ mod windows_impl {
         fn GetMessageTime() -> u32;
         fn GetMessagePos() -> u32;
         fn TranslateMessage(msg: *const Msg) -> i32;
-        fn SetWindowLongPtrW(hwnd: isize, index: i32, new_long: isize) -> isize;
-        fn CallWindowProcW(
-            prev: isize,
-            hwnd: isize,
-            msg: u32,
-            wparam: usize,
-            lparam: isize,
-        ) -> isize;
-        fn DefWindowProcW(hwnd: isize, msg: u32, wparam: usize, lparam: isize) -> isize;
         fn InvalidateRect(hwnd: isize, rect: *const u8, erase: i32) -> i32;
         fn ScreenToClient(hwnd: isize, pt: *mut Point) -> i32;
         fn GetPointerType(pointer_id: u32, pointer_type: *mut u32) -> i32;
         fn GetGestureInfo(h_gesture_info: isize, p_gesture_info: *mut GestureInfo) -> i32;
         fn CloseGestureInfoHandle(h_gesture_info: isize) -> i32;
+    }
+
+    #[link(name = "comctl32")]
+    unsafe extern "system" {
+        fn DefSubclassProc(hwnd: isize, msg: u32, wparam: usize, lparam: isize) -> isize;
+        fn SetWindowSubclass(hwnd: isize, callback: Option<unsafe extern "system" fn(isize, u32, usize, isize, usize, usize) -> isize>, id: usize, data: usize) -> i32;
+        fn GetWindowSubclass(hwnd: isize, callback: Option<unsafe extern "system" fn(isize, u32, usize, isize, usize, usize) -> isize>, id: usize, data: *mut usize) -> i32;
+        fn RemoveWindowSubclass(hwnd: isize, callback: Option<unsafe extern "system" fn(isize, u32, usize, isize, usize, usize) -> isize>, id: usize) -> i32;
+    }
+
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn DefWindowProcW(hwnd: isize, msg: u32, wparam: usize, lparam: isize) -> isize;
+        fn GetDpiForWindow(hwnd: isize) -> u32;
     }
 
     #[link(name = "kernel32")]
@@ -321,21 +343,17 @@ mod windows_impl {
         }
     }
 
-    unsafe extern "system" fn ime_wndproc(
+    unsafe extern "system" fn ime_subclass_proc(
         hwnd: isize,
         msg: u32,
         wparam: usize,
         lparam: isize,
+        _subclass_id: usize,
+        ref_data: usize,
     ) -> isize {
-        let orig = ORIGINAL_WNDPROC.load(Ordering::Acquire);
+        let state = unsafe { &*(ref_data as *const WindowState) };
         let call_orig = |m: u32, wp: usize, lp: isize| -> isize {
-            unsafe {
-                if orig != 0 {
-                    CallWindowProcW(orig, hwnd, m, wp, lp)
-                } else {
-                    DefWindowProcW(hwnd, m, wp, lp)
-                }
-            }
+            unsafe { DefSubclassProc(hwnd, m, wp, lp) }
         };
 
         log_ime_message(msg, wparam, lparam);
@@ -402,10 +420,10 @@ mod windows_impl {
                 res
             }
             WM_IME_COMPOSITION => {
-                if lparam == 0 || (lparam & GCS_RESULTSTR) != 0 {
-                    HAS_IME_COMPSTR.store(false, Ordering::Relaxed);
+                if lparam == 0 || ((lparam & GCS_RESULTSTR) != 0 && (lparam & GCS_COMPSTR) == 0) {
+                    state.has_ime_compstr.store(false, Ordering::Relaxed);
                 } else if (lparam & GCS_COMPSTR) != 0 {
-                    HAS_IME_COMPSTR.store(true, Ordering::Relaxed);
+                    state.has_ime_compstr.store(true, Ordering::Relaxed);
                 }
                 if (lparam & GCS_RESULTSTR) != 0 && (lparam & GCS_COMPSTR) == 0 {
                     let result_byte_len = unsafe {
@@ -431,7 +449,7 @@ mod windows_impl {
             }
             WM_IME_ENDCOMPOSITION => {
                 let res = call_orig(msg, wparam, lparam);
-                if HAS_IME_COMPSTR.swap(false, Ordering::Relaxed) {
+                if state.has_ime_compstr.swap(false, Ordering::Relaxed) {
                     let _ = call_orig(WM_IME_COMPOSITION, 0, 0);
                 }
                 res
@@ -459,8 +477,10 @@ mod windows_impl {
                     && pointer_type == PT_TOUCH
                 {
                     let (sx, sy) = unpack_lparam_xy(lparam);
-                    if let Ok(mut state) = TOUCH_STATE.lock() {
-                        state.pointer_down(pointer_id, sx, sy);
+                    let dpi = unsafe { GetDpiForWindow(hwnd) }.max(96) as i32;
+                    let scale = |value: i32| value.saturating_mul(96) / dpi;
+                    if let Ok(mut touch) = state.touch.lock() {
+                        touch.pointer_down(pointer_id, scale(sx), scale(sy));
                     }
                     return 0;
                 }
@@ -473,9 +493,12 @@ mod windows_impl {
                     && pointer_type == PT_TOUCH
                 {
                     let (sx, sy) = unpack_lparam_xy(lparam);
-                    let deltas = TOUCH_STATE
+                    let dpi = unsafe { GetDpiForWindow(hwnd) }.max(96) as i32;
+                    let scale = |value: i32| value.saturating_mul(96) / dpi;
+                    let deltas = state
+                        .touch
                         .lock()
-                        .map(|mut state| state.pointer_update(pointer_id, sx, sy))
+                        .map(|mut touch| touch.pointer_update(pointer_id, scale(sx), scale(sy)))
                         .unwrap_or(WheelDeltas {
                             vertical: 0,
                             horizontal: 0,
@@ -498,9 +521,10 @@ mod windows_impl {
                 if unsafe { GetPointerType(pointer_id, &mut pointer_type) } != 0
                     && pointer_type == PT_TOUCH
                 {
-                    let was_tap = TOUCH_STATE
+                    let was_tap = state
+                        .touch
                         .lock()
-                        .map(|mut state| state.pointer_up(pointer_id))
+                        .map(|mut touch| touch.pointer_up(pointer_id))
                         .unwrap_or(false);
                     if was_tap {
                         let (sx, sy) = unpack_lparam_xy(lparam);
@@ -518,15 +542,16 @@ mod windows_impl {
             }
             WM_POINTERCAPTURECHANGED => {
                 let pointer_id = (wparam & 0xFFFF) as u32;
-                if let Ok(mut state) = TOUCH_STATE.lock() {
-                    let _ = state.pointer_up(pointer_id);
+                if let Ok(mut touch) = state.touch.lock() {
+                    let _ = touch.pointer_up(pointer_id);
                 }
                 call_orig(msg, wparam, lparam)
             }
             WM_GESTURE => {
-                let pointer_active = TOUCH_STATE
+                let pointer_active = state
+                    .touch
                     .lock()
-                    .map(|state| state.has_active_pointer())
+                    .map(|touch| touch.has_active_pointer())
                     .unwrap_or(false);
                 if !pointer_active {
                     let mut info = GestureInfo {
@@ -536,9 +561,12 @@ mod windows_impl {
                     if unsafe { GetGestureInfo(lparam, &mut info) } != 0 && info.dw_id == GID_PAN {
                         let sx = info.pts_location.x as i32;
                         let sy = info.pts_location.y as i32;
-                        let deltas = TOUCH_STATE
+                        let dpi = unsafe { GetDpiForWindow(hwnd) }.max(96) as i32;
+                        let scale = |value: i32| value.saturating_mul(96) / dpi;
+                        let deltas = state
+                            .touch
                             .lock()
-                            .map(|mut state| state.gesture_pan(info.dw_flags, sx, sy))
+                            .map(|mut touch| touch.gesture_pan(info.dw_flags, scale(sx), scale(sy)))
                             .unwrap_or(WheelDeltas {
                                 vertical: 0,
                                 horizontal: 0,
@@ -562,15 +590,25 @@ mod windows_impl {
             }
             WM_NCDESTROY => {
                 let res = call_orig(msg, wparam, lparam);
-                if SUBCLASSED_HWND.load(Ordering::Acquire) == hwnd {
-                    SUBCLASSED_HWND.store(0, Ordering::Release);
-                    ORIGINAL_WNDPROC.store(0, Ordering::Release);
-                    HAS_IME_COMPSTR.store(false, Ordering::Relaxed);
-                    if let Ok(mut state) = TOUCH_STATE.lock() {
-                        state.reset();
-                    }
+                unsafe {
+                    RemoveWindowSubclass(hwnd, Some(ime_subclass_proc), SUBCLASS_ID);
+                    drop(Box::from_raw(ref_data as *mut WindowState));
                 }
                 res
+            }
+            WM_KILLFOCUS | WM_LBUTTONDOWN => {
+                if let Ok(mut touch) = state.touch.lock() {
+                    touch.reset();
+                }
+                call_orig(msg, wparam, lparam)
+            }
+            WM_QUERYENDSESSION => {
+                SHUTDOWN_REQUESTED.store(true, Ordering::Release);
+                call_orig(msg, wparam, lparam)
+            }
+            WM_ENDSESSION => {
+                if wparam != 0 { SHUTDOWN_REQUESTED.store(true, Ordering::Release); }
+                call_orig(msg, wparam, lparam)
             }
             _ => call_orig(msg, wparam, lparam),
         }
@@ -680,16 +718,19 @@ mod windows_impl {
             if found == 0 {
                 return;
             }
-            if SUBCLASSED_HWND.load(Ordering::Acquire) == found {
+            let mut existing = 0usize;
+            if GetWindowSubclass(found, Some(ime_subclass_proc), SUBCLASS_ID, &mut existing) != 0 {
                 return;
             }
-            let proc_addr = ime_wndproc as *const () as isize;
-            let prev = SetWindowLongPtrW(found, GWLP_WNDPROC, proc_addr);
-            if prev != 0 && prev != proc_addr {
-                ORIGINAL_WNDPROC.store(prev, Ordering::Release);
-                SUBCLASSED_HWND.store(found, Ordering::Release);
+            let state = Box::into_raw(Box::new(WindowState::default()));
+            if SetWindowSubclass(found, Some(ime_subclass_proc), SUBCLASS_ID, state as usize) == 0 {
+                drop(Box::from_raw(state));
             }
         }
+    }
+
+    pub(crate) fn is_system_shutdown_requested() -> bool {
+        SHUTDOWN_REQUESTED.load(Ordering::Acquire)
     }
 }
 
@@ -708,6 +749,11 @@ pub(crate) fn subscribe_window_sizing_exit() -> async_channel::Receiver<()> {
     windows_impl::subscribe_window_sizing_exit()
 }
 
+#[cfg(target_os = "windows")]
+pub(crate) fn is_system_shutdown_requested() -> bool {
+    windows_impl::is_system_shutdown_requested()
+}
+
 #[cfg(not(target_os = "windows"))]
 pub(crate) fn install_on_current_window() {}
 
@@ -720,6 +766,11 @@ pub(crate) fn is_window_sizing() -> bool {
 pub(crate) fn subscribe_window_sizing_exit() -> async_channel::Receiver<()> {
     let (_tx, rx) = async_channel::bounded(1);
     rx
+}
+
+#[cfg(not(target_os = "windows"))]
+pub(crate) fn is_system_shutdown_requested() -> bool {
+    false
 }
 
 #[cfg(all(test, target_os = "windows"))]

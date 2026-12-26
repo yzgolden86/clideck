@@ -27,6 +27,9 @@ jobs:
 
       - name: Resolve and validate version
         id: meta
+        env:
+          GITHUB_REF_VALUE: ${{ github.ref }}
+          GITHUB_REF_NAME_VALUE: ${{ github.ref_name }}
         run: |
           $cargo = Get-Content -Raw Cargo.toml
           if ($cargo -notmatch '(?m)^version\s*=\s*"([^"]+)"') {
@@ -34,8 +37,8 @@ jobs:
           }
           $cargoVersion = $Matches[1]
 
-          if ("${{ github.ref }}" -like "refs/tags/v*") {
-            $tag = "${{ github.ref_name }}"
+          if ($env:GITHUB_REF_VALUE -like "refs/tags/v*") {
+            $tag = $env:GITHUB_REF_NAME_VALUE
             $tagVersion = $tag.TrimStart('v', 'V')
             if ($tagVersion -ne $cargoVersion) {
               throw "Tag version ($tagVersion) does not match Cargo.toml workspace version ($cargoVersion). Please bump Cargo.toml before tagging so the in-app updater stays in sync."
@@ -58,10 +61,12 @@ jobs:
         uses: Swatinem/rust-cache@v2
 
       - name: Run workspace tests
-        run: cargo test --workspace
+        env:
+          RUSTFLAGS: -Dwarnings
+        run: cargo test --workspace --locked
 
       - name: Build release binary
-        run: cargo build --release -p cm-app
+        run: cargo build --release --locked -p cm-app
 
       - name: Sign release binary (optional)
         env:
@@ -75,6 +80,9 @@ jobs:
             Write-Host "No code signing certificate configured; skipping binary signing."
             exit 0
           }
+          if ([string]::IsNullOrWhiteSpace($env:WINDOWS_SIGN_PASSWORD)) {
+            throw "WINDOWS_SIGN_PASSWORD must be set when signing is enabled."
+          }
           $signtool = Get-ChildItem "C:\Program Files (x86)\Windows Kits\10\bin\*\x64\signtool.exe" |
             Sort-Object FullName -Descending | Select-Object -First 1
           if (-not $signtool) { throw "signtool.exe not found on runner" }
@@ -82,15 +90,17 @@ jobs:
           [IO.File]::WriteAllBytes($pfx, [Convert]::FromBase64String($env:WINDOWS_SIGN_PFX_BASE64))
           try {
             & $signtool.FullName sign /fd SHA256 /f $pfx /p $env:WINDOWS_SIGN_PASSWORD `
-              /tr http://timestamp.digicert.com /td SHA256 target\release\clideck.exe
+              /tr https://timestamp.digicert.com /td SHA256 target\release\clideck.exe
             if ($LASTEXITCODE -ne 0) { throw "signtool failed for clideck.exe" }
           } finally {
             Remove-Item $pfx -Force -ErrorAction SilentlyContinue
           }
 
       - name: Build Windows installer (Inno Setup)
+        env:
+          META_VERSION: ${{ steps.meta.outputs.version }}
         run: |
-          $version = "${{ steps.meta.outputs.version }}"
+          $version = $env:META_VERSION
           $candidates = @(
             (Get-Command iscc -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Source),
             "C:\Program Files (x86)\Inno Setup 7\ISCC.exe",
@@ -121,12 +131,16 @@ jobs:
         env:
           WINDOWS_SIGN_PFX_BASE64: ${{ secrets.WINDOWS_SIGN_PFX_BASE64 }}
           WINDOWS_SIGN_PASSWORD: ${{ secrets.WINDOWS_SIGN_PASSWORD }}
+          META_VERSION: ${{ steps.meta.outputs.version }}
         run: |
           if (-not $env:WINDOWS_SIGN_PFX_BASE64) {
             Write-Host "No code signing certificate configured; skipping installer signing."
             exit 0
           }
-          $version = "${{ steps.meta.outputs.version }}"
+          if ([string]::IsNullOrWhiteSpace($env:WINDOWS_SIGN_PASSWORD)) {
+            throw "WINDOWS_SIGN_PASSWORD must be set when signing is enabled."
+          }
+          $version = $env:META_VERSION
           $installer = "target\installer\CliDeck-Setup-$version-x64.exe"
           $signtool = Get-ChildItem "C:\Program Files (x86)\Windows Kits\10\bin\*\x64\signtool.exe" |
             Sort-Object FullName -Descending | Select-Object -First 1
@@ -135,18 +149,22 @@ jobs:
           [IO.File]::WriteAllBytes($pfx, [Convert]::FromBase64String($env:WINDOWS_SIGN_PFX_BASE64))
           try {
             & $signtool.FullName sign /fd SHA256 /f $pfx /p $env:WINDOWS_SIGN_PASSWORD `
-              /tr http://timestamp.digicert.com /td SHA256 $installer
+              /tr https://timestamp.digicert.com /td SHA256 $installer
             if ($LASTEXITCODE -ne 0) { throw "signtool failed for installer" }
           } finally {
             Remove-Item $pfx -Force -ErrorAction SilentlyContinue
           }
 
       - name: Generate SHA256 checksums
+        env:
+          META_VERSION: ${{ steps.meta.outputs.version }}
         run: |
-          $version = "${{ steps.meta.outputs.version }}"
+          $version = $env:META_VERSION
           $installer = Get-Item "target\installer\CliDeck-Setup-$version-x64.exe"
           $hash = (Get-FileHash -Path $installer.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
-          "$hash  $($installer.Name)" | Set-Content -Path "target\installer\SHA256SUMS.txt" -Encoding utf8
+          $checksum = "$hash  $($installer.Name)`n"
+          $utf8NoBom = [System.Text.UTF8Encoding]::new($false)
+          [System.IO.File]::WriteAllText("target\installer\SHA256SUMS.txt", $checksum, $utf8NoBom)
           Get-Content "target\installer\SHA256SUMS.txt"
 
       - name: Upload installer build artifacts
@@ -162,9 +180,11 @@ jobs:
         if: steps.meta.outputs.is_release == 'true'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          META_VERSION: ${{ steps.meta.outputs.version }}
+          META_TAG: ${{ steps.meta.outputs.tag }}
         run: |
-          $version = "${{ steps.meta.outputs.version }}"
-          $tag = "${{ steps.meta.outputs.tag }}"
+          $version = $env:META_VERSION
+          $tag = $env:META_TAG
           $installer = "target\installer\CliDeck-Setup-$version-x64.exe"
           $sums = "target\installer\SHA256SUMS.txt"
 

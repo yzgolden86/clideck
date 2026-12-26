@@ -112,6 +112,43 @@ fn selection_find_query(text: &str) -> Option<String> {
     text.lines().map(str::trim).find(|line| !line.is_empty()).map(str::to_owned)
 }
 
+fn next_search_index(current: usize, count: usize, delta: i32) -> usize {
+    (current as i64 - i64::from(delta)).rem_euclid(count.max(1) as i64) as usize
+}
+
+fn quiet_timer_active(cancelled: bool, state: SessionState) -> bool {
+    !cancelled && state == SessionState::Running
+}
+
+fn ordinary_click_allowed(was_focused: bool, alternate_screen: bool, modifiers: Modifiers) -> bool {
+    was_focused && !alternate_screen && !modifiers.control && !modifiers.shift && !modifiers.alt
+}
+
+#[derive(Default)]
+struct ReportedButtons([Option<KeyModifiers>; 3]);
+
+impl ReportedButtons {
+    fn report(
+        &mut self,
+        button: u8,
+        release: bool,
+        reporting: bool,
+        modifiers: KeyModifiers,
+    ) -> Option<KeyModifiers> {
+        if release {
+            let pressed = self.0.get_mut(button as usize)?.take()?;
+            return reporting.then_some(pressed);
+        }
+        if !reporting || modifiers.shift {
+            return None;
+        }
+        if let Some(held) = self.0.get_mut(button as usize) {
+            *held = Some(modifiers);
+        }
+        Some(modifiers)
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, gpui::Action)]
 #[action(namespace = terminal, no_json)]
 struct SendKey {
@@ -121,6 +158,16 @@ struct SendKey {
     shift: bool,
 }
 actions!(terminal, [Copy, Paste, SelectAll, ClearScrollback]);
+
+const CONTROL_KEYS: &[(&str, &str)] = &[
+    ("ctrl-space", "space"),
+    ("ctrl-[", "["),
+    ("ctrl-\\", "\\"),
+    ("ctrl-]", "]"),
+    ("ctrl-^", "^"),
+    ("ctrl-shift-6", "^"),
+    ("ctrl-_", "_"),
+];
 
 pub(super) fn bind_keys(cx: &mut App) {
     let mut bindings = Vec::new();
@@ -197,9 +244,9 @@ pub(super) fn bind_keys(cx: &mut App) {
             Some("Terminal"),
         ));
     }
-    for key in ["space", "[", "]", "_"] {
-        bindings.push(KeyBinding::new(
-            &format!("ctrl-{key}"),
+    for &(binding, key) in CONTROL_KEYS {
+        let control_binding = KeyBinding::new(
+            binding,
             SendKey {
                 key: key.into(),
                 control: true,
@@ -207,7 +254,12 @@ pub(super) fn bind_keys(cx: &mut App) {
                 shift: false,
             },
             Some("Terminal"),
-        ));
+        );
+        if key == "\\" {
+            cx.defer(move |cx| cx.bind_keys([control_binding]));
+        } else {
+            bindings.push(control_binding);
+        }
     }
     bindings.push(KeyBinding::new("ctrl-shift-c", Copy, Some("Terminal")));
     bindings.push(KeyBinding::new("ctrl-insert", Copy, Some("Terminal")));
@@ -228,6 +280,10 @@ struct Composition {
     selected: Range<usize>,
 }
 impl Composition {
+    fn active(&self) -> bool {
+        !self.text.is_empty()
+    }
+
     fn byte(text: &str, offset: usize) -> usize {
         let mut utf16 = 0;
         for (byte, ch) in text.char_indices() {
@@ -248,6 +304,44 @@ impl Composition {
         self.selected = selected
             .map(|r| base + r.start.min(len)..base + r.end.min(len))
             .unwrap_or(base + len..base + len);
+    }
+}
+
+type GridSize = (u16, u16);
+
+#[derive(Default)]
+struct ResizeSync {
+    synced_size: Option<GridSize>,
+    pending: Option<GridSize>,
+    seq: u64,
+}
+
+impl ResizeSync {
+    fn needs_request(&self, target: GridSize) -> bool {
+        self.pending.or(self.synced_size) != Some(target)
+    }
+
+    fn request(&mut self, previous: GridSize, target: GridSize) -> u64 {
+        self.cancel(Some(previous));
+        self.pending = (previous != target).then_some(target);
+        self.seq
+    }
+
+    fn cancel(&mut self, actual: Option<GridSize>) {
+        self.seq = self.seq.wrapping_add(1);
+        self.pending = None;
+        self.synced_size = actual;
+    }
+
+    fn finish(&mut self, seq: u64, target: GridSize, applied: bool) -> bool {
+        if self.seq != seq || self.pending != Some(target) {
+            return false;
+        }
+        self.pending = None;
+        if applied {
+            self.synced_size = Some(target);
+        }
+        true
     }
 }
 
@@ -321,9 +415,7 @@ pub(super) struct TerminalView {
     cursor_bounds: Option<Bounds<Pixels>>,
     metrics: GridMetrics,
     spawned_size: (u16, u16),
-    synced_size: Option<(u16, u16)>,
-    pending_resize: Option<(u16, u16)>,
-    resize_seq: u64,
+    resize: ResizeSync,
     was_layout_dragging: bool,
     cached_snapshot: Option<(u64, Arc<RenderSnapshot>)>,
     last_populated_frame: Option<(Arc<RenderSnapshot>, u64, usize)>,
@@ -334,6 +426,9 @@ pub(super) struct TerminalView {
     display_offset: usize,
     selecting: Option<(i32, usize)>,
     selection_anchor: Option<(i32, usize)>,
+    mouse_down_pos: Option<Point<Pixels>>,
+    reported_buttons: ReportedButtons,
+    drag_selecting: bool,
     pending_click_cursor: Option<(i32, usize)>,
     cursor_move_seq: u64,
     menu: Option<Point<Pixels>>,
@@ -445,8 +540,7 @@ impl TerminalView {
                 match session {
                     Ok(session) => {
                         session.set_theme_colors(this.term_colors.fg_rgb, this.term_colors.bg_rgb);
-                        this.pending_resize = None;
-                        this.synced_size = None;
+                        this.resize = ResizeSync::default();
                         this.cached_snapshot = None;
                         this.shaped_frame_cache = None;
                         this.state = session.state();
@@ -490,15 +584,16 @@ impl TerminalView {
                     .await;
                 let keep_going = this
                     .update(cx, |this, cx| {
-                        if this.cancelled.load(Ordering::Acquire) {
+                        if !quiet_timer_active(this.cancelled.load(Ordering::Acquire), this.state) {
                             return false;
                         }
-                        if matches!(this.agent.status, AgentStatus::Running)
+                        if this.session.as_ref().is_some_and(|session| session.state() != SessionState::Running)
+                            || matches!(this.agent.status, AgentStatus::Running)
                             || this.agent.active_subagents() > 0
                         {
                             this.refresh_agent_telemetry(cx);
                         }
-                        true
+                        this.running()
                     })
                     .unwrap_or(false);
                 if !keep_going {
@@ -546,9 +641,7 @@ impl TerminalView {
                 18.,
             ),
             spawned_size: (spawn_cols, spawn_rows),
-            synced_size: None,
-            pending_resize: None,
-            resize_seq: 0,
+            resize: ResizeSync::default(),
             was_layout_dragging: false,
             cached_snapshot: None,
             last_populated_frame: None,
@@ -559,6 +652,9 @@ impl TerminalView {
             display_offset: 0,
             selecting: None,
             selection_anchor: None,
+            mouse_down_pos: None,
+            reported_buttons: ReportedButtons::default(),
+            drag_selecting: false,
             pending_click_cursor: None,
             cursor_move_seq: 0,
             menu: None,
@@ -669,25 +765,25 @@ impl TerminalView {
             .as_ref()
             .map(|s| s.search_matches(query))
             .unwrap_or_default();
-        self.search_index = self.search_matches.len().saturating_sub(1);
-        if let (Some(session), Some(&(line, _, _))) =
-            (&self.session, self.search_matches.get(self.search_index))
-        {
-            let _ = session.scroll_to_line(line);
-        }
-        cx.notify();
+        self.search_index = 0;
+        self.reveal_search_result(cx);
     }
 
     pub fn step_search(&mut self, delta: i32, cx: &mut Context<Self>) {
         if self.search_matches.is_empty() {
             return;
         }
-        let len = self.search_matches.len() as i32;
-        self.search_index = (self.search_index as i32 + delta).rem_euclid(len) as usize;
+        self.search_index = next_search_index(self.search_index, self.search_matches.len(), delta);
+        self.reveal_search_result(cx);
+    }
+
+    fn reveal_search_result(&mut self, cx: &mut Context<Self>) {
+        self.cancel_cursor_move();
         if let (Some(session), Some(&(line, _, _))) =
             (&self.session, self.search_matches.get(self.search_index))
         {
             let _ = session.scroll_to_line(line);
+            self.display_offset = session.display_offset();
         }
         cx.notify();
     }
@@ -706,6 +802,7 @@ impl TerminalView {
         needle: Option<&str>,
         cx: &mut Context<Self>,
     ) -> Option<cm_terminal::TimelineJumpResult> {
+        self.cancel_cursor_move();
         let session = self.session.as_ref()?;
         let res = session.scroll_to_abs_line(abs_line, needle).ok()?;
         self.display_offset = res.display_offset;
@@ -733,11 +830,17 @@ impl TerminalView {
     }
 
     pub fn scroll_to_bottom(&mut self, cx: &mut Context<Self>) {
+        self.cancel_cursor_move();
         if let Some(session) = &self.session {
             let _ = session.scroll_to_bottom();
             self.display_offset = 0;
             cx.notify();
         }
+    }
+
+    fn cancel_cursor_move(&mut self) {
+        self.pending_click_cursor = None;
+        self.cursor_move_seq = self.cursor_move_seq.wrapping_add(1);
     }
 
     pub fn set_broadcast_state(&mut self, available: bool, active: bool) {
@@ -759,7 +862,7 @@ impl TerminalView {
     }
 
     fn write_local(&mut self, bytes: &[u8], cx: &mut Context<Self>) -> bool {
-        self.cursor_move_seq = self.cursor_move_seq.wrapping_add(1);
+        self.cancel_cursor_move();
         let is_submit = bytes == b"\r" || bytes == b"\n" || bytes == b"\r\n";
         self.agent.note_user_input(is_submit, Instant::now());
         self.resize_hold = None;
@@ -767,6 +870,7 @@ impl TerminalView {
         let mut written = false;
         if let Some(session) = &self.session {
             let _ = session.scroll_to_bottom();
+            self.display_offset = 0;
             let _ = session.clear_selection();
             match session.write_bytes(bytes) {
                 Ok(()) => written = true,
@@ -783,7 +887,6 @@ impl TerminalView {
         self.blank_flash_hold = None;
         let mut written = false;
         if let Some(session) = &self.session {
-            let _ = session.scroll_to_bottom();
             let _ = session.clear_selection();
             match session.write_bytes(bytes) {
                 Ok(()) => written = true,
@@ -813,8 +916,9 @@ impl TerminalView {
             self.display_offset = 0;
             self.selection_anchor = None;
             self.selecting = None;
-            self.pending_click_cursor = None;
-            self.cursor_move_seq = self.cursor_move_seq.wrapping_add(1);
+            self.mouse_down_pos = None;
+            self.drag_selecting = false;
+            self.cancel_cursor_move();
         }
         cx.notify();
     }
@@ -888,66 +992,76 @@ impl TerminalView {
         )));
     }
 
-    fn send_cursor_arrows(&mut self, delta: isize, cx: &mut Context<Self>) -> usize {
-        if delta == 0 {
-            return 0;
-        }
-        let Some(session) = &self.session else {
-            return 0;
-        };
-        let modes = session.modes();
-        let seq: &[u8] = if delta > 0 {
-            if modes.app_cursor {
-                b"\x1bOC"
-            } else {
-                b"\x1b[C"
-            }
-        } else if modes.app_cursor {
-            b"\x1bOD"
-        } else {
-            b"\x1b[D"
-        };
-        let steps = delta.unsigned_abs().min(512);
-        let mut buf = Vec::with_capacity(seq.len() * steps);
-        for _ in 0..steps {
-            buf.extend_from_slice(seq);
-        }
-        if self.write_cursor_navigation(&buf, cx) {
-            steps
-        } else {
-            0
-        }
+    fn send_cursor_arrows(&mut self, seq: u64, delta: isize, cx: &mut Context<Self>) -> bool {
+        self.send_arrow_batch(seq, ArrowBurst::new(delta, None), cx)
     }
 
-    fn send_vertical_arrows(&mut self, row_delta: i32, cx: &mut Context<Self>) -> usize {
-        if row_delta == 0 {
-            return 0;
+    fn send_cross_line_arrows(
+        &mut self,
+        seq: u64,
+        delta: isize,
+        initial: (i32, usize),
+        target: (i32, usize),
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let phase = CursorMovePhase::HorizontalSettle {
+            last_delta_abs: delta.unsigned_abs(),
+            settle_polls: 0,
+        };
+        self.send_arrow_batch(seq, ArrowBurst::new(delta, Some((initial, target, phase))), cx)
+    }
+
+    fn send_vertical_arrows(
+        &mut self,
+        seq: u64,
+        row_delta: i32,
+        initial: (i32, usize),
+        target: (i32, usize),
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let phase = CursorMovePhase::VerticalJump { settle_polls: 0 };
+        let burst = ArrowBurst::new(row_delta as isize, Some((initial, target, phase)));
+        self.send_arrow_batch(seq, burst, cx)
+    }
+
+    fn send_arrow_batch(&mut self, seq: u64, mut burst: ArrowBurst, cx: &mut Context<Self>) -> bool {
+        if self.cancelled.load(Ordering::Acquire) || self.cursor_move_seq != seq || self.composition.active() {
+            return false;
         }
         let Some(session) = &self.session else {
-            return 0;
+            return false;
         };
+        if session.display_offset() != 0 {
+            return false;
+        }
         let modes = session.modes();
-        let seq: &[u8] = if row_delta > 0 {
-            if modes.app_cursor {
-                b"\x1bOB"
-            } else {
-                b"\x1b[B"
-            }
-        } else if modes.app_cursor {
-            b"\x1bOA"
-        } else {
-            b"\x1b[A"
+        let bare_prompt = !modes.alternate_screen && session.is_at_windows_shell_prompt();
+        if burst.vertical() && bare_prompt {
+            return false;
+        }
+        let Some(bytes) = burst.next_chunk(modes.app_cursor && !bare_prompt) else {
+            return false;
         };
-        let steps = row_delta.unsigned_abs().min(32) as usize;
-        let mut buf = Vec::with_capacity(seq.len() * steps);
-        for _ in 0..steps {
-            buf.extend_from_slice(seq);
+        if !self.write_cursor_navigation(&bytes, cx) {
+            return false;
         }
-        if self.write_cursor_navigation(&buf, cx) {
-            steps
-        } else {
-            0
+        if burst.remaining > 0 {
+            cx.spawn(async move |this, cx| {
+                cx.background_executor().timer(Duration::from_millis(12)).await;
+                let _ = this.update(cx, |this, cx| this.send_arrow_batch(seq, burst, cx));
+            })
+            .detach();
+        } else if let Some((initial, target, phase)) = burst.refine {
+            let delay = match phase {
+                CursorMovePhase::VerticalJump { .. } => 35,
+                CursorMovePhase::HorizontalSettle { last_delta_abs, .. } if last_delta_abs > 120 => 80,
+                CursorMovePhase::HorizontalSettle { .. } => 45,
+            };
+            self.schedule_cursor_move_refine(
+                seq, target, initial, initial, phase, Duration::from_millis(delay), cx,
+            );
         }
+        true
     }
 
     fn schedule_cursor_move_refine(
@@ -982,7 +1096,7 @@ impl TerminalView {
         phase: CursorMovePhase,
         cx: &mut Context<Self>,
     ) {
-        if self.cursor_move_seq != seq || self.display_offset != 0 {
+        if self.cursor_move_seq != seq || self.composition.active() {
             return;
         }
         let Some(session) = &self.session else {
@@ -991,11 +1105,13 @@ impl TerminalView {
         let Ok(snapshot) = session.snapshot() else {
             return;
         };
-        let cursor = snapshot.cursor;
-        if !cursor.visible {
+        self.display_offset = snapshot.display_offset;
+        if snapshot.display_offset != 0 {
             return;
         }
-        let cur = (cursor.line, cursor.column);
+        let Some(cur) = resolve_live_cursor(&snapshot, session, target.0) else {
+            return;
+        };
         match phase {
             CursorMovePhase::VerticalJump { settle_polls } => {
                 // Fast path: vertical arrows already landed directly on the target row!
@@ -1003,7 +1119,7 @@ impl TerminalView {
                     let line_cells = session.line_text_with_cols(cur.0);
                     let delta = count_cursor_steps(&line_cells, cur.1, target.1);
                     if delta != 0 && delta.unsigned_abs() <= 256 {
-                        let _ = self.send_cursor_arrows(delta, cx);
+                        let _ = self.send_cursor_arrows(seq, delta, cx);
                     }
                     return;
                 }
@@ -1027,7 +1143,7 @@ impl TerminalView {
                 }
                 // Settled on a different row (either CLI ignored Up/Down, or jumped by logical
                 // paragraph leaving 1 wrapped row to close): finish cleanly with Left/Right.
-                let region_lines = session.cursor_region_lines(cur.0, 16);
+                let region_lines = session.cursor_region_lines(cur.0, 40);
                 let Some(region) = detect_input_region(&region_lines, cur.0) else {
                     return;
                 };
@@ -1039,22 +1155,7 @@ impl TerminalView {
                 if abs == 0 {
                     return;
                 }
-                let steps = self.send_cursor_arrows(delta, cx);
-                if steps > 0 {
-                    let delay = Duration::from_millis(if steps > 120 { 80 } else { 45 });
-                    self.schedule_cursor_move_refine(
-                        seq,
-                        target,
-                        cur,
-                        cur,
-                        CursorMovePhase::HorizontalSettle {
-                            last_delta_abs: abs,
-                            settle_polls: 0,
-                        },
-                        delay,
-                        cx,
-                    );
-                }
+                self.send_cross_line_arrows(seq, delta, cur, target, cx);
             }
             CursorMovePhase::HorizontalSettle {
                 last_delta_abs,
@@ -1089,11 +1190,11 @@ impl TerminalView {
                     let line_cells = session.line_text_with_cols(cur.0);
                     let delta = count_cursor_steps(&line_cells, cur.1, target.1);
                     if delta != 0 && delta.unsigned_abs() <= 80 {
-                        let _ = self.send_cursor_arrows(delta, cx);
+                        let _ = self.send_cursor_arrows(seq, delta, cx);
                     }
                     return;
                 }
-                let region_lines = session.cursor_region_lines(cur.0, 16);
+                let region_lines = session.cursor_region_lines(cur.0, 40);
                 let Some(region) = detect_input_region(&region_lines, cur.0) else {
                     return;
                 };
@@ -1103,48 +1204,77 @@ impl TerminalView {
                 let delta = count_cross_line_steps(&region_lines, &region, cur, target);
                 let abs = delta.unsigned_abs();
                 if abs > 0 && abs < last_delta_abs {
-                    let _ = self.send_cursor_arrows(delta, cx);
+                    let _ = self.send_cursor_arrows(seq, delta, cx);
                 }
             }
         }
     }
 
     /// Move shell/CLI input cursor to the clicked cell inside the active input region.
+    /// - Resolves either the hardware cursor (`SHOW_CURSOR`) or a unique software inverse-video
+    ///   block cursor inside the input box (for Claude Code / Ink / OpenCode / Bubbletea).
     /// - Inside multi-line TUI input boxes (`agy`, `codex`, `claude`, etc.), jumps vertically
     ///   first using strictly bounded `Up`/`Down` arrows (instant single-frame jump instead of
     ///   crawling character-by-character across paragraphs, never exceeding box bounds so
     ///   command history is never recalled), then snaps horizontally on the target line.
     /// - In bare shells (`pwsh`, `bash`, `cmd`), uses pure `Left`/`Right` arrows so shell
     ///   command history is never triggered, with stationary-settle micro-correction.
-    fn move_cursor_to_click(&mut self, cell: (i32, usize), cx: &mut Context<Self>) -> bool {
-        if self.display_offset != 0 {
-            return false;
-        }
+    fn move_cursor_to_click(&mut self, cell: (i32, usize), explicit_alt: bool, cx: &mut Context<Self>) -> bool {
         let Some(session) = &self.session else {
             return false;
         };
         let Ok(snapshot) = session.snapshot() else {
             return false;
         };
-        let cursor = snapshot.cursor;
-        if !cursor.visible {
+        self.display_offset = snapshot.display_offset;
+        if self.composition.active() || snapshot.display_offset != 0
+            || (!explicit_alt && snapshot.alternate_screen)
+        {
             return false;
         }
+        let Some(initial) = resolve_live_cursor(&snapshot, session, cell.0) else {
+            return false;
+        };
         self.cursor_move_seq = self.cursor_move_seq.wrapping_add(1);
         let seq = self.cursor_move_seq;
 
-        if cell.0 == cursor.line {
-            let line_cells = session.line_text_with_cols(cursor.line);
-            let delta = count_cursor_steps(&line_cells, cursor.column, cell.1);
+        let region_lines = session.cursor_region_lines(initial.0, 40);
+        let detected_region = detect_input_region(&region_lines, initial.0);
+
+        if cell.0 == initial.0 {
+            let line_cells = region_lines
+                .iter()
+                .find(|info| info.line == initial.0)
+                .map(|info| info.cells.as_slice());
+            let fallback_cells;
+            let cells = match line_cells {
+                Some(slice) => slice,
+                None => {
+                    fallback_cells = session.line_text_with_cols(initial.0);
+                    &fallback_cells
+                }
+            };
+            // Clamp clicks past the end of text on the current line so multi-line prompts never
+            // spill extra Right arrows onto the next row.
+            let target_col = if let Some(row) = detected_region.as_ref().and_then(|r| r.row(initial.0)) {
+                cell.1.clamp(row.left_col.min(initial.1), row.right_col.max(initial.1))
+            } else if let Some(info) = region_lines.iter().find(|i| i.line == initial.0) {
+                let left = detect_shell_prompt_end(info)
+                    .or_else(|| detect_tui_prompt_end(&info.cells, 0, info.columns))
+                    .unwrap_or(0);
+                let right = row_last_content_end(&info.cells, left, info.columns).max(initial.1);
+                cell.1.clamp(left.min(initial.1), right)
+            } else {
+                cell.1
+            };
+            let delta = count_cursor_steps(cells, initial.1, target_col);
             if delta == 0 {
                 return true;
             }
-            let _ = self.send_cursor_arrows(delta, cx);
-            return true;
+            return self.send_cursor_arrows(seq, delta, cx);
         }
 
-        let region_lines = session.cursor_region_lines(cursor.line, 16);
-        let Some(region) = detect_input_region(&region_lines, cursor.line) else {
+        let Some(region) = detected_region else {
             return false;
         };
         if cell.0 < region.top_line || cell.0 > region.bottom_line {
@@ -1163,45 +1293,16 @@ impl TerminalView {
             cell.1.clamp(target_row.left_col, target_row.right_col),
         );
         let target = (cell.0, target_col);
-        let initial = (cursor.line, cursor.column);
 
-        if let Some(row_delta) = bounded_tui_vertical_jump(&region, cursor.line, target.0) {
-            let steps = self.send_vertical_arrows(row_delta, cx);
-            if steps > 0 {
-                self.schedule_cursor_move_refine(
-                    seq,
-                    target,
-                    initial,
-                    initial,
-                    CursorMovePhase::VerticalJump { settle_polls: 0 },
-                    Duration::from_millis(35),
-                    cx,
-                );
-            }
-            return true;
+        if region.is_tui_box {
+            let Some(row_delta) = safe_tui_vertical_jump(&region_lines, &region, initial.0, target.0) else {
+                return false;
+            };
+            return self.send_vertical_arrows(seq, row_delta, initial, target, cx);
         }
 
         let delta = count_cross_line_steps(&region_lines, &region, initial, target);
-        if delta == 0 {
-            return true;
-        }
-        let steps = self.send_cursor_arrows(delta, cx);
-        if steps > 0 {
-            let delay = Duration::from_millis(if steps > 120 { 80 } else { 45 });
-            self.schedule_cursor_move_refine(
-                seq,
-                target,
-                initial,
-                initial,
-                CursorMovePhase::HorizontalSettle {
-                    last_delta_abs: delta.unsigned_abs(),
-                    settle_polls: 0,
-                },
-                delay,
-                cx,
-            );
-        }
-        true
+        delta == 0 || self.send_cross_line_arrows(seq, delta, initial, target, cx)
     }
 
     fn detect_link_at(&self, cell: (i32, usize)) -> Option<(String, usize, usize)> {
@@ -1269,15 +1370,7 @@ impl TerminalView {
 
     fn open_link_target(&self, target: &str) -> Result<String, String> {
         if target.starts_with("http://") || target.starts_with("https://") {
-            #[cfg(windows)]
-            {
-                use std::os::windows::process::CommandExt;
-                std::process::Command::new("cmd.exe")
-                    .args(["/D", "/C", "start", "", target])
-                    .creation_flags(0x0800_0000)
-                    .spawn()
-                    .map_err(|e| e.to_string())?;
-            }
+            crate::ui::open_external_target(target)?;
             return Ok(format!("已在浏览器打开 {target}"));
         }
         let path = std::path::PathBuf::from(target);
@@ -1286,15 +1379,7 @@ impl TerminalView {
             return Ok(format!("已打开目录 {}", path.display()));
         }
         if path.is_file() {
-            #[cfg(windows)]
-            {
-                use std::os::windows::process::CommandExt;
-                std::process::Command::new("cmd.exe")
-                    .args(["/D", "/C", "start", "", &path.to_string_lossy()])
-                    .creation_flags(0x0800_0000)
-                    .spawn()
-                    .map_err(|e| e.to_string())?;
-            }
+            crate::ui::open_external_target(&path.to_string_lossy())?;
             return Ok(format!("已打开文件 {}", path.display()));
         }
         Err(format!("路径不存在：{target}"))
@@ -1348,7 +1433,7 @@ impl TerminalView {
             cx.emit(TerminalEvent::NeedsAttention);
         }
     }
-    pub fn shutdown(&mut self) {
+    pub fn shutdown(&mut self, cx: &mut Context<Self>) {
         self.cancelled.store(true, Ordering::Release);
         self.resize_hold = None;
         self.blank_flash_hold = None;
@@ -1358,7 +1443,13 @@ impl TerminalView {
         if let Some(session) = &self.session {
             session.resize_handle().next_seq();
         }
-        self.session.take();
+        if let Some(session) = self.session.take() {
+            cx.background_executor()
+                .spawn(async move {
+                    drop(session);
+                })
+                .detach();
+        }
         self.state = SessionState::Exited(None);
     }
 
@@ -1374,14 +1465,12 @@ impl TerminalView {
             || !handle.is_latest(handle_seq)
             || (self.metrics.columns, self.metrics.rows) != target
         {
+            self.resize.finish(self.resize.seq, target, false);
             return;
         }
         if self.layout_dragging || crate::win_ime::is_window_sizing() {
             self.was_layout_dragging = true;
-            if self.pending_resize == Some(target) {
-                self.pending_resize = None;
-                self.resize_seq = self.resize_seq.wrapping_add(1);
-            }
+            self.resize.finish(self.resize.seq, target, false);
             return;
         }
         let Some(session) = self
@@ -1389,6 +1478,7 @@ impl TerminalView {
             .as_ref()
             .filter(|session| matches!(session.state(), SessionState::Running))
         else {
+            self.resize.finish(self.resize.seq, target, false);
             return;
         };
 
@@ -1473,13 +1563,11 @@ impl TerminalView {
             }
         }
         let verify_width = should_verify_width_redraw(previous.0, target.0, is_herdr, is_agy);
-        let view_seq = self.resize_seq;
+        let view_seq = self.resize.seq;
         let cancelled = self.cancelled.clone();
         let worker_cancelled = cancelled.clone();
         let verify_handle = handle.clone();
         self.agent.note_resize(Instant::now());
-        self.pending_resize = None;
-        self.synced_size = Some(target);
 
         let resize = cx
             .background_executor()
@@ -1494,24 +1582,25 @@ impl TerminalView {
             });
         cx.spawn(async move |this, cx| {
             let (resize_result, deferred_for_window_drag) = resize.await;
-            if deferred_for_window_drag {
-                let _ = this.update(cx, |this, cx| {
-                    if !cancelled.load(Ordering::Acquire)
-                        && !this.cancelled.load(Ordering::Acquire)
-                        && this.resize_seq == view_seq
-                        && verify_handle.is_latest(handle_seq)
-                        && this.synced_size == Some(target)
-                    {
-                        this.synced_size = Some(previous);
-                        this.pending_resize = None;
-                        this.was_layout_dragging = true;
-                        this.resize_hold = None;
-                        cx.notify();
+            let committed = this.update(cx, |this, cx| {
+                if cancelled.load(Ordering::Acquire) || this.resize.seq != view_seq {
+                    return false;
+                }
+                let applied = matches!(resize_result, Ok(true)) && verify_handle.is_latest(handle_seq);
+                if !this.resize.finish(view_seq, target, applied) {
+                    return false;
+                }
+                if !applied {
+                    this.was_layout_dragging |= deferred_for_window_drag;
+                    this.resize_hold = None;
+                    if let Err(error) = resize_result {
+                        this.error = Some(error);
                     }
-                });
-                return;
-            }
-            if !matches!(resize_result, Ok(true)) {
+                }
+                cx.notify();
+                applied
+            }).unwrap_or(false);
+            if !committed {
                 return;
             }
 
@@ -1525,9 +1614,9 @@ impl TerminalView {
                             && !this.cancelled.load(Ordering::Acquire)
                             && !this.layout_dragging
                             && !crate::win_ime::is_window_sizing()
-                            && this.resize_seq == view_seq
-                            && this.pending_resize.is_none()
-                            && this.synced_size == Some(target)
+                            && this.resize.seq == view_seq
+                            && this.resize.pending.is_none()
+                            && this.resize.synced_size == Some(target)
                             && (this.metrics.columns, this.metrics.rows) == target
                             && matches!(this.state, SessionState::Running)
                             && verify_handle.is_latest(handle_seq)
@@ -1552,7 +1641,7 @@ impl TerminalView {
             }
 
             let _ = this.update(cx, |this, cx| {
-                if !this.cancelled.load(Ordering::Acquire) && this.resize_seq == view_seq {
+                if !this.cancelled.load(Ordering::Acquire) && this.resize.seq == view_seq {
                     cx.notify();
                 }
             });
@@ -1576,29 +1665,30 @@ impl TerminalView {
         self.display_offset = 0;
         self.selecting = None;
         self.selection_anchor = None;
+        self.mouse_down_pos = None;
+        self.drag_selecting = false;
         self.pending_click_cursor = None;
         self.cursor_move_seq = self.cursor_move_seq.wrapping_add(1);
         self.composition = Composition::default();
+        self.reported_buttons = ReportedButtons::default();
         self.highlight_line = None;
         self.hovered_link = None;
         self.search_matches.clear();
         self.search_index = 0;
         self.wheel_remainder = 0.;
-        self.pending_resize = None;
-        self.resize_seq = self.resize_seq.wrapping_add(1);
+        let handle = session.resize_handle();
+        let handle_seq = handle.next_seq();
+        self.resize.cancel(session.grid_size());
 
         if matches!(session.state(), SessionState::Running)
             && !self.layout_dragging
             && !crate::win_ime::is_window_sizing()
         {
-            let (cols, rows) = self.synced_size.unwrap_or(self.spawned_size);
+            let (cols, rows) = self.resize.synced_size.unwrap_or(self.spawned_size);
             if cols > 24 {
-                self.synced_size = Some((cols, rows));
                 let cancelled = self.cancelled.clone();
                 let target = (cols, rows);
-                let view_seq = self.resize_seq;
-                let handle = session.resize_handle();
-                let handle_seq = handle.next_seq();
+                let view_seq = self.resize.seq;
                 cx.spawn(async move |this, cx| {
                     cx.background_executor()
                         .timer(Duration::from_millis(35))
@@ -1609,9 +1699,9 @@ impl TerminalView {
                                 && !this.cancelled.load(Ordering::Acquire)
                                 && !this.layout_dragging
                                 && !crate::win_ime::is_window_sizing()
-                                && this.synced_size == Some(target)
-                                && this.resize_seq == view_seq
-                                && this.pending_resize.is_none()
+                                && this.resize.synced_size == Some(target)
+                                && this.resize.seq == view_seq
+                                && this.resize.pending.is_none()
                                 && (this.metrics.columns, this.metrics.rows) == target
                                 && handle.is_latest(handle_seq)
                                 && this.session.as_ref().is_some_and(|session| {
@@ -1638,7 +1728,7 @@ impl TerminalView {
                         let _ = worker.await;
                         let _ = this.update(cx, |this, cx| {
                             if !this.cancelled.load(Ordering::Acquire)
-                                && this.resize_seq == view_seq
+                                && this.resize.seq == view_seq
                             {
                                 cx.notify();
                             }
@@ -1665,21 +1755,12 @@ impl TerminalView {
         written
     }
     fn send_key(&mut self, key: &SendKey, _: &mut Window, cx: &mut Context<Self>) {
-        if !self.composition.text.is_empty() {
+        if self.composition.active() {
             cx.propagate();
             return;
         }
-        if key.control
-            && key.key == "c"
-            && self
-                .session
-                .as_ref()
-                .and_then(|s| s.selected_text())
-                .is_some_and(|s| !s.is_empty())
-        {
-            if self.copy(cx) {
-                cx.emit(TerminalEvent::Copied);
-            }
+        if key.control && key.key == "c" && self.copy_and_clear(cx) {
+            cx.stop_propagation();
             return;
         }
         if key.control && key.key == "v" {
@@ -1707,10 +1788,8 @@ impl TerminalView {
                     _ => {}
                 }
                 if matches!(key.key.as_str(), "pageup" | "pagedown" | "home" | "end") {
-                    self.display_offset = session
-                        .snapshot()
-                        .map(|snapshot| snapshot.display_offset)
-                        .unwrap_or(self.display_offset);
+                    self.cursor_move_seq = self.cursor_move_seq.wrapping_add(1);
+                    self.display_offset = session.display_offset();
                     cx.stop_propagation();
                     cx.notify();
                     return;
@@ -1792,6 +1871,21 @@ impl TerminalView {
         }
         false
     }
+    fn copy_and_clear(&mut self, cx: &mut Context<Self>) -> bool {
+        let Some(text) = self.session.as_ref().and_then(TerminalSession::take_selected_text) else {
+            return false;
+        };
+        cx.write_to_clipboard(ClipboardItem::new_string(text));
+        self.selecting = None;
+        self.selection_anchor = None;
+        self.drag_selecting = false;
+        self.mouse_down_pos = None;
+        self.cancel_cursor_move();
+        cx.emit(TerminalEvent::Copied);
+        cx.notify();
+        true
+    }
+
     pub fn paste(&mut self, cx: &mut Context<Self>) {
         match clipboard_media::probe_clipboard(false) {
             ClipboardProbe::Files(paths) => {
@@ -1919,19 +2013,24 @@ impl TerminalView {
         (row as i32 - self.display_offset as i32, column)
     }
     fn mouse(
-        &self,
+        &mut self,
         position: Point<Pixels>,
         button: u8,
         release: bool,
         modifiers: Modifiers,
     ) -> bool {
+        if release && !self.reported_buttons.0.get(button as usize).is_some_and(Option::is_some) {
+            return false;
+        }
         let Some(session) = &self.session else {
             return false;
         };
         let modes = session.modes();
-        if !modes.mouse_reporting || modifiers.shift {
+        let Some(modifiers) = self.reported_buttons.report(
+            button, release, modes.mouse_reporting, key_modifiers(modifiers),
+        ) else {
             return false;
-        }
+        };
         let (line, column) = self.cell(position);
         let bytes = mouse_sequence(
             button,
@@ -1939,11 +2038,12 @@ impl TerminalView {
             (line + self.display_offset as i32).max(0) as usize,
             release,
             modes.sgr_mouse,
-            key_modifiers(modifiers),
+            modifiers,
         );
         let _ = session.write_bytes(&bytes);
         true
     }
+
     fn terminal_font(&self) -> Font {
         Font {
             fallbacks: Some(FontFallbacks::from_fonts(vec![
@@ -1999,86 +2099,38 @@ impl TerminalView {
             f32::from(bounds.size.height),
         );
         let actively_dragging = self.layout_dragging || crate::win_ime::is_window_sizing();
-        if actively_dragging {
-            if let Some(session) = &self.session {
-                if bounds_valid {
-                    session.set_cell_size(width.round() as u16, height.round() as u16);
-                }
-                if !self.was_layout_dragging {
-                    session.resize_handle().next_seq();
-                }
+        let Some(session) = self.session.as_ref() else {
+            return;
+        };
+        if bounds_valid {
+            session.set_cell_size(width.round() as u16, height.round() as u16);
+        }
+        if actively_dragging || !bounds_valid {
+            if (actively_dragging && !self.was_layout_dragging) || self.resize.pending.is_some() {
+                session.resize_handle().next_seq();
+                self.resize.cancel(session.grid_size());
+                self.resize_hold = None;
             }
-            self.was_layout_dragging = true;
-            if self.pending_resize.take().is_some() {
-                self.resize_seq = self.resize_seq.wrapping_add(1);
-            }
-        } else if self.session.is_some() && bounds_valid {
+            self.was_layout_dragging |= actively_dragging;
+        } else {
             let target = (metrics.columns, metrics.rows);
-            if let Some(session) = &self.session {
-                session.set_cell_size(width.round() as u16, height.round() as u16);
-            }
             let just_finished_drag = std::mem::take(&mut self.was_layout_dragging);
-            if self.synced_size.is_none() {
-                self.pending_resize = None;
-            if target == self.spawned_size {
-                    self.synced_size = Some(target);
-                } else if self
-                    .session
-                    .as_ref()
-                    .is_some_and(|session| matches!(session.state(), SessionState::Running))
-                {
-                    self.resize_seq = self.resize_seq.wrapping_add(1);
-                    let handle = self.session.as_ref().unwrap().resize_handle();
-                    let handle_seq = handle.next_seq();
-                    self.dispatch_resize(target, self.spawned_size, handle, handle_seq, cx);
+            if self.resize.needs_request(target) && matches!(session.state(), SessionState::Running) {
+                let initial = self.resize.synced_size.is_none();
+                let handle = session.resize_handle();
+                let handle_seq = handle.next_seq();
+                let previous = session.grid_size().unwrap_or(self.spawned_size);
+                let view_seq = self.resize.request(previous, target);
+                if previous == target {
+                    self.resize_hold = None;
+                } else if initial {
+                    self.dispatch_resize(target, previous, handle, handle_seq, cx);
                 } else {
-                    self.synced_size = Some(target);
-                }
-            } else if self.synced_size != Some(target) {
-                if self.pending_resize != Some(target) {
-                    self.pending_resize = Some(target);
-                    self.resize_seq = self.resize_seq.wrapping_add(1);
-                    let view_seq = self.resize_seq;
-                    let previous = self.synced_size.unwrap_or(self.spawned_size);
-                    let handle = self.session.as_ref().unwrap().resize_handle();
-                    let handle_seq = handle.next_seq();
-                    let cancelled = self.cancelled.clone();
-                    let delay = resize_debounce_ms(
-                        just_finished_drag,
-                        self.request.herdr_address.is_some(),
-                    );
+                    let delay = resize_debounce_ms(just_finished_drag, self.request.herdr_address.is_some());
                     cx.spawn(async move |this, cx| {
-                        cx.background_executor()
-                            .timer(Duration::from_millis(delay))
-                            .await;
+                        cx.background_executor().timer(Duration::from_millis(delay)).await;
                         let _ = this.update(cx, |this, cx| {
-                            let valid = !cancelled.load(Ordering::Acquire)
-                                && !this.cancelled.load(Ordering::Acquire)
-                                && this.resize_seq == view_seq
-                                && handle.is_latest(handle_seq)
-                                && !this.layout_dragging
-                                && !crate::win_ime::is_window_sizing()
-                                && this.pending_resize == Some(target)
-                                && (this.metrics.columns, this.metrics.rows) == target
-                                && this.bounds.is_some_and(|bounds| {
-                                    should_sync_pty_bounds(
-                                        f32::from(bounds.size.width) + 24.,
-                                        f32::from(bounds.size.height) + 18.,
-                                    )
-                                })
-                                && this.session.as_ref().is_some_and(|session| {
-                                    matches!(session.state(), SessionState::Running)
-                                });
-                            if !valid {
-                                if this.resize_seq == view_seq
-                                    && this.pending_resize == Some(target)
-                                {
-                                    this.pending_resize = None;
-                                    this.resize_seq = this.resize_seq.wrapping_add(1);
-                                    if let Some(session) = &this.session {
-                                        session.resize_handle().next_seq();
-                                    }
-                                }
+                            if this.resize.seq != view_seq || this.resize.pending != Some(target) {
                                 return;
                             }
                             this.dispatch_resize(target, previous, handle, handle_seq, cx);
@@ -2086,16 +2138,6 @@ impl TerminalView {
                     })
                     .detach();
                 }
-            } else if self.pending_resize.take().is_some() {
-                self.resize_seq = self.resize_seq.wrapping_add(1);
-                if let Some(session) = &self.session {
-                    session.resize_handle().next_seq();
-                }
-            }
-        } else if self.pending_resize.take().is_some() {
-            self.resize_seq = self.resize_seq.wrapping_add(1);
-            if let Some(session) = &self.session {
-                session.resize_handle().next_seq();
             }
         }
         let Some(session) = self.session.as_ref() else {
@@ -2372,6 +2414,17 @@ impl TerminalView {
                     }
                 }
                 let cursor = snapshot.cursor;
+                let max_row = metrics.rows.saturating_sub(1) as i32;
+                let max_col = metrics.columns.saturating_sub(1) as usize;
+                let (ime_row, ime_col) = if cursor.visible
+                    && cursor.line >= 0
+                    && cursor.line <= max_row
+                {
+                    (cursor.line, cursor.column.min(max_col))
+                } else {
+                    find_snapshot_software_cursor(&snapshot.cells)
+                        .unwrap_or((cursor.line.clamp(0, max_row), cursor.column.min(max_col)))
+                };
                 let cursor_bounds = Bounds::new(
                     point(
                         grid_bounds.left() + cw * cursor.column as f32,
@@ -2379,18 +2432,30 @@ impl TerminalView {
                     ),
                     size(cw, ch),
                 );
-                self.cursor_bounds = Some(cursor_bounds);
-                if cursor.visible && cursor.line >= 0 && cursor.line < metrics.rows as i32 {
-                    if !self.composition.text.is_empty() {
-                        let line = shaped_composition
-                            .expect("nonempty composition has a cached shaped line");
-                        let preedit_w = (line.width + px(4.)).max(cw);
-                        window.paint_quad(fill(
-                            Bounds::new(cursor_bounds.origin, size(preedit_w, ch)),
-                            self.theme.pane,
-                        ));
-                        let _ = line.paint(cursor_bounds.origin, ch, window, cx);
-                    } else if focused {
+                let ime_anchor_bounds = Bounds::new(
+                    point(
+                        grid_bounds.left() + cw * ime_col as f32,
+                        grid_bounds.top() + ch * ime_row as f32,
+                    ),
+                    size(cw, ch),
+                );
+                self.cursor_bounds = Some(ime_anchor_bounds);
+                if !self.composition.text.is_empty() {
+                    let line = shaped_composition
+                        .expect("nonempty composition has a cached shaped line");
+                    let preedit_w = (line.width + px(4.)).max(cw).min(grid_bounds.size.width);
+                    let max_left = (grid_bounds.right() - preedit_w).max(grid_bounds.left());
+                    let preedit_origin = point(
+                        ime_anchor_bounds.origin.x.min(max_left).max(grid_bounds.left()),
+                        ime_anchor_bounds.origin.y,
+                    );
+                    window.paint_quad(fill(
+                        Bounds::new(preedit_origin, size(preedit_w, ch)),
+                        self.theme.pane,
+                    ));
+                    let _ = line.paint(preedit_origin, ch, window, cx);
+                } else if cursor.visible && cursor.line >= 0 && cursor.line < metrics.rows as i32 {
+                    if focused {
                         use cm_terminal::session::CursorShape;
                         let mut rect = cursor_bounds;
                         let effective_shape = match cursor.shape {
@@ -2762,6 +2827,7 @@ impl EntityInputHandler for TerminalView {
         cx: &mut Context<Self>,
     ) {
         self.composition.replace(range, text, selected);
+        self.cancel_cursor_move();
         cx.notify();
     }
     fn bounds_for_range(
@@ -2795,17 +2861,10 @@ impl Render for TerminalView {
                 code.map(|c| c.to_string()).unwrap_or_else(|| "-".into())
             )),
         };
-        let has_selection = self
-            .session
-            .as_ref()
-            .and_then(|s| s.selected_text())
-            .is_some_and(|s| !s.is_empty());
-        let selected_find_query = self
-            .session
-            .as_ref()
-            .and_then(|session| session.selected_text())
-            .and_then(|text| selection_find_query(&text));
         let menu = self.menu.map(|position| {
+            let selected_text = self.session.as_ref().and_then(|session| session.selected_text());
+            let has_selection = selected_text.as_ref().is_some_and(|text| !text.is_empty());
+            let selected_find_query = selected_text.as_deref().and_then(selection_find_query);
             let sky: Hsla = gpui::rgb(0x38bdf8).into();
             let folder_tint = crate::ui::icons::default_folder_color(t.is_dark);
             let cyan: Hsla = gpui::rgb(0x22d3ee).into();
@@ -3050,8 +3109,8 @@ impl Render for TerminalView {
             .on_action(cx.listener(Self::select_all_action))
             .on_action(cx.listener(Self::clear_scrollback_action))
             .on_action(cx.listener(|this, _: &Copy, _, cx| {
-                if this.copy(cx) {
-                    cx.emit(TerminalEvent::Copied);
+                if this.copy_and_clear(cx) {
+                    cx.stop_propagation();
                 }
             }))
             .on_action(cx.listener(|this, _: &Paste, _, cx| this.paste(cx)))
@@ -3064,6 +3123,10 @@ impl Render for TerminalView {
                 this.paste_external_paths(external.paths(), cx);
             }))
             .on_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, _, cx| {
+                if this.composition.active() {
+                    cx.propagate();
+                    return;
+                }
                 let key = &event.keystroke;
                 if key.modifiers.alt && !key.modifiers.control {
                     if !key.modifiers.shift && key.key.eq_ignore_ascii_case("v") {
@@ -3089,11 +3152,14 @@ impl Render for TerminalView {
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, event: &gpui::MouseDownEvent, window, cx| {
+                    let was_focused = this.focus.is_focused(window);
                     window.focus(&this.focus);
                     cx.emit(TerminalEvent::Focused);
                     this.menu = None;
-                    this.pending_click_cursor = None;
-                    this.cursor_move_seq = this.cursor_move_seq.wrapping_add(1);
+                    this.mouse_down_pos = None;
+                    this.selecting = None;
+                    this.drag_selecting = false;
+                    this.cancel_cursor_move();
                     if !this.mouse(event.position, 0, false, event.modifiers) {
                         let cell = this.cell(event.position);
                         if event.modifiers.shift && event.click_count == 1
@@ -3114,7 +3180,7 @@ impl Render for TerminalView {
                             && !event.modifiers.control
                             && !event.modifiers.shift
                             && event.click_count == 1
-                            && this.move_cursor_to_click(cell, cx)
+                            && this.move_cursor_to_click(cell, true, cx)
                         {
                             this.selecting = None;
                             cx.stop_propagation();
@@ -3171,10 +3237,10 @@ impl Render for TerminalView {
                                 let _ = session.clear_selection();
                                 this.selection_anchor = Some(cell);
                                 this.selecting = Some(cell);
+                                this.mouse_down_pos = Some(event.position);
+                                this.drag_selecting = false;
                                 if this.click_move_cursor == "click"
-                                    && !event.modifiers.control
-                                    && !event.modifiers.shift
-                                    && !event.modifiers.alt
+                                    && ordinary_click_allowed(was_focused, session.modes().alternate_screen, event.modifiers)
                                 {
                                     this.pending_click_cursor = Some(cell);
                                 }
@@ -3187,16 +3253,21 @@ impl Render for TerminalView {
             .on_mouse_move(cx.listener(|this, event: &gpui::MouseMoveEvent, _, cx| {
                 if !event.dragging() {
                     this.selecting = None;
+                    this.drag_selecting = false;
+                    this.mouse_down_pos = None;
                 }
-                let next_hover = if event.modifiers.control && !event.dragging() {
+                let should_check_link = event.modifiers.control && !event.dragging();
+                let next_hover = if should_check_link {
                     let cell = this.cell(event.position);
                     this.detect_link_at(cell)
                         .map(|(_, start, span)| (cell.0, start, span))
                 } else {
                     None
                 };
-                if this.hovered_link != next_hover {
+                if should_check_link && this.hovered_link != next_hover {
                     this.hovered_link = next_hover;
+                    cx.notify();
+                } else if !should_check_link && this.hovered_link.take().is_some() {
                     cx.notify();
                 }
                 let modes = this.session.as_ref().map(|s| s.modes()).unwrap_or_default();
@@ -3212,21 +3283,31 @@ impl Render for TerminalView {
                     }
                 }
                 if let Some(start) = this.selecting {
-                    if let (Some(bounds), Some(session)) = (this.bounds, &this.session) {
-                        if event.position.y < bounds.top() {
-                            let _ = session.scroll_display(2);
-                        } else if event.position.y > bounds.bottom() {
-                            let _ = session.scroll_display(-2);
+                    if !this.drag_selecting {
+                        let moved_enough = this
+                            .mouse_down_pos
+                            .is_some_and(|down| exceeds_drag_threshold(down, event.position));
+                        if !moved_enough {
+                            return;
                         }
-                        this.display_offset = session
-                            .snapshot()
-                            .map(|snapshot| snapshot.display_offset)
-                            .unwrap_or(this.display_offset);
-                    }
-                    let end = this.cell(event.position);
-                    if end != start {
+                        this.drag_selecting = true;
                         this.pending_click_cursor = None;
                     }
+                    if let (Some(bounds), Some(session)) = (this.bounds, &this.session) {
+                        let lines = if event.position.y < bounds.top() {
+                            2
+                        } else if event.position.y > bounds.bottom() {
+                            -2
+                        } else {
+                            0
+                        };
+                        if lines != 0 {
+                            this.cursor_move_seq = this.cursor_move_seq.wrapping_add(1);
+                            let _ = session.scroll_display(lines);
+                            this.display_offset = session.display_offset();
+                        }
+                    }
+                    let end = this.cell(event.position);
                     if let Some(session) = &this.session {
                         let _ = session.select_cells(start, end);
                     }
@@ -3235,49 +3316,41 @@ impl Render for TerminalView {
             }))
             .on_mouse_up(
                 MouseButton::Left,
-                cx.listener(|this, event: &gpui::MouseUpEvent, _, cx| {
+                cx.listener(|this, event: &gpui::MouseUpEvent, window, cx| {
                     let mouse_handled = this.mouse(event.position, 0, true, event.modifiers);
-                    let was_selecting = this.selecting.take().is_some();
+                    let was_drag_selecting = std::mem::take(&mut this.drag_selecting);
+                    let down_pos = this.mouse_down_pos.take();
+                    this.selecting = None;
                     let pending_click = this.pending_click_cursor.take();
-                    let selected_text = this
-                        .session
-                        .as_ref()
-                        .and_then(|s| s.selected_text())
-                        .filter(|s| !s.is_empty());
-                    if was_selecting && selected_text.is_some() {
-                        if this.copy_on_select
-                            && let Some(text) = selected_text
-                        {
-                            cx.write_to_clipboard(ClipboardItem::new_string(text));
+                    if was_drag_selecting {
+                        if this.copy_on_select && this.copy(cx) {
                             cx.emit(TerminalEvent::Copied);
                         }
                     } else if !mouse_handled
+                        && this.focus.is_focused(window)
                         && this.click_move_cursor == "click"
                         && let Some(click_cell) = pending_click
-                        && this.cell(event.position) == click_cell
+                        && down_pos.is_some_and(|down| !exceeds_drag_threshold(down, event.position))
                     {
-                        this.move_cursor_to_click(click_cell, cx);
+                        this.move_cursor_to_click(click_cell, false, cx);
                     }
                     cx.notify();
                 }),
             )
             .on_mouse_up_out(
                 MouseButton::Left,
-                cx.listener(|this, _, _, cx| {
+                cx.listener(|this, event: &gpui::MouseUpEvent, _, cx| {
+                    this.mouse(event.position, 0, true, event.modifiers);
+                    this.mouse_down_pos = None;
+                    let was_drag_selecting = std::mem::take(&mut this.drag_selecting);
                     this.pending_click_cursor = None;
-                    let was_selecting = this.selecting.take().is_some();
-                    if was_selecting && this.copy_on_select {
-                        if let Some(text) = this
-                            .session
-                            .as_ref()
-                            .and_then(|s| s.selected_text())
-                            .filter(|s| !s.is_empty())
-                        {
-                            cx.write_to_clipboard(ClipboardItem::new_string(text));
-                            cx.emit(TerminalEvent::Copied);
-                        }
+                    this.selecting = None;
+                    if was_drag_selecting && this.copy_on_select && this.copy(cx) {
+                        cx.emit(TerminalEvent::Copied);
                     }
-                    cx.notify();
+                    if was_drag_selecting {
+                        cx.notify();
+                    }
                 }),
             )
             .on_mouse_down(
@@ -3290,6 +3363,12 @@ impl Render for TerminalView {
                 }),
             )
             .on_mouse_up(
+                MouseButton::Middle,
+                cx.listener(|this, event: &gpui::MouseUpEvent, _, _| {
+                    this.mouse(event.position, 1, true, event.modifiers);
+                }),
+            )
+            .on_mouse_up_out(
                 MouseButton::Middle,
                 cx.listener(|this, event: &gpui::MouseUpEvent, _, _| {
                     this.mouse(event.position, 1, true, event.modifiers);
@@ -3336,7 +3415,14 @@ impl Render for TerminalView {
                     this.mouse(event.position, 2, true, event.modifiers);
                 }),
             )
+            .on_mouse_up_out(
+                MouseButton::Right,
+                cx.listener(|this, event: &gpui::MouseUpEvent, _, _| {
+                    this.mouse(event.position, 2, true, event.modifiers);
+                }),
+            )
             .on_scroll_wheel(cx.listener(|this, event: &gpui::ScrollWheelEvent, _, cx| {
+                this.cancel_cursor_move();
                 let delta = event.delta.pixel_delta(px(this.metrics.height));
                 this.wheel_remainder += f32::from(delta.y) / this.metrics.height;
                 let lines = this.wheel_remainder.trunc() as i32;
@@ -3364,7 +3450,8 @@ impl Render for TerminalView {
                         );
                     }
                 } else if let Some(session) = &this.session {
-                    let _ = session.scroll_display(lines * 3);
+                    let _ = session.scroll_display(lines.saturating_mul(3));
+                    this.display_offset = session.display_offset();
                     cx.notify();
                 }
                 cx.stop_propagation();
@@ -3510,7 +3597,7 @@ fn detect_added_file_in_cells(
                         .filter(|entry| entry.is_image)
                         .nth(number.saturating_sub(1))
                 })?;
-            if entry.path.exists() {
+            if !is_unc_path(&entry.path.to_string_lossy()) && entry.path.exists() {
                 let start_col = line_cells[start].1;
                 let end_cell = line_cells[close];
                 let span = end_cell.1.saturating_add(end_cell.2).saturating_sub(start_col);
@@ -3569,6 +3656,9 @@ fn detect_link_in_line(
 
     // Strip trailing `:line` or `:line:col` suffix for file paths.
     let stripped = strip_line_col_suffix(&raw);
+    if is_unc_path(stripped) {
+        return None;
+    }
     let candidate = std::path::PathBuf::from(stripped);
     if candidate.is_absolute() && candidate.exists() {
         return Some((candidate.to_string_lossy().into_owned(), start_col, span));
@@ -3576,7 +3666,7 @@ fn detect_link_in_line(
     if let Some(base) = cwd {
         if stripped.contains(['/', '\\']) || stripped.contains('.') {
             let joined = base.join(stripped);
-            if joined.exists() {
+            if !is_unc_path(&joined.to_string_lossy()) && joined.exists() {
                 return Some((joined.to_string_lossy().into_owned(), start_col, span));
             }
         }
@@ -3631,6 +3721,205 @@ mod tests {
         assert!(!should_sync_pty_bounds(640., f32::INFINITY));
         assert!(should_sync_pty_bounds(120., 60.));
         assert!(should_sync_pty_bounds(640., 400.));
+    }
+
+    #[test]
+    fn arrow_batches_are_bounded_and_refine_only_after_the_final_chunk() {
+        let phase = CursorMovePhase::VerticalJump { settle_polls: 0 };
+        let mut up = ArrowBurst::new(-49, Some(((49, 3), (0, 5), phase)));
+        assert_eq!(up.next_chunk(true).unwrap(), b"\x1bOA".repeat(24));
+        assert_eq!(up.remaining, 25);
+        assert_eq!(up.next_chunk(true).unwrap(), b"\x1bOA".repeat(24));
+        assert_eq!(up.remaining, 1);
+        assert_eq!(up.next_chunk(true).unwrap(), b"\x1bOA");
+        assert_eq!(up.remaining, 0);
+        assert_eq!(up.next_chunk(true), None);
+        let mut down = ArrowBurst::new(24, Some(((0, 1), (24, 1), phase)));
+        assert_eq!(down.next_chunk(false).unwrap(), b"\x1b[B".repeat(24));
+        assert_eq!(down.next_chunk(false), None);
+        let mut right = ArrowBurst::new(25, None);
+        assert_eq!(right.next_chunk(false).unwrap(), b"\x1b[C".repeat(24));
+        assert_eq!(right.next_chunk(false).unwrap(), b"\x1b[C");
+        assert_eq!(ArrowBurst::new(-1, None).next_chunk(false).unwrap(), b"\x1b[D");
+        assert_eq!(ArrowBurst::new(0, None).next_chunk(false), None);
+    }
+
+    #[test]
+    fn vertical_jump_checks_origin_destination_and_all_intermediate_shell_prompts() {
+        let mut lines = vec![
+            make_line_info(10, 40, "› editable TUI input", false, None),
+            make_line_info(11, 40, "  first paragraph", false, None),
+            make_line_info(12, 40, "  more TUI text", false, None),
+        ];
+        let region = build_input_region(&lines, 0, 40, true);
+        assert_eq!(safe_tui_vertical_jump(&lines, &region, 10, 12), Some(2));
+        assert_eq!(safe_tui_vertical_jump(&lines, &region, 12, 10), Some(-2));
+        for prompt in [r"PS E:\Dev\project> ", r"C:\Dev>dir", "C:/work> ", "user@host:~$ ", "$ ", "# ", "❯ ", ">> "] {
+            lines[1] = make_line_info(11, 40, prompt, false, None);
+            for (start, end) in [(10, 12), (12, 10), (10, 11), (11, 12)] {
+                assert_eq!(safe_tui_vertical_jump(&lines, &region, start, end), None, "{prompt}");
+            }
+        }
+    }
+
+    #[test]
+    fn open_bottom_rejects_bare_shell_and_unrelated_output_after_a_rule() {
+        for prompt in ["$ command", "# root", "% zsh", "❯ echo", "λ dir", "PS C:\\Dev> ", "C:\\Dev> ", ">> more"] {
+            let lines = vec![
+                make_line_info(0, 40, &"─".repeat(40), false, None),
+                make_line_info(1, 40, prompt, false, None),
+                make_line_info(2, 40, "  next", false, None),
+                make_line_info(3, 40, "", false, None),
+            ];
+            for cursor in [1, 2] {
+                assert!(detect_input_region(&lines, cursor).is_none_or(|region| !region.is_tui_box), "{prompt}");
+            }
+        }
+        let mut lines = vec![
+            make_line_info(0, 40, &"─".repeat(40), false, None),
+            make_line_info(1, 40, "> input", false, None),
+            make_line_info(2, 40, "  next", false, None),
+            make_line_info(3, 40, "", false, None),
+        ];
+        assert!(detect_input_region(&lines, 2).unwrap().is_tui_box);
+        lines[2] = make_line_info(2, 40, "unrelated output", false, None);
+        assert!(detect_input_region(&lines, 2).is_none());
+        lines[2] = make_line_info(2, 40, "PS C:\\Dev> hello", true, None);
+        lines[3] = make_line_info(3, 40, "  wrapped", false, None);
+        for cursor in [2, 3] {
+            let shell = detect_input_region(&lines, cursor).unwrap();
+            assert!(!shell.is_tui_box);
+            assert_eq!((shell.top_line, shell.bottom_line), (2, 3));
+        }
+    }
+
+    #[test]
+    fn unbordered_and_shaded_input_include_blank_paragraphs_both_ways() {
+        for background in [None, Some(cm_terminal::ColorSnapshot { r: 34, g: 40, b: 49 })] {
+            let lines = vec![
+                make_line_info(9, 40, "assistant output", false, None),
+                make_line_info(10, 40, "› first paragraph", false, background),
+                make_line_info(11, 40, "", false, background),
+                make_line_info(12, 40, "", false, background),
+                make_line_info(13, 40, "  second paragraph", false, background),
+                make_line_info(14, 40, "", false, None),
+                make_line_info(15, 40, "? for shortcuts", false, None),
+            ];
+            for cursor in 10..=13 {
+                let region = detect_input_region(&lines, cursor).unwrap();
+                assert!(region.is_tui_box);
+                assert_eq!((region.top_line, region.bottom_line), (10, 13));
+                assert_eq!(safe_tui_vertical_jump(&lines, &region, 13, 10), Some(-3));
+                assert_eq!(safe_tui_vertical_jump(&lines, &region, 10, 13), Some(3));
+            }
+        }
+    }
+
+    #[test]
+    fn focus_clicks_and_fullscreen_clicks_do_not_move_the_cursor() {
+        let plain = Modifiers::default();
+        assert!(ordinary_click_allowed(true, false, plain));
+        assert!(!ordinary_click_allowed(false, false, plain));
+        assert!(!ordinary_click_allowed(true, true, plain));
+        assert!(!ordinary_click_allowed(true, false, Modifiers { alt: true, ..plain }));
+        assert!(!ordinary_click_allowed(true, false, Modifiers { control: true, ..plain }));
+        assert!(!ordinary_click_allowed(true, false, Modifiers { shift: true, ..plain }));
+    }
+
+    #[test]
+    fn reported_mouse_buttons_release_once_without_motion_bits_or_phantom_presses() {
+        let mut held = ReportedButtons::default();
+        let plain = KeyModifiers::default();
+        let shifted = KeyModifiers { shift: true, ..plain };
+        for button in 0..=2 {
+            assert!(held.report(button, true, true, plain).is_none());
+            assert!(held.report(button, false, true, plain).is_some());
+            assert!(held.report(button + 32, false, true, plain).is_some());
+        }
+        for button in [1, 0, 2] {
+            let modifiers = held.report(button, true, true, shifted).unwrap();
+            let release = mouse_sequence(button, 5, 3, true, true, modifiers);
+            assert_eq!(release, format!("\x1b[<{button};6;4m").as_bytes());
+            assert!(held.report(button, true, true, plain).is_none());
+        }
+        assert!(held.report(1, false, true, shifted).is_none());
+        assert!(held.report(1, true, true, plain).is_none());
+        assert!(held.report(2, false, true, plain).is_some());
+        assert!(held.report(2, true, false, plain).is_none());
+        assert!(held.report(2, true, true, plain).is_none());
+        assert!(held.report(32, false, true, plain).is_some());
+        assert!(held.report(0, true, true, plain).is_none());
+    }
+
+    #[test]
+    fn quiet_timer_stops_after_exit_or_shutdown() {
+        assert!(quiet_timer_active(false, SessionState::Running));
+        assert!(!quiet_timer_active(false, SessionState::Exited(Some(0))));
+        assert!(!quiet_timer_active(false, SessionState::Exited(None)));
+        assert!(!quiet_timer_active(true, SessionState::Running));
+    }
+
+    #[test]
+    fn newest_first_search_keeps_up_and_down_directions() {
+        assert_eq!(next_search_index(0, 4, -1), 1);
+        assert_eq!(next_search_index(1, 4, 1), 0);
+        assert_eq!(next_search_index(0, 4, 1), 3);
+        assert_eq!(next_search_index(3, 4, -1), 0);
+        assert_eq!(next_search_index(0, 0, 1), 0);
+    }
+
+    #[test]
+    fn unc_link_detection_does_not_probe_network_paths() {
+        assert!(is_unc_path(r"\\server\share\file.txt"));
+        assert!(is_unc_path("//server/share/file.txt"));
+        assert!(!is_unc_path(r"C:\local\file.txt"));
+        for path in [r"\\server\share\file.txt", "//server/share/file.txt", "sub/file.txt"] {
+            let cells: Vec<_> = path.chars().enumerate()
+                .map(|(column, character)| (character, column, 1))
+                .collect();
+            assert!(detect_link_in_line(&cells, 4, Some(Path::new(r"\\server\share"))).is_none());
+        }
+    }
+
+    #[test]
+    fn control_backslash_and_caret_bindings_encode_their_terminal_control_bytes() {
+        let control = KeyModifiers { control: true, ..KeyModifiers::default() };
+        for (binding, expected) in [("ctrl-\\", 0x1c), ("ctrl-^", 0x1e), ("ctrl-shift-6", 0x1e)] {
+            let (_, key) = CONTROL_KEYS.iter().find(|(name, _)| *name == binding).unwrap();
+            let _ = KeyBinding::new(binding, Copy, Some("Terminal"));
+            assert_eq!(encode_key_with_context(key, control, KeyEncodingContext::default()), Some(vec![expected]));
+        }
+        let mut composition = Composition::default();
+        composition.replace(None, "输入中", Some(1..2));
+        assert!(composition.active());
+        composition.replace(None, "", None);
+        assert!(!composition.active());
+    }
+
+    #[test]
+    fn resize_commits_only_the_current_successful_request() {
+        let mut state = ResizeSync::default();
+        let old = (80, 24);
+        let target = (96, 25);
+        let next = (100, 30);
+        let first = state.request(old, target);
+        assert!(!state.needs_request(target));
+        assert_eq!(state.synced_size, Some(old));
+        assert!(state.finish(first, target, false));
+        assert_eq!(state.synced_size, Some(old));
+        assert!(state.needs_request(target));
+        let stale = state.request(old, target);
+        let current = state.request(old, next);
+        assert!(!state.finish(stale, target, true));
+        assert_eq!(state.pending, Some(next));
+        assert!(state.finish(current, next, true));
+        assert_eq!(state.synced_size, Some(next));
+        assert!(!state.finish(stale, target, false));
+        let cancelled = state.request(next, target);
+        state.cancel(Some(next));
+        assert!(!state.finish(cancelled, target, true));
+        assert_eq!(state.synced_size, Some(next));
+        assert!(state.needs_request(target));
     }
 
     #[test]
@@ -3955,6 +4244,7 @@ mod tests {
             cells,
             wrapped_to_next,
             dominant_bg,
+            inverse_cols: Vec::new(),
         }
     }
 
@@ -4079,6 +4369,46 @@ mod tests {
         assert_eq!(bounded_tui_vertical_jump(&sreg, 4, 3), None); // bare shell must stay Left/Right
         assert_eq!(bounded_tui_vertical_jump(&pmreg, 3, 2), None); // bare shell must stay Left/Right
     }
+
+    #[test]
+    fn click_drag_deadzone_software_cursor_and_open_tui_boxes_work_reliably() {
+        // 1. Natural 1-4px mouse jitter stays a click; >= 5px drag starts selection
+        let down = point(px(420.0), px(350.0));
+        assert!(!exceeds_drag_threshold(down, point(px(421.0), px(350.0))));
+        assert!(!exceeds_drag_threshold(down, point(px(423.0), px(353.0)))); // sqrt(18) = 4.24 < 5
+        assert!(exceeds_drag_threshold(down, point(px(425.0), px(350.0))));
+        assert!(exceeds_drag_threshold(down, point(px(424.0), px(354.0)))); // sqrt(32) = 5.66 >= 5
+
+        // 2. Software inverse-video cursor detection inside input box (Claude Code / Ink)
+        let rule = "─".repeat(40);
+        let mut sw_lines = vec![
+            make_line_info(9, 40, &rule, false, None),
+            make_line_info(10, 40, "❯ first paragraph", false, None),
+            make_line_info(11, 40, "  second line here", false, None),
+            make_line_info(12, 40, &rule, false, None),
+        ];
+        sw_lines[2].inverse_cols.push((18, 1));
+        assert_eq!(find_unique_software_cursor_in_lines(&sw_lines, 10), Some((11, 18)));
+        // Multiple inverse cells (e.g. selection highlight) must NOT be mistaken for a cursor
+        sw_lines[2].inverse_cols.push((19, 1));
+        assert_eq!(find_unique_software_cursor_in_lines(&sw_lines, 10), None);
+
+        // 3. Labeled horizontal rule in narrow split pane + unbordered TUI prompt above status footer
+        let labeled_rule = make_line_info(5, 50, "──── auto · Gemini Neon · xhigh ────────────", false, None);
+        assert!(is_horizontal_rule(&labeled_rule));
+
+        let unbordered = vec![
+            make_line_info(15, 50, "Previous assistant reply", false, None),
+            make_line_info(16, 50, "› paragraph one", false, None),
+            make_line_info(17, 50, "  paragraph two", false, None),
+            make_line_info(18, 50, "", false, None),
+            make_line_info(19, 50, "GPT-6.3 Astra · E:\\Dev", false, None),
+            make_line_info(20, 50, "← for agents · ? for shortcuts", false, None),
+        ];
+        let ureg = detect_input_region(&unbordered, 17).expect("unbordered TUI prompt detected");
+        assert!(ureg.is_tui_box);
+        assert_eq!((ureg.top_line, ureg.bottom_line), (16, 17));
+    }
 }
 
 fn snap_col_to_char_start(cells: &[(char, usize, usize)], col: usize) -> usize {
@@ -4112,6 +4442,77 @@ fn count_cursor_steps(cells: &[(char, usize, usize)], from_col: usize, to_col: u
     sign * (steps as isize)
 }
 
+fn find_snapshot_software_cursor(rows: &[Vec<CellSnapshot>]) -> Option<(i32, usize)> {
+    let mut found: Option<(i32, usize)> = None;
+    for (row_idx, cells) in rows.iter().enumerate() {
+        let mut col = 0usize;
+        while col < cells.len() {
+            if cells[col].inverse {
+                let start = col;
+                while col < cells.len() && cells[col].inverse {
+                    col += 1;
+                }
+                let run_len = col - start;
+                if run_len <= 2 {
+                    if found.is_some() {
+                        return None;
+                    }
+                    found = Some((row_idx as i32, start));
+                }
+            } else {
+                col += 1;
+            }
+        }
+    }
+    found
+}
+
+fn exceeds_drag_threshold(a: Point<Pixels>, b: Point<Pixels>) -> bool {
+    const CLICK_DRAG_THRESHOLD_PX: f32 = 5.0;
+    let dx = f32::from(b.x) - f32::from(a.x);
+    let dy = f32::from(b.y) - f32::from(a.y);
+    dx * dx + dy * dy >= CLICK_DRAG_THRESHOLD_PX * CLICK_DRAG_THRESHOLD_PX
+}
+
+/// Resolves the live terminal input cursor:
+/// 1. Prefers the hardware cursor when `SHOW_CURSOR` (`cursor.visible`) is enabled.
+/// 2. Falls back to detecting a unique single-cell software inverse-video cursor inside
+///    the active TUI input box (used by Claude Code / Ink / OpenCode / Bubbletea TUIs).
+fn resolve_live_cursor(
+    snapshot: &RenderSnapshot,
+    session: &TerminalSession,
+    click_line_hint: i32,
+) -> Option<(i32, usize)> {
+    if snapshot.cursor.visible {
+        return Some((snapshot.cursor.line, snapshot.cursor.column));
+    }
+    let lines = session.cursor_region_lines(click_line_hint, 40);
+    find_unique_software_cursor_in_lines(&lines, click_line_hint)
+}
+
+fn find_unique_software_cursor_in_lines(
+    lines: &[CursorLineInfo],
+    hint_line: i32,
+) -> Option<(i32, usize)> {
+    let region = detect_input_region(lines, hint_line)?;
+    let mut found: Option<(i32, usize)> = None;
+    for row in &region.rows {
+        let Some(info) = lines.iter().find(|i| i.line == row.line) else {
+            continue;
+        };
+        for &(col, _) in &info.inverse_cols {
+            if col >= row.left_col && col < row.inner_right {
+                if found.is_some() {
+                    // Multiple inverse cells (e.g. highlighted range/banner), not a single cursor.
+                    return None;
+                }
+                found = Some((row.line, col));
+            }
+        }
+    }
+    found
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum CursorMovePhase {
     VerticalJump { settle_polls: u8 },
@@ -4136,6 +4537,62 @@ fn bounded_tui_vertical_jump(
         return None;
     }
     Some(target_line - cursor_line)
+}
+
+type CursorCell = (i32, usize);
+
+struct ArrowBurst {
+    remaining: usize,
+    forward: bool,
+    refine: Option<(CursorCell, CursorCell, CursorMovePhase)>,
+}
+
+impl ArrowBurst {
+    fn new(delta: isize, refine: Option<(CursorCell, CursorCell, CursorMovePhase)>) -> Self {
+        Self { remaining: delta.unsigned_abs().min(512), forward: delta > 0, refine }
+    }
+
+    fn vertical(&self) -> bool {
+        matches!(self.refine, Some((_, _, CursorMovePhase::VerticalJump { .. })))
+    }
+
+    fn next_chunk(&mut self, app_cursor: bool) -> Option<Vec<u8>> {
+        if self.remaining == 0 {
+            return None;
+        }
+        let count = self.remaining.min(24);
+        self.remaining -= count;
+        let key = match (self.vertical(), self.forward) {
+            (true, false) => b'A',
+            (true, true) => b'B',
+            (false, true) => b'C',
+            (false, false) => b'D',
+        };
+        Some([0x1b, if app_cursor { b'O' } else { b'[' }, key].repeat(count))
+    }
+}
+
+fn safe_tui_vertical_jump(
+    lines: &[CursorLineInfo],
+    region: &InputRegion,
+    cursor_line: i32,
+    target_line: i32,
+) -> Option<i32> {
+    let delta = bounded_tui_vertical_jump(region, cursor_line, target_line)?;
+    for line in region.top_line..=region.bottom_line {
+        let info = lines.iter().find(|info| info.line == line)?;
+        region.row(line)?;
+        if detect_shell_prompt_end(info).is_some() || is_continuation_prompt(info)
+            || looks_like_tui_status_footer(info) || is_horizontal_rule(info)
+        {
+            return None;
+        }
+    }
+    Some(delta)
+}
+
+fn is_unc_path(path: &str) -> bool {
+    path.starts_with("\\\\") || path.starts_with("//")
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -4215,7 +4672,15 @@ fn is_horizontal_rule(info: &CursorLineInfo) -> bool {
     let mut horiz = 0usize;
     let mut rule = 0usize;
     let mut non_space = 0usize;
+    let mut cur_run = 0usize;
+    let mut max_run = 0usize;
     for &(ch, _, _) in &info.cells {
+        if is_box_horizontal_char(ch) {
+            cur_run += 1;
+            max_run = max_run.max(cur_run);
+        } else {
+            cur_run = 0;
+        }
         if ch.is_whitespace() || ch == '\0' {
             continue;
         }
@@ -4228,7 +4693,24 @@ fn is_horizontal_rule(info: &CursorLineInfo) -> bool {
         }
     }
     let min_rule = (info.columns * 45 / 100).max(8);
-    horiz >= 6 && rule >= min_rule && non_space > 0 && rule * 100 >= non_space * 60
+    (horiz >= 6 && rule >= min_rule && non_space > 0 && rule * 100 >= non_space * 60)
+        || (max_run >= 8 && horiz >= 10)
+}
+
+fn looks_like_tui_status_footer(info: &CursorLineInfo) -> bool {
+    let (text, _) = line_slice_text(&info.cells, 0, info.columns);
+    let lower = text.trim().to_ascii_lowercase();
+    if lower.is_empty() {
+        return false;
+    }
+    lower.contains("? for shortcuts")
+        || lower.contains("← for agents")
+        || lower.contains("tab to queue")
+        || lower.contains("shift+tab to cycle")
+        || lower.contains("esc to cancel")
+        || lower.contains("esc to interrupt")
+        || lower.contains("ctrl+c to")
+        || (lower.contains(" · ") && (lower.contains("gemini") || lower.contains("gpt-") || lower.contains("claude") || lower.contains("auto")))
 }
 
 fn is_line_blank(info: &CursorLineInfo, inner_left: usize, inner_right: usize) -> bool {
@@ -4324,6 +4806,9 @@ fn is_continuation_prompt(info: &CursorLineInfo) -> bool {
 
 fn detect_shell_prompt_end(info: &CursorLineInfo) -> Option<usize> {
     let (text, cols) = line_slice_text(&info.cells, 0, info.columns);
+    let leading = text.chars().take_while(|ch| ch.is_whitespace()).count();
+    let text = text.trim_start();
+    let cols = &cols[leading..];
     let trimmed = text.trim_end();
     if trimmed.is_empty() || text.starts_with(">> ") || trimmed == ">>" {
         return None;
@@ -4344,10 +4829,9 @@ fn detect_shell_prompt_end(info: &CursorLineInfo) -> Option<usize> {
     }
     // Windows cmd.exe: "C:\path>..."
     let mut chs = text.chars();
-    if let (Some(drive), Some(':'), Some('\\')) = (chs.next(), chs.next(), chs.next())
+    if let (Some(drive), Some(':'), Some('\\' | '/')) = (chs.next(), chs.next(), chs.next())
         && drive.is_ascii_alphabetic()
         && let Some(gt_idx) = text.find('>')
-        && gt_idx < 120
     {
         let char_idx = text[..gt_idx].chars().count();
         let mut end_idx = char_idx + 1;
@@ -4376,6 +4860,54 @@ fn detect_shell_prompt_end(info: &CursorLineInfo) -> Option<usize> {
         return cols.get(char_idx).copied().or(Some(info.columns));
     }
     None
+}
+
+fn open_tui_input_region(lines: &[CursorLineInfo], cursor_idx: usize) -> Option<InputRegion> {
+    let cols = lines[cursor_idx].columns;
+    let mut top = cursor_idx;
+    let gutter = loop {
+        let row = &lines[top];
+        if detect_shell_prompt_end(row).is_some() || is_continuation_prompt(row)
+            || looks_like_tui_status_footer(row) || is_horizontal_rule(row)
+        {
+            return None;
+        }
+        if let Some(gutter) = detect_tui_prompt_end(&row.cells, 0, cols) {
+            break gutter;
+        }
+        if top == 0 || cursor_idx - top >= 40 {
+            return None;
+        }
+        top -= 1;
+    };
+    let has_top_rule = lines[..top].iter().rev().take(2)
+        .find(|row| !is_line_blank(row, 0, cols))
+        .is_some_and(is_horizontal_rule);
+    let mut bottom = top;
+    for index in top + 1..lines.len() {
+        let row = &lines[index];
+        if index - top >= 48 || is_horizontal_rule(row) || looks_like_tui_status_footer(row)
+            || detect_shell_prompt_end(row).is_some() || is_continuation_prompt(row)
+        {
+            break;
+        }
+        if is_line_blank(row, 0, cols) {
+            continue;
+        }
+        if !is_line_blank(row, 0, gutter) && !visually_fills_to_right_edge(&lines[index - 1]) {
+            break;
+        }
+        bottom = index;
+    }
+    let below = &lines[bottom + 1..];
+    let has_footer = below.iter().take(4)
+        .find(|row| !is_line_blank(row, 0, cols))
+        .is_some_and(looks_like_tui_status_footer);
+    let open_bottom = has_top_rule && below.first().is_none_or(|row| is_line_blank(row, 0, cols));
+    if cursor_idx > bottom || (!has_footer && !open_bottom) {
+        return None;
+    }
+    Some(build_input_region(&lines[top..=bottom], 0, cols, true))
 }
 
 fn row_last_content_end(
@@ -4496,7 +5028,7 @@ fn detect_input_region(lines: &[CursorLineInfo], cursor_line: i32) -> Option<Inp
         {
             bot += 1;
         }
-        if bot - top + 1 <= 20 && (top > 0 || lines[top].line == 0) {
+        if bot - top + 1 <= 48 && (top > 0 || lines[top].line == 0) {
             let mut inner_left = (left_b + 1).min(cols);
             let inner_right = right_b.unwrap_or(cols).max(inner_left);
             // Skip a single consistent interior padding column after `│` if present.
@@ -4536,29 +5068,33 @@ fn detect_input_region(lines: &[CursorLineInfo], cursor_line: i32) -> Option<Inp
         {
             bot += 1;
         }
-        // Require a real background boundary above `top` so a uniform fullscreen background
-        // is never mistaken for an input box.
-        if top > 0 && bot - top + 1 <= 20 {
+        // Require a real background transition above `top` (or a bottom transition when `top`
+        // starts at screen row 0) so a uniform fullscreen background is never mistaken for a box.
+        let has_boundary = top > 0 || (lines[top].line == 0 && bot + 1 < lines.len());
+        if has_boundary && bot - top + 1 <= 48 {
             top = trim_tui_top_padding(lines, top, cursor_idx, 0, cols);
             return Some(build_input_region(&lines[top..=bot], 0, cols, true));
         }
     }
 
-    // 3. Horizontal-rule sandwiched input box (e.g. Antigravity CLI `agy`, Claude Code, Qwen)
+    // 3. Horizontal-rule sandwiched input box (e.g. Antigravity CLI `agy`, Claude Code, Codex v0.180+)
     let top_rule = (0..cursor_idx)
         .rev()
-        .take(18)
+        .take(44)
         .find(|&idx| is_horizontal_rule(&lines[idx]));
     let bot_rule = ((cursor_idx + 1)..lines.len())
-        .take(18)
+        .take(44)
         .find(|&idx| is_horizontal_rule(&lines[idx]));
     if let (Some(tr), Some(br)) = (top_rule, bot_rule)
         && br > tr + 1
-        && br - tr - 1 <= 20
+        && br - tr - 1 <= 48
     {
         let top = trim_tui_top_padding(lines, tr + 1, cursor_idx, 0, cols);
         let bot = br - 1;
         return Some(build_input_region(&lines[top..=bot], 0, cols, true));
+    }
+    if let Some(region) = open_tui_input_region(lines, cursor_idx) {
+        return Some(region);
     }
 
     // 4. Bare shell soft-wrapped / PSReadLine multiline (`>> `) input block

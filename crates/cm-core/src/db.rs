@@ -89,12 +89,14 @@ impl Database {
         Self::open(AppPaths::resolve(override_dir)?.database_path())
     }
 
-    fn initialize(connection: Connection) -> Result<Self> {
+    fn initialize(mut connection: Connection) -> Result<Self> {
         connection.busy_timeout(Duration::from_secs(5))?;
         connection.pragma_update(None, "foreign_keys", "ON")?;
         connection.pragma_update(None, "journal_mode", "WAL")?;
-        connection.execute_batch(SCHEMA)?;
-        ensure_project_columns(&connection)?;
+        let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        transaction.execute_batch(SCHEMA)?;
+        ensure_project_columns(&transaction)?;
+        transaction.commit()?;
         Ok(Self { connection })
     }
 
@@ -329,6 +331,12 @@ impl Database {
         let json = serde_json::to_string_pretty(&snapshot)?;
         transaction.commit()?;
         Ok(json)
+    }
+
+    pub fn export_json_to_file(&self, path: &Path) -> Result<()> {
+        let json = self.export_json()?;
+        crate::atomic_file::write_atomic(path, json.as_bytes(), "database-export")?;
+        Ok(())
     }
 
     pub fn import_json(&mut self, json: &str) -> Result<()> {
@@ -574,6 +582,7 @@ fn ensure_project_columns(connection: &Connection) -> Result<()> {
     let mut statement = connection.prepare("PRAGMA table_info(projects)")?;
     let columns = statement
         .query_map([], |row| row.get::<_, String>(1))?
+        .map(|result| result.map(|name| name.to_ascii_lowercase()))
         .collect::<rusqlite::Result<HashSet<_>>>()?;
     if !columns.contains("use_herdr") {
         connection.execute(
@@ -650,11 +659,13 @@ pub(crate) fn project_from_row(row: &Row<'_>) -> rusqlite::Result<Project> {
         created_at: row.get(14)?,
         updated_at: row.get(15)?,
         use_herdr: row.get(16)?,
-        linked_dirs: row
-            .get::<_, String>(17)
-            .ok()
-            .and_then(|json| serde_json::from_str::<Vec<String>>(&json).ok())
-            .unwrap_or_default(),
+        linked_dirs: serde_json::from_str::<Vec<String>>(&row.get::<_, String>(17)?).map_err(
+            |error| rusqlite::Error::FromSqlConversionFailure(
+                17,
+                rusqlite::types::Type::Text,
+                Box::new(error),
+            ),
+        )?,
         mount_linked_dirs: row.get(18).unwrap_or(false),
     })
 }
@@ -791,5 +802,28 @@ mod tests {
         loaded.use_herdr = true;
         database.update_project(&loaded).unwrap();
         assert!(database.get_project("p1").unwrap().unwrap().use_herdr);
+    }
+
+    #[test]
+    fn malformed_linked_directory_json_is_reported_and_export_is_atomic() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut database = Database::open_in_memory().unwrap();
+        let project = Project::new("demo", "C:/demo");
+        database.create_project(&project).unwrap();
+        let export = directory.path().join("nested/export.json");
+        database.export_json_to_file(&export).unwrap();
+        assert!(serde_json::from_str::<Snapshot>(&std::fs::read_to_string(&export).unwrap()).is_ok());
+        database.connection.execute("UPDATE projects SET linked_dirs='not json' WHERE id=?1", [&project.id]).unwrap();
+        assert!(database.get_project(&project.id).is_err());
+        database.export_json_to_file(&export).unwrap_err();
+    }
+
+    #[test]
+    fn project_migration_matches_existing_column_names_case_insensitively() {
+        let connection = rusqlite::Connection::open_in_memory().unwrap();
+        connection.execute_batch("CREATE TABLE projects (ID TEXT PRIMARY KEY, NAME TEXT, PATH TEXT, PATH_MODE TEXT, GROUP_ID TEXT, SORT_ORDER INTEGER, CLI_TOOL TEXT, CLI_ARGS TEXT, STARTUP_CMD TEXT, SHELL TEXT, ENV_VARS TEXT, ICON TEXT, COLOR TEXT, PINNED INTEGER, CREATED_AT TEXT, UPDATED_AT TEXT, USE_HERDR INTEGER, LINKED_DIRS TEXT, MOUNT_LINKED_DIRS INTEGER);").unwrap();
+        super::ensure_project_columns(&connection).unwrap();
+        let columns: i64 = connection.query_row("SELECT COUNT(*) FROM pragma_table_info('projects') WHERE lower(name)='linked_dirs'", [], |row| row.get(0)).unwrap();
+        assert_eq!(columns, 1);
     }
 }

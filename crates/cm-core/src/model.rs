@@ -100,15 +100,42 @@ impl Project {
     }
 
     pub fn parse_env_vars(&self) -> std::result::Result<BTreeMap<String, String>, String> {
+        validate_linked_dirs(&self.linked_dirs)?;
         if self.env_vars.trim().is_empty() {
             return Ok(BTreeMap::new());
         }
-        serde_json::from_str(&self.env_vars).map_err(|error| {
+        let values: serde_json::Value = serde_json::from_str(&self.env_vars).map_err(|error| {
             format!("environment variables must be a JSON object with string values: {error}")
-        })
+        })?;
+        let serde_json::Value::Object(values) = values else {
+            return Err("environment variables must be a JSON object with string values".into());
+        };
+        let mut parsed = BTreeMap::new();
+        let mut normalized = HashSet::new();
+        for (key, value) in values {
+            let Some(value) = value.as_str() else {
+                return Err(format!("environment variable {key:?} must have a string value"));
+            };
+            if key.trim().is_empty() || key.contains(['=', '\0']) {
+                return Err(format!("invalid environment variable name: {key:?}"));
+            }
+            #[cfg(windows)]
+            let key_identity = key.to_ascii_lowercase();
+            #[cfg(not(windows))]
+            let key_identity = key.clone();
+            if !normalized.insert(key_identity) {
+                return Err(format!("duplicate environment variable name: {key:?}"));
+            }
+            parsed.insert(key, value.to_owned());
+        }
+        Ok(parsed)
     }
 
     pub fn build_effective_startup_cmd(&self) -> Option<String> {
+        self.build_effective_startup_cmd_for_shell(&self.shell)
+    }
+
+    pub fn build_effective_startup_cmd_for_shell(&self, shell_key: &str) -> Option<String> {
         let override_command = self.startup_cmd.trim();
         let raw = if !override_command.is_empty() {
             override_command.to_owned()
@@ -125,8 +152,15 @@ impl Project {
             }
         };
         let with_codex = ensure_codex_no_daemon(raw);
-        Some(append_add_dir_flags(with_codex, &self.linked_dirs))
+        Some(append_add_dir_flags(with_codex, &self.linked_dirs, shell_key))
     }
+}
+
+fn validate_linked_dirs(linked_dirs: &[String]) -> std::result::Result<(), String> {
+    if linked_dirs.iter().any(|path| path.chars().any(char::is_control)) {
+        return Err("linked directory paths cannot contain control characters".into());
+    }
+    Ok(())
 }
 
 /// Automatically appends `--add-dir "<dir>"` for AI CLIs that natively support
@@ -135,7 +169,7 @@ impl Project {
 /// For Codex CLI, `--add-dir` requires at least `workspace-write` sandbox permissions;
 /// when no explicit sandbox flag is provided by the user, we automatically add
 /// `--sandbox workspace-write` so Codex accepts the linked directories without error.
-fn append_add_dir_flags(cmd: String, linked_dirs: &[String]) -> String {
+fn append_add_dir_flags(cmd: String, linked_dirs: &[String], shell_key: &str) -> String {
     let valid_dirs: Vec<&str> = linked_dirs
         .iter()
         .map(String::as_str)
@@ -146,7 +180,7 @@ fn append_add_dir_flags(cmd: String, linked_dirs: &[String]) -> String {
         return cmd;
     }
     let trimmed = cmd.trim();
-    if trimmed.is_empty() {
+    if trimmed.is_empty() || contains_composite_operator(trimmed) {
         return cmd;
     }
     let head_unquoted = if let Some(after_quote) = trimmed.strip_prefix('"') {
@@ -163,6 +197,9 @@ fn append_add_dir_flags(cmd: String, linked_dirs: &[String]) -> String {
     let Some(preset) = crate::presets::find_preset(head_unquoted) else {
         return cmd;
     };
+    if has_noninteractive_subcommand(trimmed, head_unquoted) {
+        return cmd;
+    }
     if !matches!(preset.id, "claude" | "codex" | "agy" | "codebuddy") {
         return cmd;
     }
@@ -171,7 +208,7 @@ fn append_add_dir_flags(cmd: String, linked_dirs: &[String]) -> String {
         let has_sandbox_flag = out.split_whitespace().any(|tok| {
             matches!(
                 tok,
-                "-s" | "--sandbox" | "--full-auto" | "--dangerously-bypass-approvals-and-sandbox"
+                "-s" | "--sandbox" | "--full-auto" | "--yolo" | "--dangerously-bypass-approvals-and-sandbox"
             ) || tok.starts_with("--sandbox=")
                 || tok.starts_with("-s=")
         });
@@ -179,16 +216,70 @@ fn append_add_dir_flags(cmd: String, linked_dirs: &[String]) -> String {
             out.push_str(" --sandbox workspace-write");
         }
     }
+    let shell = shell_key.to_ascii_lowercase();
     for cleaned in valid_dirs {
-        let quoted = if cleaned.contains(' ') || cleaned.contains('\t') {
-            format!("\"{}\"", cleaned.replace('"', "\\\""))
+        let argument = if shell.is_empty()
+            || shell.contains("powershell")
+            || shell == "pwsh"
+            || shell.ends_with("pwsh.exe")
+        {
+            format!("'{}'", cleaned.replace('\'', "''"))
+        } else if shell.contains("gitbash") || shell.ends_with("bash.exe") || shell == "bash" {
+            format!("'{}'", cleaned.replace('\'', "'\\''"))
+        } else if shell == "wsl" || shell.ends_with("wsl.exe") {
+            let path = windows_path_to_wsl(cleaned).unwrap_or_else(|| cleaned.to_owned());
+            format!("'{}'", path.replace('\'', "'\\''"))
+        } else if shell == "cmd" || shell.ends_with("cmd.exe") {
+            let Some(value) = escape_cmd_argument(cleaned) else { continue; };
+            value
         } else {
-            cleaned.to_owned()
+            format!("\"{}\"", cleaned.replace('"', "\\\""))
         };
         out.push_str(" --add-dir ");
-        out.push_str(&quoted);
+        out.push_str(&argument);
     }
     out
+}
+
+fn contains_composite_operator(command: &str) -> bool {
+    ["&&", "||", ";", "|", ">", "<"]
+        .iter()
+        .any(|operator| command.contains(operator))
+}
+
+fn has_noninteractive_subcommand(command: &str, _executable: &str) -> bool {
+    let rest = if let Some(quoted) = command.strip_prefix('"') {
+        quoted.split_once('"').map_or("", |(_, rest)| rest.trim_start())
+    } else {
+        command
+            .find(char::is_whitespace)
+            .map_or("", |index| command[index..].trim_start())
+    };
+    let tokens: Vec<&str> = rest.split_whitespace().collect();
+    if tokens.iter().any(|token| matches!(*token, "--help" | "-h" | "--version" | "-V")) {
+        return true;
+    }
+    let Some(first) = tokens.iter().find(|token| !token.starts_with('-')) else { return false; };
+    matches!(first.trim_matches(['\'', '"']).to_ascii_lowercase().as_str(), "login" | "doctor" | "mcp" | "help")
+}
+
+fn escape_cmd_argument(value: &str) -> Option<String> {
+    if value.contains(['"', '\r', '\n', '\0']) {
+        return None;
+    }
+    let mut escaped = String::from("\"");
+    for character in value.chars() {
+        match character {
+            '%' => escaped.push_str("%%"),
+            '!' | '^' | '&' | '|' | '<' | '>' => {
+                escaped.push('^');
+                escaped.push(character);
+            }
+            other => escaped.push(other),
+        }
+    }
+    escaped.push('"');
+    Some(escaped)
 }
 
 /// Automatically inserts `--no-daemon` for interactive Codex CLI launches so updated
@@ -220,14 +311,24 @@ fn ensure_codex_no_daemon(cmd: String) -> String {
         return format!("{head} --no-daemon");
     }
 
+    let tokens: Vec<&str> = rest.split_whitespace().collect();
     let mut first_subcommand: Option<&str> = None;
-    for token in rest.split_whitespace() {
+    let mut skip_value = false;
+    for token in tokens {
+        if skip_value {
+            skip_value = false;
+            continue;
+        }
         if token.eq_ignore_ascii_case("--no-daemon")
             || token.eq_ignore_ascii_case("--remote")
             || token.starts_with("--remote=")
             || matches!(token, "-h" | "--help" | "-V" | "--version")
         {
             return cmd;
+        }
+        if matches!(token, "-m" | "--model" | "-p" | "--profile" | "-c" | "--config" | "-C" | "--cd" | "-s" | "--sandbox" | "-a") {
+            skip_value = true;
+            continue;
         }
         if first_subcommand.is_none() && !token.starts_with('-') {
             first_subcommand = Some(token);
@@ -284,8 +385,27 @@ pub enum ProjectFilter {
     Pinned,
 }
 
-pub(crate) fn timestamp() -> String {
+pub fn now_timestamp() -> String {
     Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true)
+}
+
+pub(crate) fn timestamp() -> String {
+    now_timestamp()
+}
+
+fn windows_path_to_wsl(path: &str) -> Option<String> {
+    let path = path.trim();
+    let bytes = path.as_bytes();
+    if bytes.len() < 3 || !bytes[0].is_ascii_alphabetic() || bytes[1] != b':' {
+        return None;
+    }
+    let rest = path[2..].replace('\\', "/");
+    if !rest.starts_with('/') {
+        return None;
+    }
+    let tail = rest.trim_start_matches('/');
+    let drive = path[..1].to_ascii_lowercase();
+    Some(if tail.is_empty() { format!("/mnt/{drive}") } else { format!("/mnt/{drive}/{tail}") })
 }
 
 pub fn resolve_effective_path(project: &Project, groups: &[Group]) -> String {
@@ -472,4 +592,71 @@ fn sort_nodes(nodes: &mut [TreeNode]) {
             project.id.clone(),
         ),
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn validates_env_names_and_linked_directory_controls() {
+        let mut project = Project::new("demo", "C:/demo");
+        project.env_vars = r#"{"":"value"}"#.into();
+        assert!(project.parse_env_vars().is_err());
+        project.env_vars = r#"{"BAD=KEY":"value"}"#.into();
+        assert!(project.parse_env_vars().is_err());
+        project.env_vars = "{}".into();
+        project.linked_dirs = vec!["C:/bad\npath".into()];
+        assert!(project.parse_env_vars().is_err());
+    }
+
+    #[test]
+    fn appends_add_dir_with_shell_specific_quoting_and_wsl_conversion() {
+        let mut project = Project::new("demo", "C:/demo");
+        project.cli_tool = "claude".into();
+        project.linked_dirs = vec![r"C:\work\a'b".into()];
+        assert_eq!(
+            project.build_effective_startup_cmd_for_shell("pwsh").unwrap(),
+            "claude --add-dir 'C:\\work\\a''b'"
+        );
+        assert_eq!(
+            project.build_effective_startup_cmd_for_shell("gitbash").unwrap(),
+            "claude --add-dir 'C:\\work\\a'\\''b'"
+        );
+        assert_eq!(
+            project.build_effective_startup_cmd_for_shell("wsl.exe").unwrap(),
+            "claude --add-dir '/mnt/c/work/a'\\''b'"
+        );
+        project.linked_dirs = vec![r"C:\safe&name%!.".into()];
+        assert_eq!(
+            project.build_effective_startup_cmd_for_shell("cmd.exe").unwrap(),
+            "claude --add-dir \"C:\\safe^&name%%^!.\""
+        );
+    }
+
+    #[test]
+    fn skips_noninteractive_and_compound_commands_and_recognizes_yolo() {
+        let mut project = Project::new("demo", "C:/demo");
+        project.cli_tool = "claude".into();
+        project.linked_dirs = vec!["C:/linked".into()];
+        for command in ["claude login", "claude doctor", "claude mcp", "claude --help", "claude && echo done"] {
+            project.startup_cmd = command.into();
+            assert_eq!(project.build_effective_startup_cmd_for_shell("pwsh").unwrap(), command);
+        }
+        project.startup_cmd = "codex --yolo".into();
+        assert_eq!(
+            project.build_effective_startup_cmd_for_shell("pwsh").unwrap(),
+            "codex --no-daemon --yolo --add-dir 'C:/linked'"
+        );
+    }
+
+    #[test]
+    fn codex_option_values_are_not_mistaken_for_subcommands() {
+        for command in ["codex --model login", "codex -p doctor", "codex -c mcp", "codex -C login"] {
+            assert_eq!(ensure_codex_no_daemon(command.into()), command.replacen("codex", "codex --no-daemon", 1));
+        }
+        for command in ["codex login", "codex doctor", "codex mcp"] {
+            assert_eq!(ensure_codex_no_daemon(command.into()), command);
+        }
+    }
 }

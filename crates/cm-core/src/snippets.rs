@@ -1,6 +1,6 @@
 use std::{
-    fs::{self, OpenOptions},
-    io::{ErrorKind, Write},
+    fs,
+    io::ErrorKind,
     path::Path,
 };
 
@@ -10,11 +10,17 @@ use crate::Result;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PromptSnippet {
+    #[serde(default)]
     pub id: String,
+    #[serde(default)]
     pub title: String,
+    #[serde(default)]
     pub category: String,
+    #[serde(default)]
     pub content: String,
+    #[serde(default)]
     pub pinned: bool,
+    #[serde(default)]
     pub updated_at: String,
 }
 
@@ -95,28 +101,32 @@ impl SnippetStore {
         Ok(store)
     }
 
+    pub fn load_or_recover(path: impl AsRef<Path>) -> Result<(Self, Vec<String>)> {
+        let path = path.as_ref();
+        match Self::load(path) {
+            Ok(store) => Ok((store, Vec::new())),
+            Err(crate::CoreError::Io(error)) if error.kind() == ErrorKind::NotFound => {
+                Ok((Self::default_presets(), Vec::new()))
+            }
+            Err(crate::CoreError::Io(error)) => Err(error.into()),
+            Err(error) => {
+                let backup = path.with_file_name(format!(
+                    "{}.corrupt.{}",
+                    path.file_name().and_then(|name| name.to_str()).unwrap_or("snippets.json"),
+                    crate::model::now_timestamp().replace([':', '-'], "")
+                ));
+                let notice = match fs::rename(path, &backup) {
+                    Ok(()) => format!("Corrupt snippets were moved to {}", backup.display()),
+                    Err(move_error) => format!("Could not back up corrupt snippets: {move_error}"),
+                };
+                Ok((Self::default_presets(), vec![format!("Snippets were reset after a load error ({error}). {notice}")]))
+            }
+        }
+    }
+
     pub fn save(&self, path: impl AsRef<Path>) -> Result<()> {
         let contents = serde_json::to_vec_pretty(self)?;
-        let path = path.as_ref();
-        let directory = path
-            .parent()
-            .filter(|parent| !parent.as_os_str().is_empty())
-            .unwrap_or(Path::new("."));
-        fs::create_dir_all(directory)?;
-        let temporary = directory.join(format!(".snippets-{}.tmp", uuid::Uuid::new_v4()));
-        let mut file = OpenOptions::new()
-            .create_new(true)
-            .write(true)
-            .open(&temporary)?;
-        let write_result = file
-            .write_all(&contents)
-            .and_then(|()| file.sync_all());
-        drop(file);
-        let result = write_result.and_then(|()| fs::rename(&temporary, path));
-        if result.is_err() {
-            let _ = fs::remove_file(&temporary);
-        }
-        result?;
+        crate::atomic_file::write_atomic(path.as_ref(), &contents, "snippets")?;
         Ok(())
     }
 
@@ -179,6 +189,27 @@ mod tests {
         assert_eq!(store.snippets[0].title, "代码审查与风险排查");
         assert!(store.snippets[0].pinned);
         assert!(store.snippets.iter().any(|item| item.content.ends_with('\n')));
+    }
+
+    #[test]
+    fn optional_snippet_fields_default_and_corrupt_store_is_preserved() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("snippets.json");
+        fs::write(&path, r#"{"snippets":[{"title":"legacy"}]}"#).unwrap();
+        let (store, warnings) = SnippetStore::load_or_recover(&path).unwrap();
+        assert_eq!(store.snippets.len(), 1);
+        assert_eq!(store.snippets[0].title, "legacy");
+        assert!(warnings.is_empty());
+        fs::write(&path, "not json").unwrap();
+        let (recovered, warnings) = SnippetStore::load_or_recover(&path).unwrap();
+        assert_eq!(recovered.snippets.len(), 5);
+        assert_eq!(warnings.len(), 1);
+        assert!(fs::read_dir(directory.path()).unwrap().any(|entry| {
+            entry.unwrap().file_name().to_string_lossy().starts_with("snippets.json.corrupt.")
+        }));
+        let decoded: PromptSnippet = serde_json::from_str(r#"{"title":"legacy"}"#).unwrap();
+        assert_eq!(decoded.title, "legacy");
+        assert!(decoded.id.is_empty());
     }
 
     #[test]

@@ -78,21 +78,29 @@ pub(crate) fn load_recent_history(
 }
 
 pub(crate) fn extract_resume_session_id(startup_args: &[String]) -> Option<String> {
-    let mut tokens = startup_args
+    let tokens = startup_args
         .iter()
         .flat_map(|arg| arg.split_whitespace())
-        .peekable();
-    while let Some(token) = tokens.next() {
-        let value = match token {
-            "resume" | "--resume" | "-r" | "--session-id" | "--conversation" => {
-                tokens.peek().copied()
+        .collect::<Vec<_>>();
+    let cli_command_index = tokens
+        .iter()
+        .position(|token| is_agent_cli_command(token));
+    for (index, token) in tokens.iter().enumerate() {
+        let flag_value = match *token {
+            "--resume" | "--session-id" | "--conversation" => {
+                tokens.get(index + 1).copied()
+            }
+            "resume" | "-r"
+                if cli_command_index.is_some_and(|command_index| command_index + 1 == index) =>
+            {
+                tokens.get(index + 1).copied()
             }
             _ => token
                 .strip_prefix("--resume=")
                 .or_else(|| token.strip_prefix("--session-id="))
                 .or_else(|| token.strip_prefix("--conversation=")),
         };
-        if let Some(id) = value
+        if let Some(id) = flag_value
             && !id.is_empty()
             && !id.starts_with('-')
             && !id.eq_ignore_ascii_case("last")
@@ -101,6 +109,19 @@ pub(crate) fn extract_resume_session_id(startup_args: &[String]) -> Option<Strin
         }
     }
     None
+}
+
+fn is_agent_cli_command(token: &str) -> bool {
+    let name = token
+        .trim_matches(['"', '\''])
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or_default()
+        .split('.')
+        .next()
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    matches!(name.as_str(), "codex" | "claude")
 }
 
 pub(crate) fn load_history_from_home(
@@ -244,11 +265,12 @@ fn codex_id(payload: &Value) -> Option<&str> {
 }
 
 fn find_codex_session(root: &Path, cwd: Option<&str>, id: Option<&str>) -> Option<SessionFile> {
+    let day_limit = if id.is_some() { 365 } else { 14 };
     let days = date_directories(root, 4)
         .into_iter()
         .flat_map(|year| date_directories(&year, 2))
         .flat_map(|month| date_directories(&month, 2))
-        .take(14);
+        .take(day_limit);
     let mut files = session_files(root, Source::Codex);
     for day in days {
         files.extend(session_files(&day, Source::Codex).into_iter().filter(|file| {
@@ -360,13 +382,10 @@ fn find_claude_session(root: &Path, cwd: Option<&str>, id: Option<&str>) -> Opti
 
 fn read_history(session: SessionFile, max_items: usize) -> io::Result<HistoricalTimelineResult> {
     let mut file = File::open(&session.path)?;
-    let length = file.metadata()?.len();
+    let length = file.seek(SeekFrom::End(0))?;
     let mut truncated = length > TAIL_BYTES;
-    if truncated {
-        file.seek(SeekFrom::End(-(TAIL_BYTES as i64)))?;
-    }
-    let mut bytes = vec![0; length.min(TAIL_BYTES) as usize];
-    file.read_exact(&mut bytes)?;
+    file.seek(SeekFrom::Start(length.saturating_sub(TAIL_BYTES)))?;
+    let bytes = read_available(&mut file, length.min(TAIL_BYTES) as usize)?;
     let tail = if truncated {
         bytes.splitn(2, |byte| *byte == b'\n').nth(1).unwrap_or_default()
     } else {
@@ -420,6 +439,21 @@ fn read_history(session: SessionFile, max_items: usize) -> io::Result<Historical
         items,
         truncated,
     })
+}
+
+fn read_available(reader: &mut impl Read, expected: usize) -> io::Result<Vec<u8>> {
+    let mut bytes = vec![0; expected];
+    let mut offset = 0;
+    while offset < expected {
+        match reader.read(&mut bytes[offset..]) {
+            Ok(0) => break,
+            Ok(count) => offset += count,
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(error),
+        }
+    }
+    bytes.truncate(offset);
+    Ok(bytes)
 }
 
 fn user_prompt(record: &Value, source: Source) -> Option<String> {
@@ -487,15 +521,15 @@ struct Timestamp {
 
 impl Timestamp {
     fn parse(raw: &str) -> Option<Self> {
-        let utc = raw.strip_suffix('Z').or_else(|| raw.strip_suffix("+00:00"))?;
-        let stamp = match utc.split_once('.') {
+        let (stamp_and_fraction, offset_minutes) = parse_timestamp_offset(raw)?;
+        let stamp = match stamp_and_fraction.split_once('.') {
             Some((stamp, fraction))
                 if !fraction.is_empty() && fraction.bytes().all(|byte| byte.is_ascii_digit()) =>
             {
                 stamp
             }
             Some(_) => return None,
-            None => utc,
+            None => stamp_and_fraction,
         };
         if stamp.len() != 19
             || stamp.get(4..5)? != "-"
@@ -531,7 +565,7 @@ impl Timestamp {
         if year == 0 || day == 0 || day > days || hour > 23 || minute > 59 || second > 59 {
             return None;
         }
-        Some(Self {
+        let timestamp = Self {
             year,
             month,
             day,
@@ -539,11 +573,94 @@ impl Timestamp {
             minute,
             second,
             ..Self::default()
-        })
+        };
+        Some(shift_timestamp_minutes(timestamp, -offset_minutes))
     }
 
     fn short_date(self) -> String {
         format!("{:02}-{:02} {:02}:{:02}", self.month, self.day, self.hour, self.minute)
+    }
+}
+
+fn parse_timestamp_offset(raw: &str) -> Option<(&str, i32)> {
+    if let Some(stamp) = raw.strip_suffix('Z') {
+        return Some((stamp, 0));
+    }
+    let offset_index = raw
+        .char_indices()
+        .rev()
+        .find_map(|(index, character)| matches!(character, '+' | '-').then_some(index))?;
+    let (stamp, offset) = raw.split_at(offset_index);
+    if offset.len() != 6 || offset.as_bytes().get(3) != Some(&b':') {
+        return None;
+    }
+    let hours = offset.get(1..3)?.parse::<i32>().ok()?;
+    let minutes = offset.get(4..6)?.parse::<i32>().ok()?;
+    if !offset.as_bytes()[1..3].iter().all(u8::is_ascii_digit)
+        || !offset.as_bytes()[4..6].iter().all(u8::is_ascii_digit)
+    {
+        return None;
+    }
+    if hours > 14 || minutes > 59 || (hours == 14 && minutes != 0) {
+        return None;
+    }
+    let direction = if offset.starts_with('-') { -1 } else { 1 };
+    Some((stamp, direction * (hours * 60 + minutes)))
+}
+
+fn shift_timestamp_minutes(mut timestamp: Timestamp, delta: i32) -> Timestamp {
+    let mut minute = i32::from(timestamp.minute) + delta;
+    while minute < 0 {
+        minute += 60;
+        if timestamp.hour > 0 {
+            timestamp.hour -= 1;
+        } else {
+            timestamp.hour = 23;
+            shift_timestamp_day(&mut timestamp, -1);
+        }
+    }
+    while minute >= 60 {
+        minute -= 60;
+        if timestamp.hour < 23 {
+            timestamp.hour += 1;
+        } else {
+            timestamp.hour = 0;
+            shift_timestamp_day(&mut timestamp, 1);
+        }
+    }
+    timestamp.minute = minute as u16;
+    timestamp
+}
+
+fn shift_timestamp_day(timestamp: &mut Timestamp, direction: i32) {
+    let leap = |year: u16| year.is_multiple_of(4) && (!year.is_multiple_of(100) || year.is_multiple_of(400));
+    let days_in_month = |year: u16, month: u16| match month {
+        2 if leap(year) => 29,
+        2 => 28,
+        4 | 6 | 9 | 11 => 30,
+        _ => 31,
+    };
+    if direction < 0 {
+        if timestamp.day > 1 {
+            timestamp.day -= 1;
+        } else {
+            if timestamp.month > 1 {
+                timestamp.month -= 1;
+            } else {
+                timestamp.year = timestamp.year.saturating_sub(1);
+                timestamp.month = 12;
+            }
+            timestamp.day = days_in_month(timestamp.year, timestamp.month);
+        }
+    } else if timestamp.day < days_in_month(timestamp.year, timestamp.month) {
+        timestamp.day += 1;
+    } else if timestamp.month < 12 {
+        timestamp.month += 1;
+        timestamp.day = 1;
+    } else {
+        timestamp.year = timestamp.year.saturating_add(1);
+        timestamp.month = 1;
+        timestamp.day = 1;
     }
 }
 
@@ -636,7 +753,12 @@ mod tests {
     fn extracts_resume_ids_from_separate_and_combined_args() {
         let id = "019abcde-5512-7654-a987-abc123456789";
         for flag in ["resume", "--resume", "-r", "--session-id", "--conversation"] {
-            for args in [vec![flag.into(), id.into()], vec![format!("{flag}  {id}")]] {
+            let flag = if matches!(flag, "resume" | "-r") {
+                format!("codex {flag}")
+            } else {
+                flag.to_owned()
+            };
+            for args in [vec![flag.clone(), id.into()], vec![format!("{flag}  {id}")]] {
                 assert_eq!(extract_resume_session_id(&args).as_deref(), Some(id));
             }
         }
@@ -647,6 +769,8 @@ mod tests {
         for arg in [
             "", "--help", "resume", "resume last", "--resume --last", "--resume=",
             "--session-id=-bad", "-r --flag", "--conversation=LAST", "--other id",
+            "rm -r foo", "grep -r bar", "powershell -r foo",
+            "resume arbitrary", "-r arbitrary",
         ] {
             assert_eq!(extract_resume_session_id(&[arg.into()]), None, "{arg}");
         }
@@ -655,6 +779,31 @@ mod tests {
             Some("valid")
         );
         assert!(load_recent_history(None, "codex", &[], 1).is_err());
+    }
+
+    #[test]
+    fn short_resume_flag_requires_an_agent_cli_executable() {
+        let id = "session-42";
+        assert_eq!(
+            extract_resume_session_id(&[format!(r"C:\Tools\claude.exe -r {id}")]).as_deref(),
+            Some(id)
+        );
+        assert_eq!(
+            extract_resume_session_id(&["C:\\Tools\\claude.exe".into(), format!("-r {id}")])
+                .as_deref(),
+            Some(id)
+        );
+        assert_eq!(
+            extract_resume_session_id(&[format!("codex resume {id}")]).as_deref(),
+            Some(id)
+        );
+        assert_eq!(
+            extract_resume_session_id(&["-r arbitrary".into()]),
+            None
+        );
+        for command in ["rm -r foo", "grep -r bar", "claude rm -r foo"] {
+            assert_eq!(extract_resume_session_id(&[command.into()]), None, "{command}");
+        }
     }
 
     #[test]
@@ -746,9 +895,38 @@ mod tests {
         let explicit = load(&["--resume".into(), "older".into()]).unwrap();
         assert_eq!(explicit.session_id.as_deref(), Some("older"));
         assert_eq!(explicit.items[0].title, "explicit");
-        let by_meta = load(&["resume METADATA-ID".into()]).unwrap();
+        let by_meta = load(&["codex resume METADATA-ID".into()]).unwrap();
         assert_eq!(by_meta.session_id.as_deref(), Some("metadata-id"));
         assert!(load(&["--resume=missing".into()]).is_err());
+    }
+
+    #[test]
+    fn explicit_codex_id_scans_older_than_fourteen_days() {
+        let home = tempdir().unwrap();
+        for day in 1..=16_u32 {
+            let p = write_log(
+                home.path(),
+                &format!(".codex/sessions/2026/12/{day:02}/rollout-other-{day}.jsonl"),
+                &[meta("/other", &format!("other-{day}")), event("other")],
+            );
+            set_modified(&p, 100 + u64::from(day));
+        }
+        let path = write_log(
+            home.path(),
+            ".codex/sessions/2025/01/01/rollout-old-session.jsonl",
+            &[meta("/repo", "old-session"), event("old prompt")],
+        );
+        set_modified(&path, 1);
+        let result = load_history_from_home(
+            home.path(),
+            None,
+            "codex",
+            &["--resume=old-session".into()],
+            5,
+        )
+        .unwrap();
+        assert_eq!(result.session_id.as_deref(), Some("old-session"));
+        assert_eq!(result.items[0].title, "old prompt");
     }
 
     #[test]
@@ -819,9 +997,11 @@ mod tests {
         assert_eq!(load("pwsh").items[0].source, "Claude");
         set_modified(&codex, 3);
         assert_eq!(load("").items[0].source, "Codex");
-        let result = load_history_from_home(home.path(), None, "claude", &["-r one".into()], 5)
+        let result = load_history_from_home(home.path(), None, "claude", &["claude -r one".into()], 5)
             .unwrap();
         assert_eq!(result.session_id.as_deref(), Some("one"));
+        assert!(load_history_from_home(home.path(), None, "claude", &["rm -r one".into()], 5)
+            .is_err());
     }
 
     #[test]
@@ -861,10 +1041,40 @@ mod tests {
     fn parses_utc_and_rejects_invalid_dates_without_byte_slicing_panics() {
         let stamp = Timestamp::parse("2026-12-14T13:51:41.872Z").unwrap();
         assert_eq!(stamp.short_date(), "12-14 13:51");
+        let offset = Timestamp::parse("2026-12-14T20:51:41+07:00").unwrap();
+        assert_eq!(offset.short_date(), "12-14 13:51");
+        let negative_offset = Timestamp::parse("2026-12-14T08:51:41-05:00").unwrap();
+        assert_eq!(negative_offset.short_date(), "12-14 13:51");
         let stamp = Timestamp::parse("2000-02-29T13:51:41Z").unwrap();
         assert_eq!(time_formatter()(stamp).len(), 11);
         assert!(Timestamp::parse("2026-02-29T13:51:41Z").is_none());
         assert!(Timestamp::parse("2026-12-14T24:00:00Z").is_none());
         assert!(Timestamp::parse("20界-12-14T13:51:41Z").is_none());
+    }
+
+    #[test]
+    fn tail_reader_handles_short_reads_and_concurrent_eof() {
+        struct ShortReader {
+            bytes: &'static [u8],
+            max_chunk: usize,
+        }
+        impl Read for ShortReader {
+            fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+                let count = buffer.len().min(self.max_chunk).min(self.bytes.len());
+                buffer[..count].copy_from_slice(&self.bytes[..count]);
+                self.bytes = &self.bytes[count..];
+                Ok(count)
+            }
+        }
+        let mut reader = ShortReader {
+            bytes: b"abcde",
+            max_chunk: 2,
+        };
+        assert_eq!(read_available(&mut reader, 5).unwrap(), b"abcde");
+        let mut truncated = ShortReader {
+            bytes: b"xy",
+            max_chunk: 1,
+        };
+        assert_eq!(read_available(&mut truncated, 8).unwrap(), b"xy");
     }
 }

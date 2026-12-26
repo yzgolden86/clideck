@@ -27,6 +27,7 @@ pub(crate) enum SettingsTab {
 pub(crate) struct SettingsForm {
     pub tab: SettingsTab,
     pub settings: AppSettings,
+    pub draft_wallpapers: Vec<String>,
 }
 
 fn select_palette(settings: &mut AppSettings, palette: &str) {
@@ -133,6 +134,7 @@ impl AppView {
         self.modal = Some(Modal::Settings(Box::new(SettingsForm {
             tab,
             settings: self.state.settings.clone(),
+            draft_wallpapers: Vec::new(),
         })));
         self.refresh_herdr(cx);
         window.focus(&self.focus);
@@ -855,8 +857,9 @@ impl AppView {
         let mut scheme_options: Vec<(String, String)> =
             vec![("follow".into(), "跟随界面主题（推荐）".into())];
         for s in TERMINAL_SCHEMES {
-            let tone = if s.is_dark { "深色" } else { "浅色" };
-            scheme_options.push((s.id.into(), format!("{} · {tone}", s.label)));
+            let tone = crate::i18n::tr(if s.is_dark { "深色" } else { "浅色" });
+            let label = crate::i18n::tr_cow(s.label);
+            scheme_options.push((s.id.into(), format!("{label} · {tone}")));
         }
         let scheme_label = scheme_options
             .iter()
@@ -1719,10 +1722,24 @@ impl AppView {
             .unwrap_or_else(|| format!("{current_width} px"));
 
         let hook_desc = match self.workspace.hook_port() {
-            Some(port) => format!(
-                "已监听 127.0.0.1:{port} · 自动兼容 Claude/Codex Hook 上报子代理与审批状态，并叠加零配置终端识别"
-            ),
-            None => "开启后启动轻量本地 Hook 监听并自动注入 CLIDECK_* / CLI_MANAGER_NOTIFY_* 环境变量".into(),
+            Some(port) => match crate::i18n::current_locale() {
+                crate::i18n::Locale::En => format!(
+                    "Listening on 127.0.0.1:{port} · Auto-tracks Claude/Codex hooks for subagents & approvals plus zero-config output detection"
+                ),
+                crate::i18n::Locale::ZhTw => format!(
+                    "已監聽 127.0.0.1:{port} · 自動相容 Claude/Codex Hook 上報子代理與審批狀態，並疊加零設定終端機識別"
+                ),
+                crate::i18n::Locale::Ja => format!(
+                    "127.0.0.1:{port} で待受中 · Claude/Codex Hook とゼロ設定ターミナル監視でサブエージェント・承認状態を追跡"
+                ),
+                crate::i18n::Locale::ZhCn => format!(
+                    "已监听 127.0.0.1:{port} · 自动兼容 Claude/Codex Hook 上报子代理与审批状态，并叠加零配置终端识别"
+                ),
+            },
+            None => crate::i18n::tr(
+                "开启后启动轻量本地 Hook 监听并自动注入 CLIDECK_* / CLI_MANAGER_NOTIFY_* 环境变量",
+            )
+            .into(),
         };
 
         let shortcuts = [
@@ -1888,8 +1905,13 @@ impl AppView {
                             .flex()
                             .items_center()
                             .justify_between()
-                            .child(div().text_size(px(12.)).text_color(t.text_secondary).child(label))
-                            .child(kbd(keys, t))
+                            .child(
+                                div()
+                                    .text_size(px(12.))
+                                    .text_color(t.text_secondary)
+                                    .child(crate::i18n::tr(label)),
+                            )
+                            .child(kbd(crate::i18n::tr(keys), t))
                     })),
                 t,
             ))
@@ -1999,17 +2021,31 @@ impl AppView {
             .child(settings_section(
                 "软件更新",
                 {
+                    let locale = crate::i18n::current_locale();
+                    let cur_v = crate::updater::CURRENT_VERSION;
                     let (status_text, btn_label, open_modal) = match &self.update_state {
-                        crate::updater::UpdateState::Checking => {
-                            ("正在连接 GitHub 检查最新版本…".to_string(), "检查中…", false)
-                        }
+                        crate::updater::UpdateState::Checking => (
+                            crate::i18n::tr("正在连接 GitHub 检查最新版本…").to_string(),
+                            "检查中…",
+                            false,
+                        ),
                         crate::updater::UpdateState::UpToDate => (
-                            format!("当前已是最新版本 v{}", crate::updater::CURRENT_VERSION),
+                            match locale {
+                                crate::i18n::Locale::En => format!("Already on latest version v{cur_v}"),
+                                crate::i18n::Locale::ZhTw => format!("目前已是最新版本 v{cur_v}"),
+                                crate::i18n::Locale::Ja => format!("最新バージョン v{cur_v} を使用中"),
+                                crate::i18n::Locale::ZhCn => format!("当前已是最新版本 v{cur_v}"),
+                            },
                             "重新检查",
                             false,
                         ),
                         crate::updater::UpdateState::Available(info) => (
-                            format!("发现新版本 v{}（当前 v{}）", info.version, crate::updater::CURRENT_VERSION),
+                            match locale {
+                                crate::i18n::Locale::En => format!("New version v{} available (current v{cur_v})", info.version),
+                                crate::i18n::Locale::ZhTw => format!("發現新版本 v{}（目前 v{cur_v}）", info.version),
+                                crate::i18n::Locale::Ja => format!("新バージョン v{} が利用可能（現在 v{cur_v}）", info.version),
+                                crate::i18n::Locale::ZhCn => format!("发现新版本 v{}（当前 v{cur_v}）", info.version),
+                            },
                             "查看并更新",
                             true,
                         ),
@@ -2027,19 +2063,34 @@ impl AppView {
                                 None => crate::updater::format_bytes(progress.downloaded_bytes),
                             };
                             (
-                                format!("正在下载 v{}（{pct}{bytes}）…", info.version),
+                                match locale {
+                                    crate::i18n::Locale::En => format!("Downloading v{} ({pct}{bytes})…", info.version),
+                                    crate::i18n::Locale::ZhTw => format!("正在下載 v{}（{pct}{bytes}）…", info.version),
+                                    crate::i18n::Locale::Ja => format!("v{} をダウンロード中（{pct}{bytes}）…", info.version),
+                                    crate::i18n::Locale::ZhCn => format!("正在下载 v{}（{pct}{bytes}）…", info.version),
+                                },
                                 "查看进度",
                                 true,
                             )
                         }
                         crate::updater::UpdateState::ReadyToInstall { info, .. } => (
-                            format!("v{} 安装包已就绪，点击确认后安装", info.version),
+                            match locale {
+                                crate::i18n::Locale::En => format!("v{} installer ready — click to confirm installation", info.version),
+                                crate::i18n::Locale::ZhTw => format!("v{} 安裝包已就緒，點擊確認後安裝", info.version),
+                                crate::i18n::Locale::Ja => format!("v{} インストーラー準備完了・クリックしてインストール", info.version),
+                                crate::i18n::Locale::ZhCn => format!("v{} 安装包已就绪，点击确认后安装", info.version),
+                            },
                             "立即安装",
                             true,
                         ),
                         crate::updater::UpdateState::Error(err) => (err.clone(), "重试检查", false),
                         crate::updater::UpdateState::Idle => (
-                            format!("当前版本 v{} · 来源 GitHub Releases", crate::updater::CURRENT_VERSION),
+                            match locale {
+                                crate::i18n::Locale::En => format!("Version v{cur_v} · Source: GitHub Releases"),
+                                crate::i18n::Locale::ZhTw => format!("目前版本 v{cur_v} · 來源 GitHub Releases"),
+                                crate::i18n::Locale::Ja => format!("現在のバージョン v{cur_v} · 配布元 GitHub Releases"),
+                                crate::i18n::Locale::ZhCn => format!("当前版本 v{cur_v} · 来源 GitHub Releases"),
+                            },
                             "检查更新",
                             false,
                         ),
@@ -2051,26 +2102,42 @@ impl AppView {
                     );
                     let herdr_subtitle = match &self.workspace.herdr_update_state {
                         crate::workspace::herdr_bridge::HerdrUpdateState::Updating => {
-                            "正在热更新 Herdr Core（运行中的后台终端不受影响）…".to_string()
+                            crate::i18n::tr("正在热更新 Herdr Core（运行中的后台终端不受影响）…").to_string()
                         }
                         crate::workspace::herdr_bridge::HerdrUpdateState::Done(msg) => msg.clone(),
                         crate::workspace::herdr_bridge::HerdrUpdateState::Error(err) => err.clone(),
                         crate::workspace::herdr_bridge::HerdrUpdateState::Idle => {
                             if !herdr.installed {
-                                "未检测到 herdr-core（安装后即可开启按需多智能体编排）".into()
+                                crate::i18n::tr("未检测到 herdr-core（安装后即可开启按需多智能体编排）").into()
                             } else {
                                 let ver = herdr
                                     .version
                                     .as_deref()
                                     .map(|v| format!("v{}", v.trim_start_matches('v')))
-                                    .unwrap_or_else(|| "已安装".into());
+                                    .unwrap_or_else(|| crate::i18n::tr("已安装").into());
                                 if herdr.running {
-                                    format!(
-                                        "{ver} · 运行中（{} 个活跃终端）· 热更新不中断会话",
-                                        herdr.live_count
-                                    )
+                                    let count = herdr.live_count;
+                                    match locale {
+                                        crate::i18n::Locale::En => format!(
+                                            "{ver} · Running ({count} live sessions) · Hot updates keep sessions alive"
+                                        ),
+                                        crate::i18n::Locale::ZhTw => format!(
+                                            "{ver} · 執行中（{count} 個活躍終端機）· 熱更新不中斷工作階段"
+                                        ),
+                                        crate::i18n::Locale::Ja => format!(
+                                            "{ver} · 稼働中（{count} セッション）· ホットアップデートは維持"
+                                        ),
+                                        crate::i18n::Locale::ZhCn => format!(
+                                            "{ver} · 运行中（{count} 个活跃终端）· 热更新不中断会话"
+                                        ),
+                                    }
                                 } else {
-                                    format!("{ver} · 未启动（启动编排项目时按需自动拉起）")
+                                    match locale {
+                                        crate::i18n::Locale::En => format!("{ver} · Idle (auto-starts on demand)"),
+                                        crate::i18n::Locale::ZhTw => format!("{ver} · 未啟動（啟動編排專案時按需自動拉起）"),
+                                        crate::i18n::Locale::Ja => format!("{ver} · 待機中（連携プロジェクト起動時に自動開始）"),
+                                        crate::i18n::Locale::ZhCn => format!("{ver} · 未启动（启动编排项目时按需自动拉起）"),
+                                    }
                                 }
                             }
                         }
@@ -2096,8 +2163,8 @@ impl AppView {
                             .px(px(12.))
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 if open_modal {
-                                    this.modal = Some(Modal::Update);
-                                    cx.notify();
+                                    this.open_modal_with_focus(Modal::Update, cx);
+                                    this.sync_theme(cx);
                                 } else {
                                     this.check_for_updates(true, cx);
                                 }
@@ -2176,7 +2243,7 @@ impl AppView {
             files: true,
             directories: false,
             multiple: false,
-            prompt: Some("选择终端背景壁纸（PNG / JPG / WebP / GIF）".into()),
+            prompt: Some(crate::i18n::tr("选择终端背景壁纸（PNG / JPG / WebP / GIF）").into()),
         });
         cx.spawn(async move |this, cx| match response.await {
             Ok(Ok(Some(paths))) => {
@@ -2195,7 +2262,22 @@ impl AppView {
                         });
                         return;
                     }
-                    let copy_res = (|| -> Result<String, String> {
+                    let copy_worker = cx.background_executor().spawn(async move {
+                        const MAX_WALLPAPER_BYTES: u64 = 20 * 1024 * 1024;
+                        const MAX_WALLPAPER_PIXELS: u64 = 25_000_000;
+                        let meta = std::fs::metadata(&src).map_err(|e| e.to_string())?;
+                        if meta.len() > MAX_WALLPAPER_BYTES {
+                            return Err("壁纸图片体积超过 20 MB，请选择更小的图片".to_string());
+                        }
+                        let (w, h) = image::ImageReader::open(&src)
+                            .map_err(|e| e.to_string())?
+                            .with_guessed_format()
+                            .map_err(|e| e.to_string())?
+                            .into_dimensions()
+                            .map_err(|e| e.to_string())?;
+                        if w == 0 || h == 0 || (w as u64).saturating_mul(h as u64) > MAX_WALLPAPER_PIXELS {
+                            return Err("壁纸图片分辨率超过 2500 万像素上限".to_string());
+                        }
                         std::fs::create_dir_all(&bg_dir).map_err(|e| e.to_string())?;
                         let stem = src
                             .file_stem()
@@ -2212,27 +2294,26 @@ impl AppView {
                         };
                         let stamp = std::time::SystemTime::now()
                             .duration_since(std::time::UNIX_EPOCH)
-                            .map(|d| d.as_secs())
+                            .map(|d| d.as_millis())
                             .unwrap_or(0);
                         let filename = format!("{clean_stem}-{stamp}.{ext}");
                         let dst = bg_dir.join(&filename);
                         std::fs::copy(&src, &dst).map_err(|e| e.to_string())?;
-                        // Clean up stale previous wallpaper files to prevent data dir bloat.
-                        if let Ok(entries) = std::fs::read_dir(&bg_dir) {
-                            for entry in entries.flatten() {
-                                let p = entry.path();
-                                if p.is_file() && p != dst {
-                                    let _ = std::fs::remove_file(p);
-                                }
-                            }
-                        }
                         Ok(filename)
-                    })();
+                    });
+                    let copy_res = copy_worker.await;
                     let _ = this.update(cx, |this, cx| match copy_res {
                         Ok(filename) => {
                             if let Some(Modal::Settings(form)) = &mut this.modal {
+                                form.draft_wallpapers.push(filename.clone());
                                 form.settings.bg_image_path = filename;
                                 form.settings.bg_enabled = true;
+                            } else {
+                                // Modal already closed while copying; remove orphan preview file.
+                                let _ = std::fs::remove_file(
+                                    this.state.paths.backgrounds_dir().join(&filename),
+                                );
+                                return;
                             }
                             this.sync_theme(cx);
                             this.message(Ok("壁纸已加载并实时预览".into()), cx);
@@ -2253,12 +2334,31 @@ impl AppView {
     }
 
     pub fn save_settings_form(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(Modal::Settings(f)) = &self.modal else {
+        let Some(Modal::Settings(f)) = &mut self.modal else {
             return;
         };
         let settings = f.settings.clone();
-        let result = self.state.save_settings(settings);
+        let result = self.state.save_settings(settings.clone());
         if result.is_ok() {
+            if let Some(Modal::Settings(f)) = &mut self.modal {
+                f.draft_wallpapers.clear();
+            }
+            let bg_dir = self.state.paths.backgrounds_dir();
+            let keep = settings.bg_image_path.clone();
+            cx.background_executor()
+                .spawn(async move {
+                    if let Ok(entries) = std::fs::read_dir(&bg_dir) {
+                        for entry in entries.flatten() {
+                            let p = entry.path();
+                            let keep_this = !keep.is_empty()
+                                && p.file_name().and_then(|n| n.to_str()) == Some(keep.as_str());
+                            if p.is_file() && !keep_this {
+                                let _ = std::fs::remove_file(p);
+                            }
+                        }
+                    }
+                })
+                .detach();
             self.sync_hook_server_state(cx);
             self.close_modal(window, cx);
             self.message(Ok("设置已保存".into()), cx);
@@ -2304,8 +2404,7 @@ impl AppView {
                 let _ = this.update(cx, |this, cx| {
                     this.database_job(
                         move |db| {
-                            let json = db.export_json().map_err(|e| e.to_string())?;
-                            std::fs::write(&path, json).map_err(|e| e.to_string())?;
+                            db.export_json_to_file(&path).map_err(|e| e.to_string())?;
                             Ok(format!("备份已导出至 {}", path.display()))
                         },
                         cx,

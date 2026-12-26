@@ -35,7 +35,7 @@ pub struct ShellInfo {
 
 /// Convert a Windows drive path to WSL's default mount path.
 pub fn windows_path_to_wsl(path: &str) -> Option<String> {
-    let path = path.trim();
+    let path = path.trim().strip_prefix(r"\\?\").unwrap_or(path.trim());
     let bytes = path.as_bytes();
     if bytes.len() < 3 || !bytes[0].is_ascii_alphabetic() || bytes[1] != b':' {
         return None;
@@ -80,11 +80,15 @@ pub fn parse_wsl_unc_path(path: &str) -> Option<(String, String)> {
         return None;
     };
     let tail = &normalized[prefix.len()..];
-    let (distro, path) = tail.split_once('\\')?;
-    if distro.is_empty() || path.is_empty() {
+    let (distro, path) = match tail.split_once('\\') {
+        Some((distro, path)) => (distro, path),
+        None => (tail, ""),
+    };
+    if distro.is_empty() {
         return None;
     }
-    Some((distro.to_string(), format!("/{}", path.replace('\\', "/"))))
+    let path = if path.is_empty() { "/".to_owned() } else { format!("/{}", path.replace('\\', "/")) };
+    Some((distro.to_string(), path))
 }
 
 /// Detect the shell executables available to the current user.
@@ -191,7 +195,32 @@ pub fn apply_shell_history_isolation(
             }
             ShellHistoryMode::Global => {}
         },
+        "wsl" | "wsl.exe" => match mode {
+            ShellHistoryMode::Session => {
+                spec.env.insert("HISTFILE".into(), "/dev/null".into());
+                add_wslenv_name(spec, "HISTFILE");
+            }
+            ShellHistoryMode::Project(path) => {
+                spec.env.insert(
+                    "HISTFILE".into(),
+                    path.to_str()
+                        .and_then(windows_path_to_wsl)
+                        .unwrap_or_else(|| path.to_string_lossy().replace('\\', "/")),
+                );
+                add_wslenv_name(spec, "HISTFILE");
+            }
+            ShellHistoryMode::Global => {}
+        },
         _ => {}
+    }
+}
+
+fn add_wslenv_name(spec: &mut PtySpawnSpec, name: &str) {
+    let value = spec.env.entry("WSLENV".into()).or_default();
+    let entry = format!("{name}/u");
+    if !value.split(':').any(|existing| existing.eq_ignore_ascii_case(&entry)) {
+        if !value.is_empty() { value.push(':'); }
+        value.push_str(&entry);
     }
 }
 
@@ -219,7 +248,8 @@ pub fn build_shell_launch(
         .entry("COLORTERM".into())
         .or_insert_with(|| "truecolor".into());
 
-    match key.as_str() {
+    let dialect = shell_dialect(&key, &spec.exe);
+    match dialect.as_str() {
         "cmd" => {
             spec.args.extend(["/D".into(), "/K".into()]);
             if let Some(command) = startup {
@@ -236,7 +266,7 @@ pub fn build_shell_launch(
             spec.args.extend(["--login".into(), "-i".into()]);
             if let Some(command) = startup {
                 spec.args
-                    .extend(["-c".into(), format!("{command}; exec bash --login -i")]);
+                    .extend(["-c".into(), format!("{command}\nexec bash --login -i")]);
             }
         }
         "wsl" => {
@@ -244,12 +274,28 @@ pub fn build_shell_launch(
                 if let Some((distro, linux_path)) = parse_wsl_unc_path(cwd_text) {
                     spec.args
                         .extend(["--distribution".into(), distro, "--cd".into(), linux_path]);
+                    spec.cwd = None;
                 } else if let Some(linux_path) = windows_path_to_wsl(cwd_text) {
                     spec.args.extend(["--cd".into(), linux_path]);
+                    spec.cwd = None;
                 } else if cwd_text.starts_with('/') {
                     spec.args.extend(["--cd".into(), cwd_text.into()]);
+                    spec.cwd = None;
                 }
             }
+            let mut forwarded = spec
+                .env
+                .keys()
+                .filter(|key| !key.eq_ignore_ascii_case("WSLENV"))
+                .map(|key| format!("{key}/u"))
+                .collect::<Vec<_>>();
+            for existing in spec.env.iter().filter_map(|(key, value)| key.eq_ignore_ascii_case("WSLENV").then_some(value)) {
+                forwarded.extend(existing.split(':').filter(|value| !value.is_empty()).map(str::to_owned));
+            }
+            spec.env.retain(|key, _| !key.eq_ignore_ascii_case("WSLENV"));
+            forwarded.sort_unstable();
+            forwarded.dedup();
+            spec.env.insert("WSLENV".into(), forwarded.join(":"));
             if let Some(command) = startup {
                 spec.args.extend([
                     "--exec".into(),
@@ -273,6 +319,23 @@ pub fn build_shell_launch(
         }
     }
     Ok(spec)
+}
+
+fn shell_dialect(key: &str, executable: &str) -> String {
+    let name = Path::new(executable)
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or(executable)
+        .to_ascii_lowercase();
+    match key.to_ascii_lowercase().as_str() {
+        "cmd" | "pwsh" | "powershell" | "gitbash" | "wsl" => key.to_ascii_lowercase(),
+        _ if name == "bash.exe" || name == "bash" => "gitbash".into(),
+        _ if name == "wsl.exe" || name == "wsl" => "wsl".into(),
+        _ if name == "cmd.exe" || name == "cmd" => "cmd".into(),
+        _ if name == "pwsh.exe" || name == "pwsh" => "pwsh".into(),
+        _ if name == "powershell.exe" || name == "powershell" => "powershell".into(),
+        _ => key.to_ascii_lowercase(),
+    }
 }
 
 fn normalize_shell_key(shell_key: &str) -> String {
@@ -500,6 +563,23 @@ mod tests {
         let cmd = build_shell_launch("cmd.exe", None, None, &HashMap::new()).unwrap();
         assert_eq!(cmd.exe, "cmd.exe");
         assert_eq!(cmd.args, ["/D", "/K"]);
+    }
+
+    #[test]
+    fn wsl_environment_forwards_existing_entries_without_self_reference() {
+        for key in ["WSLENV", "wslenv"] {
+            let env = HashMap::from([
+                (key.into(), "KEEP/u:PATH/p".into()),
+                ("PROJECT_MODE".into(), "test".into()),
+            ]);
+            let spec = build_shell_launch("wsl", None, None, &env).unwrap();
+            let forwarded = spec.env.get("WSLENV").unwrap();
+            assert!(forwarded.split(':').any(|entry| entry == "KEEP/u"));
+            assert!(forwarded.split(':').any(|entry| entry == "PATH/p"));
+            assert!(forwarded.split(':').any(|entry| entry == "PROJECT_MODE/u"));
+            assert!(!forwarded.split(':').any(|entry| entry.split('/').next().unwrap().eq_ignore_ascii_case("WSLENV")));
+            assert_eq!(spec.env.keys().filter(|key| key.eq_ignore_ascii_case("WSLENV")).count(), 1);
+        }
     }
 
     #[test]

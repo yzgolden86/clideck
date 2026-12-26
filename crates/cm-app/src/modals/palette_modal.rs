@@ -24,18 +24,22 @@ impl AppView {
         let mut entries = Vec::new();
         let t = self.t();
         for project in &self.state.projects {
-            let group = project
+            let raw_group = project
                 .group_id
                 .as_ref()
                 .and_then(|id| groups.iter().find(|(key, _)| key == id))
                 .map(|(_, name)| name.as_str())
                 .unwrap_or("根级项目");
+            let group = crate::i18n::tr_cow(raw_group).into_owned();
             let preset = find_preset(&project.cli_tool);
-            let detail = preset.map(|p| p.label).unwrap_or("自定义命令");
+            let raw_detail = preset.map(|p| p.label).unwrap_or("自定义命令");
+            let detail = crate::i18n::tr_cow(raw_detail).into_owned();
             let searchable = format!(
-                "{} {} {} {} {}",
+                "{} {} {} {} {} {} {}",
                 project.name,
+                raw_group,
                 group,
+                raw_detail,
                 detail,
                 project.cli_tool,
                 self.state.path(project)
@@ -45,8 +49,8 @@ impl AppView {
                 entries.push(PaletteEntry {
                     id: project.id.clone(),
                     title: project.name.clone(),
-                    group: group.into(),
-                    detail: detail.into(),
+                    group,
+                    detail,
                     cli_tool: Some(project.cli_tool.clone()),
                     mark: Icon::CliShell,
                     accent: t.accent,
@@ -61,24 +65,60 @@ impl AppView {
         let toggle_icon = if t.is_dark { Icon::Sun } else { Icon::Moon };
         let shell_tint = cli_brand_style("", t.is_dark).accent;
         let folder_tint = default_folder_color(t.is_dark);
-        for (id, title, detail, mark, accent) in [
-            ("@terminal", "新建终端标签", "Ctrl+Shift+T", Icon::Terminal, shell_tint),
-            ("@project", "新建项目", "Ctrl+N", Icon::Plus, t.accent),
-            ("@group", "新建分组", "Ctrl+Shift+N", Icon::FolderPlus, folder_tint),
-            ("@snippets", "快捷 Prompt 与指令片段库", "Ctrl+Shift+P", Icon::Bookmark, t.accent),
-            ("@toggle-theme", toggle_label, "即时切换", toggle_icon, t.accent),
-            ("@settings", "打开设置", "Ctrl+,", Icon::Settings, t.muted),
-            ("@quit", "退出 CliDeck", "Ctrl+Shift+Q", Icon::X, t.danger),
+        for (id, title, detail, aliases, mark, accent) in [
+            ("@terminal", "新建终端标签", "Ctrl+Shift+T", "new terminal tab", Icon::Terminal, shell_tint),
+            ("@split-right", "向右拆分为分屏", "Ctrl+Shift+D", "split right horizontal", Icon::SplitHorizontal, t.info),
+            ("@split-down", "向下拆分为分屏", "Ctrl+Shift+E", "split down vertical", Icon::SplitVertical, t.info),
+            ("@find", "查找终端输出", "Ctrl+Shift+F", "find search terminal", Icon::Search, t.accent),
+            ("@broadcast", "同步输入到所有分屏", "Ctrl+Shift+I", "broadcast sync input", Icon::Terminal, t.amber),
+            ("@sidebar", "收起侧边栏 (Ctrl+B)", "Ctrl+B", "toggle sidebar hide show", Icon::PanelLeftOpen, t.muted),
+            ("@files", "文件", "", "files drawer explorer", Icon::FolderOpen, folder_tint),
+            ("@timeline", "时间轴", "", "timeline history", Icon::History, t.violet),
+            ("@project", "新建项目", "Ctrl+N", "new project", Icon::Plus, t.accent),
+            ("@group", "新建分组", "Ctrl+Shift+N", "new group folder", Icon::FolderPlus, folder_tint),
+            ("@snippets", "快捷 Prompt 与指令片段库", "Ctrl+Shift+P", "snippets prompts library", Icon::Bookmark, t.accent),
+            ("@toggle-theme", toggle_label, "即时切换", "theme dark light mode", toggle_icon, t.accent),
+            ("@check-update", "检查更新", "", "check update version", Icon::RotateCw, t.teal),
+            ("@settings", "打开设置", "Ctrl+,", "settings preferences config", Icon::Settings, t.muted),
+            ("@quit", "退出 CliDeck", "Ctrl+Shift+Q", "quit exit close", Icon::X, t.danger),
         ] {
-            if query.is_empty() || format!("{title} {detail}").to_lowercase().contains(&query) {
+            let localized_title = crate::i18n::tr_cow(title);
+            let localized_detail = crate::i18n::tr_cow(detail);
+            let haystack = format!(
+                "{title} {localized_title} {detail} {localized_detail} {aliases}"
+            )
+            .to_lowercase();
+            if query.is_empty() || haystack.contains(&query) {
                 entries.push(PaletteEntry {
                     id: id.into(),
-                    title: title.into(),
+                    title: localized_title.into_owned(),
                     group: String::new(),
-                    detail: detail.into(),
+                    detail: localized_detail.into_owned(),
                     cli_tool: None,
                     mark,
                     accent,
+                });
+            }
+        }
+        for term in &self.workspace.herdr_terminals {
+            let short = crate::workspace::herdr_bridge::short_agent_label(&term.agent);
+            let (_, agent_title, _) = crate::workspace::herdr_bridge::resolve_agent_display(&term.agent);
+            let title = format!("Herdr · {} ({})", agent_title, term.address);
+            let cwd_label = term.cwd.as_deref().unwrap_or("");
+            let haystack = format!(
+                "herdr {} {} {} {}",
+                term.address, short, agent_title, cwd_label
+            )
+            .to_lowercase();
+            if query.is_empty() || haystack.contains(&query) {
+                entries.push(PaletteEntry {
+                    id: format!("@herdr:{}", term.address),
+                    title,
+                    group: term.address.clone(),
+                    detail: crate::i18n::tr("接入到标签页").to_owned(),
+                    cli_tool: Some(short),
+                    mark: Icon::Zap,
+                    accent: t.teal,
                 });
             }
         }
@@ -154,11 +194,7 @@ impl AppView {
                             .whitespace_nowrap()
                             .text_size(px(12.5))
                             .when(selected, |s| s.font_weight(FontWeight::MEDIUM))
-                            .child(if action {
-                                crate::i18n::tr_cow(&entry.title).into_owned()
-                            } else {
-                                entry.title
-                            }),
+                            .child(entry.title),
                     )
                     .when(!entry.group.is_empty(), |s| {
                         s.child(
@@ -177,7 +213,7 @@ impl AppView {
                         )
                     })
                     .child(div().flex_1())
-                    .when(action, |s| s.child(kbd(entry.detail.clone(), t)))
+                    .when(action && !entry.detail.is_empty(), |s| s.child(kbd(entry.detail.clone(), t)))
                     .when(!action, |s| {
                         s.child(div().text_size(px(10.5)).text_color(t.muted).child(entry.detail))
                     })
@@ -279,12 +315,34 @@ impl AppView {
         self.close_modal(window, cx);
         match entry.id.as_str() {
             "@terminal" => self.new_terminal(cx),
+            "@split-right" => self.split_terminal(cm_terminal::SplitAxis::Horizontal, cx),
+            "@split-down" => self.split_terminal(cm_terminal::SplitAxis::Vertical, cx),
+            "@find" => self.open_terminal_find(window, cx),
+            "@broadcast" => self.toggle_broadcast_input(cx),
+            "@sidebar" => self.toggle_sidebar(cx),
+            "@files" => self.set_right_drawer(Some(crate::workspace::RightDrawerTab::Files), cx),
+            "@timeline" => {
+                self.set_right_drawer(Some(crate::workspace::RightDrawerTab::Timeline), cx)
+            }
             "@project" => self.open_project(None, None, false, window, cx),
             "@group" => self.open_group(None, None, window, cx),
             "@settings" => self.open_settings(window, cx),
             "@snippets" => self.open_snippets(window, cx),
             "@toggle-theme" => self.toggle_dark_light(cx),
+            "@check-update" => self.check_for_updates(true, cx),
             "@quit" => self.request_quit(cx),
+            herdr if herdr.starts_with("@herdr:") => {
+                let addr = &herdr["@herdr:".len()..];
+                if let Some(info) = self
+                    .workspace
+                    .herdr_terminals
+                    .iter()
+                    .find(|t| t.address == addr)
+                    .cloned()
+                {
+                    self.attach_herdr_terminal(info, window, cx);
+                }
+            }
             id => {
                 self.state.selected = Some(id.into());
                 self.launch(id, external, cx);

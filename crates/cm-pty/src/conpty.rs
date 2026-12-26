@@ -95,7 +95,7 @@ mod windows_impl {
     }
 
     pub struct PtyProcess {
-        writer: File,
+        writer: Option<File>,
         reader: Option<File>,
         process: Handle,
         job: Job,
@@ -125,7 +125,7 @@ mod windows_impl {
             let security = SECURITY_ATTRIBUTES {
                 nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
                 lpSecurityDescriptor: null_mut(),
-                bInheritHandle: 1,
+                bInheritHandle: 0,
             };
             let mut input_read = null_mut();
             let mut input_write = null_mut();
@@ -153,8 +153,8 @@ mod windows_impl {
                 let mut console = 0;
                 let result = CreatePseudoConsole(
                     COORD {
-                        X: cols as i16,
-                        Y: rows as i16,
+                        X: cols.clamp(1, i16::MAX as u16) as i16,
+                        Y: rows.clamp(1, i16::MAX as u16) as i16,
                     },
                     input_read.0,
                     output_write.0,
@@ -244,7 +244,7 @@ mod windows_impl {
                 }
                 CloseHandle(process_info.hThread);
                 Ok(Self {
-                    writer: input_write.into_file(),
+                    writer: Some(input_write.into_file()),
                     reader: Some(output_read.into_file()),
                     process,
                     job,
@@ -254,8 +254,9 @@ mod windows_impl {
         }
 
         pub fn write_input(&mut self, bytes: &[u8]) -> std::io::Result<()> {
-            self.writer.write_all(bytes)?;
-            self.writer.flush()
+            let writer = self.writer.as_mut().ok_or_else(|| std::io::Error::new(std::io::ErrorKind::BrokenPipe, "PTY writer was transferred"))?;
+            writer.write_all(bytes)?;
+            writer.flush()
         }
         pub fn exit_waiter(&self) -> Result<ExitWaiter, String> {
             let mut duplicate = null_mut();
@@ -274,14 +275,19 @@ mod windows_impl {
         pub fn take_reader(&mut self) -> Option<File> {
             self.reader.take()
         }
-        pub fn clone_writer(&self) -> std::io::Result<File> { self.writer.try_clone() }
+        pub fn clone_writer(&self) -> std::io::Result<File> {
+            self.writer.as_ref().ok_or_else(|| std::io::Error::new(std::io::ErrorKind::BrokenPipe, "PTY writer was transferred"))?.try_clone()
+        }
+        pub fn take_writer(&mut self) -> Result<Box<dyn Write + Send>, String> {
+            self.writer.take().map(|writer| Box::new(writer) as Box<dyn Write + Send>).ok_or_else(|| "PTY writer was transferred".into())
+        }
         pub fn resize(&self, cols: u16, rows: u16) -> Result<(), String> {
             let result = unsafe {
                 ResizePseudoConsole(
                     self.console,
                     COORD {
-                        X: cols as i16,
-                        Y: rows as i16,
+                        X: cols.clamp(1, i16::MAX as u16) as i16,
+                        Y: rows.clamp(1, i16::MAX as u16) as i16,
                     },
                 )
             };
@@ -367,6 +373,28 @@ mod windows_impl {
         quoted
     }
     fn build_command_line(exe: &str, args: &[String]) -> String {
+        if std::path::Path::new(exe)
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| name.eq_ignore_ascii_case("cmd.exe"))
+        {
+            let mut args = args.iter().map(String::as_str).peekable();
+            if args.peek().is_some_and(|arg| arg.eq_ignore_ascii_case("/D")) { args.next(); }
+            if args.peek().is_some_and(|arg| arg.eq_ignore_ascii_case("/S")) { args.next(); }
+            let mode = if args.peek().is_some_and(|arg| arg.eq_ignore_ascii_case("/C")) {
+                args.next().unwrap_or("/C")
+            } else if args.peek().is_some_and(|arg| arg.eq_ignore_ascii_case("/K")) {
+                args.next().unwrap_or("/K")
+            } else {
+                "/K"
+            };
+            let command = args.collect::<Vec<_>>().join(" ");
+            return if command.is_empty() {
+                format!("{} /D /S {mode}", quote_arg(exe))
+            } else {
+                format!("{} /D /S {mode} \"{command}\"", quote_arg(exe))
+            };
+        }
         std::iter::once(exe)
             .chain(args.iter().map(String::as_str))
             .map(quote_arg)
@@ -376,9 +404,15 @@ mod windows_impl {
     fn build_environment(overrides: &std::collections::HashMap<String, String>) -> Vec<u16> {
         let mut vars = BTreeMap::<String, (String, String)>::new();
         for (key, value) in std::env::vars() {
+            if key.contains(['\0', '=']) || value.contains('\0') {
+                continue;
+            }
             vars.insert(key.to_ascii_uppercase(), (key, value));
         }
         for (key, value) in overrides {
+            if key.contains(['\0', '=']) || value.contains('\0') {
+                continue;
+            }
             vars.insert(key.to_ascii_uppercase(), (key.clone(), value.clone()));
         }
         vars.entry("TERM".into())
@@ -408,7 +442,7 @@ mod windows_impl {
 
     pub struct PtyProcess {
         child: Child,
-        writer: std::process::ChildStdin,
+        writer: Option<std::process::ChildStdin>,
         reader: Option<std::process::ChildStdout>,
     }
     impl PtyProcess {
@@ -434,13 +468,17 @@ mod windows_impl {
                 .ok_or_else(|| "child stdout unavailable".to_string())?;
             Ok(Self {
                 child,
-                writer,
+                writer: Some(writer),
                 reader: Some(reader),
             })
         }
         pub fn write_input(&mut self, bytes: &[u8]) -> std::io::Result<()> {
-            self.writer.write_all(bytes)?;
-            self.writer.flush()
+            let writer = self.writer.as_mut().ok_or_else(|| std::io::Error::new(std::io::ErrorKind::BrokenPipe, "PTY writer was transferred"))?;
+            writer.write_all(bytes)?;
+            writer.flush()
+        }
+        pub fn take_writer(&mut self) -> Result<Box<dyn Write + Send>, String> {
+            self.writer.take().map(|writer| Box::new(writer) as Box<dyn Write + Send>).ok_or_else(|| "PTY writer was transferred".into())
         }
         pub fn take_reader(&mut self) -> Option<std::process::ChildStdout> {
             self.reader.take()

@@ -3,6 +3,7 @@
 #![doc = include_str!("../README.md")]
 
 pub mod db;
+pub(crate) mod atomic_file;
 pub mod error;
 pub mod git_head;
 pub mod health;

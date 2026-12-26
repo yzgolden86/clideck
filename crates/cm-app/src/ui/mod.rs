@@ -5,7 +5,7 @@ mod titlebar;
 
 use crate::{
     modals::{CloseChoice, CloseConfirmState, Dropdown, Modal},
-    state::{AppState, ItemId, PathInfo, external_tab},
+    state::{AppState, ItemId, PathInfo},
     workspace::{OpenEmbeddedTerminal, WorkspaceHost},
 };
 use cm_core::{db::Database, git_head::read_git_branch, settings::OpenMode};
@@ -66,6 +66,56 @@ pub(crate) fn bind_keys(cx: &mut App) {
     ]);
 }
 
+pub(crate) fn open_external_target(target: &str) -> Result<(), String> {
+    let trimmed = target.trim();
+    if trimmed.is_empty() || trimmed.chars().any(|c| c.is_control()) {
+        return Err("无效的目标链接或路径".into());
+    }
+    let is_web_url = trimmed.starts_with("http://") || trimmed.starts_with("https://");
+    if !is_web_url && !Path::new(trimmed).exists() {
+        return Err(format!("路径不存在：{trimmed}"));
+    }
+    #[cfg(windows)]
+    {
+        #[link(name = "shell32")]
+        unsafe extern "system" {
+            fn ShellExecuteW(
+                hwnd: isize,
+                operation: *const u16,
+                file: *const u16,
+                parameters: *const u16,
+                directory: *const u16,
+                show_cmd: i32,
+            ) -> isize;
+        }
+        const SW_SHOWNORMAL: i32 = 1;
+        let op: Vec<u16> = "open\0".encode_utf16().collect();
+        let target_w: Vec<u16> = trimmed.encode_utf16().chain(std::iter::once(0)).collect();
+        let rc = unsafe {
+            ShellExecuteW(
+                0,
+                op.as_ptr(),
+                target_w.as_ptr(),
+                std::ptr::null(),
+                std::ptr::null(),
+                SW_SHOWNORMAL,
+            )
+        };
+        if rc <= 32 {
+            return Err(format!("无法打开目标（Win32 错误码 {rc}）"));
+        }
+        Ok(())
+    }
+    #[cfg(not(windows))]
+    {
+        std::process::Command::new("xdg-open")
+            .arg(trimmed)
+            .spawn()
+            .map(|_| ())
+            .map_err(|e| e.to_string())
+    }
+}
+
 pub(crate) struct ContextMenu {
     pub item: ItemId,
     pub position: Point<Pixels>,
@@ -95,6 +145,8 @@ pub(crate) struct AppView {
     pub update_state: crate::updater::UpdateState,
     pub update_cancel: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     pub sidebar_hidden: bool,
+    pub last_dark_palette: String,
+    pub last_light_palette: String,
     pub resizing: bool,
     pub resize_start: f32,
     pub right_resizing: bool,
@@ -174,7 +226,10 @@ impl AppView {
         window.on_window_should_close(cx, move |window, cx| {
             let allow_close = this
                 .update(cx, |this, cx| {
-                    if this.force_quit || this.smoke_test_ms.is_some() {
+                    if this.force_quit
+                        || this.smoke_test_ms.is_some()
+                        || crate::win_ime::is_system_shutdown_requested()
+                    {
                         this.shutdown_terminals(cx);
                         return true;
                     }
@@ -192,15 +247,15 @@ impl AppView {
                         }
                         "exit" => {
                             if active_agents > 0 {
-                                this.modal = Some(Modal::ConfirmClose(CloseConfirmState {
-                                    terminal_count,
-                                    running_agents: active_agents,
-                                    choice: CloseChoice::Exit,
-                                    remember: false,
-                                }));
-                                this.dropdown = None;
-                                this.menu = None;
-                                cx.notify();
+                                this.open_modal_with_focus(
+                                    Modal::ConfirmClose(CloseConfirmState {
+                                        terminal_count,
+                                        running_agents: active_agents,
+                                        choice: CloseChoice::Exit,
+                                        remember: false,
+                                    }),
+                                    cx,
+                                );
                                 return false;
                             }
                             this.shutdown_terminals(cx);
@@ -208,15 +263,15 @@ impl AppView {
                         }
                         _ => {
                             // Default "ask": CLI-Manager style anti-accidental-close confirmation.
-                            this.modal = Some(Modal::ConfirmClose(CloseConfirmState {
-                                terminal_count,
-                                running_agents: active_agents,
-                                choice: CloseChoice::Minimize,
-                                remember: false,
-                            }));
-                            this.dropdown = None;
-                            this.menu = None;
-                            cx.notify();
+                            this.open_modal_with_focus(
+                                Modal::ConfirmClose(CloseConfirmState {
+                                    terminal_count,
+                                    running_agents: active_agents,
+                                    choice: CloseChoice::Minimize,
+                                    remember: false,
+                                }),
+                                cx,
+                            );
                             false
                         }
                     }
@@ -228,6 +283,8 @@ impl AppView {
         let saved_session = cm_core::workspace_session::WorkspaceSessionSnapshot::load(
             state.paths.session_path(),
         );
+        let initial_palette = state.settings.palette.clone();
+        let initial_is_light = cm_core::settings::AppSettings::palette_is_light(&initial_palette);
         let mut view = Self {
             state,
             focus,
@@ -248,6 +305,16 @@ impl AppView {
             update_state: crate::updater::UpdateState::Idle,
             update_cancel: None,
             sidebar_hidden: false,
+            last_dark_palette: if initial_is_light {
+                "terminal-emerald".into()
+            } else {
+                initial_palette.clone()
+            },
+            last_light_palette: if initial_is_light {
+                initial_palette
+            } else {
+                "emerald-mist".into()
+            },
             resizing: false,
             resize_start: 0.,
             right_resizing: false,
@@ -265,6 +332,10 @@ impl AppView {
             smoke_completed,
         };
         view.workspace.saved_session = saved_session;
+        if !view.state.startup_warnings.is_empty() {
+            let summary = view.state.startup_warnings.join(" | ");
+            view.message(Err(summary), cx);
+        }
         view.start_agent_hook_server(cx);
         view.init_herdr(cx);
         let cleanup_clipboard_dir = view.state.paths.clipboard_dir();
@@ -357,8 +428,7 @@ impl AppView {
                         | crate::updater::UpdateState::ReadyToInstall { .. }
                 )
             {
-                self.modal = Some(Modal::Update);
-                cx.notify();
+                self.open_modal_with_focus(Modal::Update, cx);
             }
             return;
         }
@@ -375,7 +445,7 @@ impl AppView {
                         let ver = info.version.clone();
                         this.update_state = crate::updater::UpdateState::Available(info);
                         if manual {
-                            this.modal = Some(Modal::Update);
+                            this.open_modal_with_focus(Modal::Update, cx);
                         } else {
                             this.message(Ok(format!("发现新版本 v{ver}，点击右下角可查看更新")), cx);
                         }
@@ -515,15 +585,58 @@ impl AppView {
             cx.quit();
             return;
         }
-        self.modal = Some(Modal::ConfirmClose(CloseConfirmState {
-            terminal_count,
-            running_agents: active_agents,
-            choice: CloseChoice::Exit,
-            remember: false,
-        }));
+        self.open_modal_with_focus(
+            Modal::ConfirmClose(CloseConfirmState {
+                terminal_count,
+                running_agents: active_agents,
+                choice: CloseChoice::Exit,
+                remember: false,
+            }),
+            cx,
+        );
+    }
+
+    pub(crate) fn open_modal_with_focus(&mut self, modal: Modal, cx: &mut Context<Self>) {
+        self.cleanup_uncommitted_settings_drafts();
+        self.modal = Some(modal);
         self.dropdown = None;
         self.menu = None;
+        self.workspace.herdr_menu = None;
+        self.workspace.herdr_group_menu = None;
+        self.workspace.pane_menu = None;
+        self.workspace.tab_menu = None;
+        self.workspace.close_confirm = None;
+        self.workspace.agents_popover_open = false;
+        self.workspace.modal_focus_pending = true;
         cx.notify();
+    }
+
+    pub(crate) fn copy_image_file_async(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        let worker = cx
+            .background_executor()
+            .spawn(async move { crate::workspace::clipboard_media::copy_image_file_to_clipboard(&path) });
+        cx.spawn(async move |this, cx| {
+            let result = worker.await;
+            let _ = this.update(cx, |this, cx| {
+                this.message(result.map(|()| "已复制图片到剪贴板".into()), cx);
+            });
+        })
+        .detach();
+    }
+
+    fn cleanup_uncommitted_settings_drafts(&mut self) {
+        if let Some(Modal::Settings(form)) = &mut self.modal {
+            let drafts = std::mem::take(&mut form.draft_wallpapers);
+            if !drafts.is_empty() {
+                let bg_dir = self.state.paths.backgrounds_dir();
+                let saved = self.state.settings.bg_image_path.clone();
+                for name in drafts {
+                    if name != saved {
+                        let _ = std::fs::remove_file(bg_dir.join(name));
+                    }
+                }
+            }
+        }
     }
 
     fn quit_action(&mut self, _: &QuitApp, _: &mut Window, cx: &mut Context<Self>) {
@@ -570,11 +683,17 @@ impl AppView {
     pub fn toggle_dark_light(&mut self, cx: &mut Context<Self>) {
         let mut next = self.state.settings.clone();
         if self.t().is_dark {
+            if !cm_core::settings::AppSettings::palette_is_light(&next.palette) {
+                self.last_dark_palette = next.palette.clone();
+            }
             next.theme = "light".into();
-            next.palette = "emerald-mist".into();
+            next.palette = self.last_light_palette.clone();
         } else {
+            if cm_core::settings::AppSettings::palette_is_light(&next.palette) {
+                self.last_light_palette = next.palette.clone();
+            }
             next.theme = "dark".into();
-            next.palette = "terminal-emerald".into();
+            next.palette = self.last_dark_palette.clone();
         }
         let result = self.state.save_settings(next);
         self.sync_theme(cx);
@@ -591,6 +710,12 @@ impl AppView {
         }
     }
     pub fn sync_theme(&mut self, cx: &mut Context<Self>) {
+        let active_palette = self.active_settings().palette.clone();
+        if cm_core::settings::AppSettings::palette_is_light(&active_palette) {
+            self.last_light_palette = active_palette;
+        } else {
+            self.last_dark_palette = active_palette;
+        }
         crate::i18n::set_locale(&self.active_settings().language);
         let t = self.t();
         self.search.update(cx, |input, cx| {
@@ -601,6 +726,12 @@ impl AppView {
             input.theme = t;
             cx.notify();
         });
+        if let Some(find_input) = &self.workspace.find_input {
+            find_input.update(cx, |input, cx| {
+                input.theme = t;
+                cx.notify();
+            });
+        }
         self.update_terminal_themes(t, cx);
         cx.notify();
     }
@@ -645,6 +776,7 @@ impl AppView {
         cx.notify();
     }
     pub fn refresh_health(&mut self, cx: &mut Context<Self>) {
+        self.workspace.cwd_git_cache.clear();
         let revision = self.state.revision;
         let paths: Vec<_> = self
             .state
@@ -682,6 +814,7 @@ impl AppView {
         .detach();
     }
     pub fn close_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.cleanup_uncommitted_settings_drafts();
         self.modal = None;
         self.dropdown = None;
         self.menu = None;
@@ -716,10 +849,16 @@ impl AppView {
         } else if self.dropdown.take().is_some()
             || self.menu.take().is_some()
             || self.workspace.herdr_menu.take().is_some()
+            || self.workspace.pane_menu.take().is_some()
+            || self.workspace.tab_menu.take().is_some()
+            || self.workspace.subagent_drawer_tab.take().is_some()
+            || std::mem::take(&mut self.workspace.agents_popover_open)
             || self.workspace.dismiss_close_confirm()
         {
             cx.notify();
-        } else {
+        } else if matches!(&self.modal, Some(Modal::Snippets(state)) if state.editing.is_some()) {
+            self.finish_snippet_edit(window, cx);
+        } else if self.modal.is_some() {
             self.close_modal(window, cx);
         }
     }
@@ -804,7 +943,12 @@ impl AppView {
             self.focus_terminal_tab(tab, cx);
             return;
         }
-        let tab = match external_tab(&project, &self.state.groups, &self.state.settings) {
+        let tab = match crate::state::external_tab_with_projects(
+            &project,
+            &self.state.groups,
+            &self.state.projects,
+            &self.state.settings,
+        ) {
             Ok(tab) => tab,
             Err(e) => {
                 self.message(Err(e), cx);
@@ -902,7 +1046,7 @@ impl AppView {
             files: false,
             directories: true,
             multiple: false,
-            prompt: Some("选择项目目录".into()),
+            prompt: Some(crate::i18n::tr("选择项目目录").into()),
         });
         cx.spawn(async move |this, cx| match response.await {
             Ok(Ok(Some(paths))) => {
@@ -1069,6 +1213,50 @@ impl Render for AppView {
                     .when_some(herdr_menu, |s, menu| s.child(menu))
                     .when_some(herdr_group_menu, |s, menu| s.child(menu))
                     .when_some(dropdown, |s, dropdown| s.child(dropdown))
+                    .when_some(self.notice.clone(), |s, (message, error)| {
+                        let badge_color = if error { t.danger } else { t.green };
+                        s.child(
+                            div()
+                                .id("floating-toast")
+                                .absolute()
+                                .bottom(px(34.))
+                                .right(px(14.))
+                                .max_w(px(400.))
+                                .px(px(12.))
+                                .py(px(7.))
+                                .rounded_full()
+                                .bg(t.surface)
+                                .border_1()
+                                .border_color(badge_color.opacity(0.5))
+                                .shadow_lg()
+                                .flex()
+                                .items_center()
+                                .gap(px(8.))
+                                .cursor_pointer()
+                                .occlude()
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.notice = None;
+                                    cx.notify();
+                                }))
+                                .child(
+                                    div()
+                                        .w(px(7.))
+                                        .h(px(7.))
+                                        .flex_shrink_0()
+                                        .rounded_full()
+                                        .bg(badge_color),
+                                )
+                                .child(
+                                    div()
+                                        .min_w_0()
+                                        .overflow_hidden()
+                                        .whitespace_nowrap()
+                                        .text_size(px(11.5))
+                                        .text_color(if error { t.danger } else { t.text })
+                                        .child(message),
+                                ),
+                        )
+                    })
                     .when(self.busy, |s| {
                         s.child(
                             div()

@@ -1,5 +1,5 @@
 use super::super::workspace::{
-    clipboard_media::{self, is_image_path},
+    clipboard_media::is_image_path,
     file_explorer::format_file_size,
     markdown_preview::{LoadedPreview, MdAlertKind, MdAlign, MdBlock, MdInline},
 };
@@ -11,9 +11,9 @@ use crate::{
 use gpui::{
     AnyElement, BoxShadow, Context, FontStyle, FontWeight, HighlightStyle, Hsla, ObjectFit,
     StrikethroughStyle, StyledText, UnderlineStyle, Window, div, hsla, img, linear_color_stop,
-    linear_gradient, point, prelude::*, px, relative, rgb, rgba,
+    linear_gradient, point, prelude::*, px, relative, rgba,
 };
-use std::{path::PathBuf, process::Command};
+use std::path::PathBuf;
 
 pub(crate) struct FilePreviewState {
     pub path: PathBuf,
@@ -30,7 +30,7 @@ impl FilePreviewState {
         match &self.content {
             Ok(LoadedPreview::Image { width, height, size_bytes }) => (
                 Icon::Image,
-                rgb(0xa78bfa).into(),
+                t.violet,
                 format!(
                     "{}×{} · {}",
                     width.map_or_else(|| "?".into(), |value| value.to_string()),
@@ -40,20 +40,24 @@ impl FilePreviewState {
             ),
             Ok(LoadedPreview::Markdown { size_bytes, .. }) => (
                 Icon::FileText,
-                rgb(0x38bdf8).into(),
+                t.info,
                 format!("Markdown · {}", format_file_size(*size_bytes)),
             ),
             Ok(LoadedPreview::Text { language, size_bytes, .. }) => (
                 Icon::FileCode,
-                rgb(0x2dd4bf).into(),
-                format!("{} · {}", language.as_deref().unwrap_or("文本"), format_file_size(*size_bytes)),
+                t.teal,
+                format!(
+                    "{} · {}",
+                    language.as_deref().unwrap_or(crate::i18n::tr("文本")),
+                    format_file_size(*size_bytes)
+                ),
             ),
             Ok(LoadedPreview::Binary { size_bytes }) => (
                 Icon::File,
                 t.muted,
-                format!("文件 · {}", format_file_size(*size_bytes)),
+                format!("{} · {}", crate::i18n::tr("文件"), format_file_size(*size_bytes)),
             ),
-            Err(_) => (Icon::File, t.muted, "无法读取".into()),
+            Err(_) => (Icon::File, t.muted, crate::i18n::tr("无法读取").into()),
         }
     }
 
@@ -131,8 +135,7 @@ impl AppView {
             return;
         };
         let path = state.path.clone();
-        let image_attachment = matches!(state.content, Ok(LoadedPreview::Image { .. }));
-        self.insert_path_into_active_terminal(&path, image_attachment, cx);
+        self.insert_path_into_active_terminal(&path, true, cx);
         if matches!(self.modal, Some(super::Modal::FilePreview(_))) {
             self.close_modal(window, cx);
         } else {
@@ -246,54 +249,15 @@ impl AppView {
         let viewport = window.viewport_size();
         let width = (f32::from(viewport.width) - 64.).clamp(480., 860.);
         let height = (f32::from(viewport.height) - 72.).clamp(380., 680.);
-        let sky: Hsla = rgb(0x38bdf8).into();
-        let violet: Hsla = rgb(0xa78bfa).into();
-        let teal: Hsla = rgb(0x2dd4bf).into();
-        let (mark, tint, metadata) = match &state.content {
-            Ok(LoadedPreview::Image {
-                width,
-                height,
-                size_bytes,
-            }) => (
-                crate::ui::icons::Icon::Image,
-                violet,
-                format!(
-                    "{}×{} · {}",
-                    width.map_or_else(|| "?".to_string(), |value| value.to_string()),
-                    height.map_or_else(|| "?".to_string(), |value| value.to_string()),
-                    format_file_size(*size_bytes)
-                ),
-            ),
-            Ok(LoadedPreview::Markdown { size_bytes, .. }) => (
-                crate::ui::icons::Icon::FileText,
-                sky,
-                format!("Markdown · {}", format_file_size(*size_bytes)),
-            ),
-            Ok(LoadedPreview::Text {
-                language,
-                size_bytes,
-                ..
-            }) => (
-                crate::ui::icons::Icon::FileCode,
-                teal,
-                format!(
-                    "{} · {}",
-                    language.as_deref().unwrap_or("文本"),
-                    format_file_size(*size_bytes)
-                ),
-            ),
-            Ok(LoadedPreview::Binary { size_bytes }) => (
-                crate::ui::icons::Icon::File,
-                t.muted,
-                format!("文件 · {}", format_file_size(*size_bytes)),
-            ),
-            Err(_) => (crate::ui::icons::Icon::File, t.muted, "无法读取".into()),
+        let violet = t.violet;
+        let (mark, tint, metadata) = state.presentation(t);
+        let is_image_preview = matches!(state.content, Ok(LoadedPreview::Image { .. }));
+        let (prev_tip, next_tip) = if is_image_preview {
+            ("上一张", "下一张")
+        } else {
+            ("上一篇", "下一篇")
         };
-        let file_name = state
-            .path
-            .file_name()
-            .map(|name| name.to_string_lossy().into_owned())
-            .unwrap_or_else(|| state.path.to_string_lossy().into_owned());
+        let file_name = state.file_name();
         let gallery_label = if state.gallery.is_empty() {
             String::new()
         } else {
@@ -355,7 +319,7 @@ impl AppView {
                         .items_center()
                         .gap(px(2.))
                         .child(
-                            icon_button("preview-gallery-prev", crate::ui::icons::Icon::ChevronLeft, "上一张", t)
+                            icon_button("preview-gallery-prev", crate::ui::icons::Icon::ChevronLeft, prev_tip, t)
                                 .w(px(19.))
                                 .h(px(19.))
                                 .on_click(cx.listener(|this, _, _, cx| {
@@ -371,7 +335,7 @@ impl AppView {
                                 .child(gallery_label),
                         )
                         .child(
-                            icon_button("preview-gallery-next", crate::ui::icons::Icon::ChevronRight, "下一张", t)
+                            icon_button("preview-gallery-next", crate::ui::icons::Icon::ChevronRight, next_tip, t)
                                 .w(px(19.))
                                 .h(px(19.))
                                 .on_click(cx.listener(|this, _, _, cx| {
@@ -405,8 +369,7 @@ impl AppView {
                         .child(crate::ui::icons::icon(crate::ui::icons::Icon::Copy, 12., t.accent))
                         .child(crate::i18n::tr("复制图片"))
                         .on_click(cx.listener(move |this, _, _, cx| {
-                            let result = clipboard_media::copy_image_file_to_clipboard(&copy_image_path);
-                            this.message(result.map(|()| "已复制图片到剪贴板".into()), cx);
+                            this.copy_image_file_async(copy_image_path.clone(), cx);
                         })),
                 )
                 .child(
@@ -617,7 +580,11 @@ impl AppView {
                 .justify_center()
                 .child(info_card(
                     "此文件不适合内置预览",
-                    &format!("文件大小：{}", format_file_size(*size_bytes)),
+                    &format!(
+                        "{}{}",
+                        crate::i18n::tr("文件大小："),
+                        format_file_size(*size_bytes)
+                    ),
                     t,
                 ))
                 .into_any_element(),
@@ -631,6 +598,7 @@ impl AppView {
             .flex()
             .items_center()
             .justify_center()
+            .occlude()
             .on_click(cx.listener(|this, _, window, cx| {
                 this.close_modal(window, cx);
             }))
@@ -710,8 +678,14 @@ impl AppView {
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
         let state = self.workspace.inline_preview.as_ref()?;
-        let violet: Hsla = rgb(0xa78bfa).into();
+        let violet = t.violet;
         let (mark, tint, metadata) = state.presentation(t);
+        let is_image_preview = matches!(state.content, Ok(LoadedPreview::Image { .. }));
+        let (prev_tip, next_tip) = if is_image_preview {
+            ("上一张", "下一张")
+        } else {
+            ("上一篇", "下一篇")
+        };
         let file_name = state.file_name();
         let gallery_label = if state.gallery.is_empty() {
             String::new()
@@ -804,7 +778,7 @@ impl AppView {
                         .items_center()
                         .gap(px(1.5))
                         .child(
-                            icon_button("inline-gallery-prev", Icon::ChevronLeft, "上一篇", t)
+                            icon_button("inline-gallery-prev", Icon::ChevronLeft, prev_tip, t)
                                 .w(px(18.))
                                 .h(px(18.))
                                 .on_click(cx.listener(|this, _, _, cx| {
@@ -820,7 +794,7 @@ impl AppView {
                                 .child(gallery_label),
                         )
                         .child(
-                            icon_button("inline-gallery-next", Icon::ChevronRight, "下一篇", t)
+                            icon_button("inline-gallery-next", Icon::ChevronRight, next_tip, t)
                                 .w(px(18.))
                                 .h(px(18.))
                                 .on_click(cx.listener(|this, _, _, cx| {
@@ -871,9 +845,7 @@ impl AppView {
                             .child(icon(Icon::Copy, 11., t.accent))
                             .child(crate::i18n::tr("复制图片"))
                             .on_click(cx.listener(move |this, _, _, cx| {
-                                let result =
-                                    clipboard_media::copy_image_file_to_clipboard(&copy_img_path);
-                                this.message(result.map(|()| "已复制图片到剪贴板".into()), cx);
+                                this.copy_image_file_async(copy_img_path.clone(), cx);
                             })),
                     )
                     .child(
@@ -1131,7 +1103,11 @@ impl AppView {
                 .justify_center()
                 .child(info_card(
                     "此文件不适合内置预览",
-                    &format!("文件大小：{}", format_file_size(*size_bytes)),
+                    &format!(
+                        "{}{}",
+                        crate::i18n::tr("文件大小："),
+                        format_file_size(*size_bytes)
+                    ),
                     t,
                 ))
                 .into_any_element(),
@@ -1221,18 +1197,20 @@ impl AppView {
                     .into_any_element(),
             );
         }
+        let line_count = raw.split('\n').count().max(1);
+        let digits = line_count.to_string().len().max(3);
+        let gutter_w = (digits as f32 * 8. + 14.).max(38.);
         lines.extend(raw.split('\n').enumerate().map(|(index, line)| {
             div()
                 .id((id, index))
                 .flex()
                 .items_start()
-                .min_w_0()
                 .text_size(px(12.))
                 .font_family("Cascadia Mono")
                 .line_height(relative(1.55))
                 .child(
                     div()
-                        .w(px(38.))
+                        .w(px(gutter_w))
                         .flex_shrink_0()
                         .pr(px(10.))
                         .text_right()
@@ -1240,14 +1218,20 @@ impl AppView {
                         .text_color(t.muted.opacity(0.62))
                         .child((index + 1).to_string()),
                 )
-                .child(div().flex_1().min_w_0().text_color(t.text).child(line.to_owned()))
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .whitespace_nowrap()
+                        .text_color(t.text)
+                        .child(line.to_owned()),
+                )
                 .into_any_element()
         }));
         div()
             .id(id)
             .flex_1()
             .min_h_0()
-            .overflow_y_scroll()
+            .overflow_scroll()
             .bg(t.input_bg)
             .px(px(14.))
             .py(px(12.))
@@ -1263,7 +1247,7 @@ impl AppView {
         cx: &mut Context<Self>,
     ) -> Vec<AnyElement> {
         let t = self.t();
-        let sky: Hsla = rgb(0x38bdf8).into();
+        let sky = t.info;
         blocks
             .iter()
             .enumerate()
@@ -1344,11 +1328,28 @@ impl AppView {
                             .on_click(cx.listener(move |this, _, window, cx| {
                                 if url.starts_with("https://") || url.starts_with("http://") {
                                     let result = open_with_default_app(std::path::Path::new(&url));
-                                    this.message(result.map(|()| format!("已打开链接 {url}")), cx);
+                                    this.message(
+                                        result.map(|()| {
+                                            format!("{} {url}", crate::i18n::tr("已打开链接"))
+                                        }),
+                                        cx,
+                                    );
+                                } else if url.starts_with('#') {
+                                    this.message(
+                                        Ok(crate::i18n::tr("文档内锚点暂不支持自动跳转").into()),
+                                        cx,
+                                    );
                                 } else if target.is_file() {
                                     this.open_related_file_preview(target.clone(), None, Vec::new(), window, cx);
                                 } else {
-                                    this.message(Err(format!("链接目标不存在：{}", target.display())), cx);
+                                    this.message(
+                                        Err(format!(
+                                            "{}{}",
+                                            crate::i18n::tr("链接目标不存在："),
+                                            target.display()
+                                        )),
+                                        cx,
+                                    );
                                 }
                             }))
                     });
@@ -1375,7 +1376,10 @@ impl AppView {
                             div()
                                 .text_size(px(10.5))
                                 .text_color(t.muted)
-                                .child(format!("图片预览不可用：{alt}"))
+                                .child(format!(
+                                    "{}{alt}",
+                                    crate::i18n::tr("图片预览不可用：")
+                                ))
                                 .into_any_element()
                         }
                     });
@@ -1455,11 +1459,11 @@ impl AppView {
                 }
                 MdBlock::Quote { alert, lines } => {
                     let (tint, alert_header): (Hsla, Option<(crate::ui::icons::Icon, &'static str)>) = match alert {
-                        Some(MdAlertKind::Note) => (rgb(0x38bdf8).into(), Some((crate::ui::icons::Icon::FileText, "说明 · NOTE"))),
-                        Some(MdAlertKind::Tip) => (rgb(0x3dd68c).into(), Some((crate::ui::icons::Icon::Zap, "技巧 · TIP"))),
-                        Some(MdAlertKind::Important) => (rgb(0xa78bfa).into(), Some((crate::ui::icons::Icon::Zap, "重要 · IMPORTANT"))),
-                        Some(MdAlertKind::Warning) => (rgb(0xf59e0b).into(), Some((crate::ui::icons::Icon::AlertTriangle, "注意 · WARNING"))),
-                        Some(MdAlertKind::Caution) => (rgb(0xf25e5e).into(), Some((crate::ui::icons::Icon::AlertTriangle, "警示 · CAUTION"))),
+                        Some(MdAlertKind::Note) => (t.info, Some((crate::ui::icons::Icon::FileText, "说明 · NOTE"))),
+                        Some(MdAlertKind::Tip) => (t.tip, Some((crate::ui::icons::Icon::Zap, "技巧 · TIP"))),
+                        Some(MdAlertKind::Important) => (t.violet, Some((crate::ui::icons::Icon::Zap, "重要 · IMPORTANT"))),
+                        Some(MdAlertKind::Warning) => (t.amber, Some((crate::ui::icons::Icon::AlertTriangle, "注意 · WARNING"))),
+                        Some(MdAlertKind::Caution) => (t.danger, Some((crate::ui::icons::Icon::AlertTriangle, "警示 · CAUTION"))),
                         None => (t.border_strong, None),
                     };
                     let rendered = lines.iter().map(|spans| {
@@ -1495,7 +1499,7 @@ impl AppView {
                                             .font_weight(FontWeight::SEMIBOLD)
                                             .text_color(tint)
                                             .child(crate::ui::icons::icon(mark, 12.5, tint))
-                                            .child(title),
+                                            .child(crate::i18n::tr(title)),
                                     )
                                 })
                                 .children(rendered),
@@ -1507,46 +1511,80 @@ impl AppView {
                     start,
                     items,
                 } => {
-                    let rendered = items.iter().enumerate().map(|(item_index, item)| {
-                        let number = if *ordered {
-                            format!("{}.", start + item_index)
-                        } else {
-                            "•".into()
-                        };
-                        div()
-                            .flex()
-                            .items_start()
-                            .gap(px(7.))
-                            .text_size(px(12.5))
-                            .text_color(t.text)
-                            .child(match item.checked {
-                                Some(true) => div()
-                                    .w(px(14.))
-                                    .h(px(14.))
-                                    .mt(px(2.))
-                                    .rounded(px(4.))
-                                    .bg(t.accent.opacity(0.18))
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .child(crate::ui::icons::icon(crate::ui::icons::Icon::Check, 10., t.accent)),
-                                Some(false) => div()
-                                    .w(px(14.))
-                                    .h(px(14.))
-                                    .mt(px(2.))
-                                    .rounded(px(4.))
-                                    .bg(t.input_bg)
-                                    .border_1()
-                                    .border_color(t.border_strong),
-                                None => div()
-                                    .w(px(20.))
-                                    .flex_shrink_0()
-                                    .text_color(t.muted)
-                                    .text_right()
-                                    .child(number),
-                            })
-                            .child(inline_spans(&item.spans, t, sky))
-                    });
+                    let mut levels: Vec<(usize, bool, usize)> = Vec::new();
+                    let rendered = items
+                        .iter()
+                        .enumerate()
+                        .map(|(item_index, item)| {
+                            while levels.last().is_some_and(|level| level.0 > item.indent) {
+                                levels.pop();
+                            }
+                            let item_ordered = if item_index == 0 { *ordered } else { item.ordered };
+                            let item_start = if item_index == 0 { *start } else { item.start };
+                            let current_num = if let Some(top) = levels.last_mut() {
+                                if top.0 == item.indent {
+                                    if top.1 == item_ordered {
+                                        top.2 = top.2.saturating_add(1);
+                                        top.2
+                                    } else {
+                                        top.1 = item_ordered;
+                                        top.2 = item_start;
+                                        top.2
+                                    }
+                                } else {
+                                    levels.push((item.indent, item_ordered, item_start));
+                                    item_start
+                                }
+                            } else {
+                                levels.push((item.indent, item_ordered, item_start));
+                                item_start
+                            };
+                            let depth = levels.len().saturating_sub(1).min(5);
+                            let marker = if item_ordered {
+                                format!("{current_num}.")
+                            } else {
+                                match depth {
+                                    0 => "•".into(),
+                                    1 => "◦".into(),
+                                    _ => "▪".into(),
+                                }
+                            };
+                            div()
+                                .pl(px(depth as f32 * 16.))
+                                .flex()
+                                .items_start()
+                                .gap(px(7.))
+                                .text_size(px(12.5))
+                                .text_color(t.text)
+                                .child(match item.checked {
+                                    Some(true) => div()
+                                        .w(px(14.))
+                                        .h(px(14.))
+                                        .mt(px(2.))
+                                        .rounded(px(4.))
+                                        .bg(t.accent.opacity(0.18))
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .child(crate::ui::icons::icon(crate::ui::icons::Icon::Check, 10., t.accent)),
+                                    Some(false) => div()
+                                        .w(px(14.))
+                                        .h(px(14.))
+                                        .mt(px(2.))
+                                        .rounded(px(4.))
+                                        .bg(t.input_bg)
+                                        .border_1()
+                                        .border_color(t.border_strong),
+                                    None => div()
+                                        .w(px(20.))
+                                        .flex_shrink_0()
+                                        .text_color(t.muted)
+                                        .text_right()
+                                        .child(marker),
+                                })
+                                .child(inline_spans(&item.spans, t, sky))
+                        })
+                        .collect::<Vec<_>>();
                     div()
                         .pl(px(6.))
                         .flex()
@@ -1620,7 +1658,10 @@ impl AppView {
                         div()
                             .text_size(px(11.))
                             .text_color(t.muted)
-                            .child(format!("图片预览不可用：{alt}"))
+                            .child(format!(
+                                "{}{alt}",
+                                crate::i18n::tr("图片预览不可用：")
+                            ))
                             .into_any_element()
                     }
                 }
@@ -1820,24 +1861,7 @@ fn open_location_button(
 }
 
 fn open_with_default_app(path: &std::path::Path) -> Result<(), String> {
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        Command::new("cmd.exe")
-            .args(["/D", "/C", "start", "", &path.to_string_lossy()])
-            .creation_flags(0x0800_0000)
-            .spawn()
-            .map(|_| ())
-            .map_err(|error| error.to_string())
-    }
-    #[cfg(not(windows))]
-    {
-        Command::new("xdg-open")
-            .arg(path)
-            .spawn()
-            .map(|_| ())
-            .map_err(|error| error.to_string())
-    }
+    crate::ui::open_external_target(&path.to_string_lossy())
 }
 
 fn info_card(title: &str, detail: &str, t: crate::ui::theme::Theme) -> AnyElement {

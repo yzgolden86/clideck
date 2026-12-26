@@ -230,9 +230,12 @@ impl AppView {
                                                 t,
                                             )
                                             .flex_1()
+                                            .min_w_0()
                                             .h(px(23.))
-                                            .px(px(5.))
-                                            .gap(px(4.))
+                                            .px(px(3.))
+                                            .gap(px(3.))
+                                            .overflow_hidden()
+                                            .whitespace_nowrap()
                                             .text_size(px(11.))
                                             .rounded(px(6.))
                                             .when(active, |s| {
@@ -240,9 +243,16 @@ impl AppView {
                                                     .border_color(t.border.opacity(0.75))
                                                     .text_color(t.text)
                                             })
-                                            .child(crate::i18n::tr(label))
                                             .child(
                                                 div()
+                                                    .min_w_0()
+                                                    .overflow_hidden()
+                                                    .whitespace_nowrap()
+                                                    .child(crate::i18n::tr(label)),
+                                            )
+                                            .child(
+                                                div()
+                                                    .flex_shrink_0()
                                                     .text_size(px(9.5))
                                                     .text_color(if active {
                                                         t.accent
@@ -434,10 +444,10 @@ impl AppView {
             .filter(|group| !collapsed_groups.contains(&group.key))
             .map(|group| group.sessions.len())
             .sum();
-        let natural_h = (group_headers as f32 * 25.0
-            + visible_sessions as f32 * 28.0
+        let natural_h = (group_headers as f32 * 28.0
+            + visible_sessions as f32 * 33.0
             + 4.0)
-            .max(29.0);
+            .max(32.0);
         let (min_h, max_h) = herdr_panel_bounds(viewport_h);
         let list_h = self
             .herdr_panel_height
@@ -942,6 +952,8 @@ impl AppView {
                                 cx.listener(
                                     move |this, event: &gpui::MouseDownEvent, window, cx| {
                                         window.focus(&this.focus);
+                                        this.workspace.herdr_menu = None;
+                                        this.workspace.herdr_group_menu = None;
                                         this.menu = Some(ContextMenu {
                                             item: menu_item.clone(),
                                             position: event.position,
@@ -1113,6 +1125,8 @@ impl AppView {
                                     move |this, event: &gpui::MouseDownEvent, window, cx| {
                                         window.focus(&this.focus);
                                         this.state.selected = Some(menu_item.id().to_owned());
+                                        this.workspace.herdr_menu = None;
+                                        this.workspace.herdr_group_menu = None;
                                         this.menu = Some(ContextMenu {
                                             item: menu_item.clone(),
                                             position: event.position,
@@ -1312,15 +1326,15 @@ impl AppView {
         let menu = self.menu.as_ref()?;
         let item = menu.item.clone();
         let t = self.t();
-        let sky: gpui::Hsla = gpui::rgb(0x38bdf8).into();
+        let sky = t.info;
         let folder_tint = default_folder_color(t.is_dark);
-        let blue: gpui::Hsla = gpui::rgb(0x60a5fa).into();
-        let cyan: gpui::Hsla = gpui::rgb(0x22d3ee).into();
-        let violet: gpui::Hsla = gpui::rgb(0xa78bfa).into();
+        let blue = t.info;
+        let cyan = t.teal;
+        let violet = t.violet;
 
         let entries: Vec<(&str, &str, Icon, gpui::Hsla)> = match &item {
             ItemId::Project(id) => {
-                let teal: gpui::Hsla = gpui::rgb(0x14b8a6).into();
+                let teal = t.teal;
                 let mut list = vec![("embedded", "在内置终端启动", Icon::Play, t.green)];
                 list.push((
                     "split-right-project",
@@ -1351,7 +1365,7 @@ impl AppView {
                     ("up", "上移", Icon::ArrowUp, t.muted),
                     ("down", "下移", Icon::ArrowDown, t.muted),
                 ]);
-                if self.state.open_ids.contains(id) {
+                if self.workspace.external_ids.contains(id) {
                     list.push(("closed", "从运行中列表移除", Icon::X, t.muted));
                 }
                 list.push(("delete", "删除项目…", Icon::Trash, t.danger));
@@ -1482,14 +1496,10 @@ impl AppView {
                 self.changed(result, cx);
             }
             "move" => {
-                self.modal = Some(Modal::Move(item));
-                self.dropdown = None;
-                window.focus(&self.focus);
+                self.open_modal_with_focus(Modal::Move(item), cx);
             }
             "delete" => {
-                self.modal = Some(Modal::Delete(item));
-                self.dropdown = None;
-                window.focus(&self.focus);
+                self.open_modal_with_focus(Modal::Delete(item), cx);
             }
             "closed" => {
                 self.state.open_ids.remove(&id);
@@ -1502,8 +1512,58 @@ impl AppView {
                 }
             }
             "batch" => {
-                for id in self.state.descendant_projects(&id) {
-                    self.launch(&id, true, cx);
+                let ids = self.state.descendant_projects(&id);
+                if self.state.settings.external_terminal == "wt" && ids.len() > 1 {
+                    let mut tabs = Vec::new();
+                    let mut launched_ids = Vec::new();
+                    let mut first_error = None;
+                    for proj_id in ids {
+                        if let Some(project) = self.state.project(&proj_id) {
+                            match crate::state::external_tab_with_projects(
+                                project,
+                                &self.state.groups,
+                                &self.state.projects,
+                                &self.state.settings,
+                            ) {
+                                Ok(tab) => {
+                                    tabs.push(tab);
+                                    launched_ids.push(proj_id);
+                                }
+                                Err(err) if first_error.is_none() => first_error = Some(err),
+                                Err(_) => {}
+                            }
+                        }
+                    }
+                    if !tabs.is_empty() {
+                        let worker = cx
+                            .background_executor()
+                            .spawn(async move { cm_pty::external::launch_windows_terminal(&tabs) });
+                        cx.spawn(async move |this, cx| {
+                            let res = worker.await;
+                            let _ = this.update(cx, |this, cx| {
+                                if res.is_ok() {
+                                    for id in launched_ids {
+                                        this.workspace.external_ids.insert(id);
+                                    }
+                                    this.sync_running(cx);
+                                }
+                                this.message(
+                                    res.map(|()| {
+                                        "已发送到外部终端。运行中列表记录本次打开的项目；可右键移除。"
+                                            .into()
+                                    }),
+                                    cx,
+                                );
+                            });
+                        })
+                        .detach();
+                    } else if let Some(err) = first_error {
+                        self.message(Err(err), cx);
+                    }
+                } else {
+                    for id in ids {
+                        self.launch(&id, true, cx);
+                    }
                 }
             }
             _ => {}

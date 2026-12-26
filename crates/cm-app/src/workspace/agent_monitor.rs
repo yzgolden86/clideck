@@ -14,7 +14,7 @@ use std::{
     net::{TcpListener, TcpStream},
     sync::{
         Arc,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     thread::JoinHandle,
     time::{Duration, Instant},
@@ -139,8 +139,10 @@ fn current_process_main_window() -> isize {
 
 #[cfg(windows)]
 pub(crate) fn is_app_window_foreground() -> bool {
-    let hwnd = current_process_main_window();
-    hwnd != 0 && unsafe { GetForegroundWindow() == hwnd }
+    let foreground = unsafe { GetForegroundWindow() };
+    if foreground == 0 { return false; }
+    let mut process_id = 0;
+    unsafe { GetWindowThreadProcessId(foreground, &mut process_id) != 0 && process_id == GetCurrentProcessId() }
 }
 
 #[cfg(not(windows))]
@@ -302,6 +304,7 @@ impl TabAgentTelemetry {
     /// Record interactive user input so typing echo / paste echo never falsely triggers `Running`,
     /// while Enter submission (`is_submit = true`) lifts any startup/typing grace immediately.
     pub fn note_user_input(&mut self, is_submit: bool, now: Instant) {
+        self.clear_handled_attention(now);
         if is_submit {
             self.has_submitted_prompt = true;
             self.last_user_typing_at = None;
@@ -413,8 +416,15 @@ impl TabAgentTelemetry {
     }
 
     pub fn mark_focused(&mut self) {
-        if self.status == AgentStatus::Done {
+        if matches!(self.status, AgentStatus::Done | AgentStatus::Attention) {
             self.transition_to(AgentStatus::Idle, Instant::now());
+            self.status_detail = None;
+        }
+    }
+
+    fn clear_handled_attention(&mut self, now: Instant) {
+        if self.status == AgentStatus::Attention {
+            self.transition_to(AgentStatus::Idle, now);
             self.status_detail = None;
         }
     }
@@ -490,11 +500,7 @@ impl TabAgentTelemetry {
                     existing.active = true;
                     existing.from_hook = true;
                 } else {
-                    if self.subagents.len() >= 24 {
-                        if let Some(pos) = self.subagents.iter().position(|s| !s.active) {
-                            self.subagents.remove(pos);
-                        }
-                    }
+                    evict_subagent_if_full(&mut self.subagents);
                     self.subagents.push(SubagentEntry {
                         id,
                         label: label.clone(),
@@ -528,7 +534,7 @@ impl TabAgentTelemetry {
                     self.status_detail = Some("汇总结果".into());
                 }
             }
-            "PermissionRequest" | "Notification" => {
+            "PermissionRequest" => {
                 self.transition_to(AgentStatus::Attention, now);
                 let detail = event
                     .message
@@ -538,6 +544,16 @@ impl TabAgentTelemetry {
                     .unwrap_or_else(|| "等待确认".into());
                 self.push_timeline(TimelineKind::Attention, "等待人工确认", &detail, abs_line);
                 self.status_detail = Some(detail);
+            }
+            "Notification" => {
+                let message = event.message.as_deref().unwrap_or_default();
+                let title = event.title.as_deref().unwrap_or_default();
+                let detail = if !message.trim().is_empty() { message } else { title };
+                if is_approval_or_question(detail) {
+                    self.transition_to(AgentStatus::Attention, now);
+                    self.status_detail = Some(detail.to_owned());
+                    self.push_timeline(TimelineKind::Attention, "等待人工确认", detail, abs_line);
+                }
             }
             "PermissionResult" => {
                 self.transition_to(AgentStatus::Running, now);
@@ -621,6 +637,7 @@ impl TabAgentTelemetry {
         if !self.hook_controlled {
             self.subagents.retain(|s| s.from_hook);
             for (idx, name) in detected_names.into_iter().enumerate() {
+                evict_subagent_if_full(&mut self.subagents);
                 self.subagents.push(SubagentEntry {
                     id: format!("screen-{idx}"),
                     label: name,
@@ -665,7 +682,7 @@ impl TabAgentTelemetry {
         let title_spinning = osc_title.is_some_and(has_spinner_or_active_title);
         let tail_start = visible_lines.len().saturating_sub(14);
         let tail = &visible_lines[tail_start..];
-        let screen_attention = tail.iter().any(|line| looks_like_attention_prompt(line));
+        let screen_attention = screen_has_attention_prompt(tail);
         let screen_working = tail.iter().any(|line| looks_like_working_line(line));
         let persistent_tui = looks_like_persistent_tui_ui(tail);
         let bare_shell_prompt = !persistent_tui
@@ -772,33 +789,34 @@ impl AgentHookServer {
     pub fn start() -> Result<(Self, async_channel::Receiver<HookPayload>), String> {
         let listener = TcpListener::bind(("127.0.0.1", 0)).map_err(|e| e.to_string())?;
         let port = listener.local_addr().map_err(|e| e.to_string())?.port();
-        listener.set_nonblocking(true).map_err(|e| e.to_string())?;
-        let now_nanos = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_nanos() as u64)
-            .unwrap_or(0);
-        let token = format!(
-            "{:016x}{:016x}",
-            (std::process::id() as u64)
-                .wrapping_mul(0x517c_c1b7_2722_0a95)
-                ^ now_nanos,
-            now_nanos ^ (port as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15)
-        );
+        let token = generate_hook_token()?;
         let (sender, receiver) = async_channel::bounded(128);
         let stop = Arc::new(AtomicBool::new(false));
         let stop_flag = stop.clone();
         let expected_token = token.clone();
+        let active_connections = Arc::new(AtomicUsize::new(0));
+        let active_for_thread = active_connections.clone();
         let thread = std::thread::Builder::new()
             .name("clideck-hook-server".into())
             .spawn(move || {
                 while !stop_flag.load(Ordering::Acquire) {
                     match listener.accept() {
                         Ok((stream, _)) => {
-                            let _ = handle_hook_connection(stream, &expected_token, &sender);
+                            if active_for_thread.fetch_add(1, Ordering::AcqRel) >= 8 {
+                                active_for_thread.fetch_sub(1, Ordering::AcqRel);
+                                let mut stream = stream;
+                                let _ = stream.write_all(b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\n\r\n");
+                                continue;
+                            }
+                            let token = expected_token.clone();
+                            let sender = sender.clone();
+                            let active = active_for_thread.clone();
+                            let _ = std::thread::Builder::new().name("clideck-hook-client".into()).spawn(move || {
+                                let _ = handle_hook_connection(stream, &token, &sender);
+                                active.fetch_sub(1, Ordering::AcqRel);
+                            });
                         }
-                        Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
-                            std::thread::sleep(Duration::from_millis(60));
-                        }
+                        Err(_) if stop_flag.load(Ordering::Acquire) => break,
                         Err(_) => break,
                     }
                 }
@@ -836,6 +854,7 @@ impl AgentHookServer {
 impl Drop for AgentHookServer {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Release);
+        let _ = TcpStream::connect(("127.0.0.1", self.port));
         if let Some(handle) = self.thread.take() {
             let _ = handle.join();
         }
@@ -855,15 +874,24 @@ fn handle_hook_connection(
     sender: &async_channel::Sender<HookPayload>,
 ) -> std::io::Result<()> {
     stream.set_nonblocking(false)?;
-    stream.set_read_timeout(Some(Duration::from_secs(2)))?;
-    stream.set_write_timeout(Some(Duration::from_secs(2)))?;
+    let deadline = Instant::now() + Duration::from_millis(1500);
+    stream.set_read_timeout(Some(Duration::from_millis(250)))?;
+    stream.set_write_timeout(Some(Duration::from_millis(250)))?;
 
     let mut buf = Vec::with_capacity(2048);
     let mut chunk = [0u8; 2048];
     let mut header_end = None;
     let mut content_length = 0usize;
-    while buf.len() < 64 * 1024 {
-        let n = stream.read(&mut chunk)?;
+    loop {
+        if Instant::now() >= deadline {
+            let _ = stream.write_all(b"HTTP/1.1 408 Request Timeout\r\nContent-Length: 0\r\n\r\n");
+            return Ok(());
+        }
+        let n = match stream.read(&mut chunk) {
+            Ok(n) => n,
+            Err(error) if matches!(error.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut | std::io::ErrorKind::Interrupted) => continue,
+            Err(error) => return Err(error),
+        };
         if n == 0 {
             break;
         }
@@ -875,11 +903,21 @@ fn handle_hook_connection(
                 for line in headers.lines().skip(1) {
                     if let Some((k, v)) = line.split_once(':') {
                         if k.trim().eq_ignore_ascii_case("content-length") {
-                            content_length = v.trim().parse().unwrap_or(0).min(64 * 1024);
+                            content_length = match v.trim().parse::<usize>() {
+                                Ok(length) if length <= 64 * 1024 => length,
+                                _ => {
+                                    let _ = stream.write_all(b"HTTP/1.1 413 Payload Too Large\r\nContent-Length: 0\r\n\r\n");
+                                    return Ok(());
+                                }
+                            };
                         }
                     }
                 }
             }
+        }
+        if buf.len() > 70 * 1024 {
+            let _ = stream.write_all(b"HTTP/1.1 413 Payload Too Large\r\nContent-Length: 0\r\n\r\n");
+            return Ok(());
         }
         if let Some(end) = header_end {
             if buf.len() >= end + content_length {
@@ -894,14 +932,14 @@ fn handle_hook_connection(
     };
     let head = String::from_utf8_lossy(&buf[..end]);
     let first_line = head.lines().next().unwrap_or("");
-    if !first_line.starts_with("POST ") {
+    if !first_line.starts_with("POST /api/claude-hook HTTP/") {
         let _ = stream.write_all(b"HTTP/1.1 405 Method Not Allowed\r\nContent-Length: 0\r\n\r\n");
         return Ok(());
     }
     let authorized = head.lines().skip(1).any(|line| {
         line.split_once(':').is_some_and(|(k, v)| {
             k.trim().eq_ignore_ascii_case("authorization")
-                && v.trim().strip_prefix("Bearer ") == Some(expected_token)
+                && v.trim().strip_prefix("Bearer ").is_some_and(|token| constant_time_eq(token.as_bytes(), expected_token.as_bytes()))
         })
     });
     if !authorized {
@@ -911,16 +949,66 @@ fn handle_hook_connection(
     let body_end = (end + content_length).min(buf.len());
     let body = &buf[end..body_end];
     if let Some(payload) = HookPayload::from_json_slice(body) {
-        let _ = sender.try_send(payload);
-        let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}");
+        if sender.try_send(payload).is_ok() {
+            let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}");
+        } else {
+            let _ = stream.write_all(b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\n\r\n");
+        }
     } else {
         let _ = stream.write_all(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\n\r\n");
     }
     Ok(())
 }
 
+fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {
+    let mut difference = left.len() ^ right.len();
+    for index in 0..left.len().max(right.len()) {
+        difference |= usize::from(left.get(index).copied().unwrap_or(0) ^ right.get(index).copied().unwrap_or(0));
+    }
+    difference == 0
+}
+
+fn generate_hook_token() -> Result<String, String> {
+    #[cfg(windows)]
+    {
+        #[link(name = "bcrypt")]
+        unsafe extern "system" { fn BCryptGenRandom(algorithm: isize, buffer: *mut u8, length: u32, flags: u32) -> i32; }
+        let mut bytes = [0u8; 32];
+        let status = unsafe { BCryptGenRandom(0, bytes.as_mut_ptr(), bytes.len() as u32, 2) };
+        if status < 0 { return Err(format!("BCryptGenRandom failed: 0x{:08x}", status as u32)); }
+        return Ok(bytes.iter().map(|byte| format!("{byte:02x}")).collect());
+    }
+    #[cfg(not(windows))]
+    {
+        use std::io::Read;
+        let mut bytes = [0u8; 32];
+        std::fs::File::open("/dev/urandom").and_then(|mut file| file.read_exact(&mut bytes)).map_err(|error| error.to_string())?;
+        Ok(bytes.iter().map(|byte| format!("{byte:02x}")).collect())
+    }
+}
+
 fn find_subsequence(haystack: &[u8], needle: &[u8]) -> Option<usize> {
     haystack.windows(needle.len()).position(|w| w == needle)
+}
+
+#[cfg(test)]
+mod security_tests {
+    use super::*;
+
+    #[test]
+    fn bearer_comparison_requires_exact_constant_time_value() {
+        assert!(constant_time_eq(b"same-token", b"same-token"));
+        assert!(!constant_time_eq(b"same-token", b"same-tokeN"));
+        assert!(!constant_time_eq(b"short", b"longer"));
+    }
+
+    #[test]
+    fn hook_token_has_256_bits_of_random_material() {
+        let first = generate_hook_token().unwrap();
+        let second = generate_hook_token().unwrap();
+        assert_eq!(first.len(), 64);
+        assert_ne!(first, second);
+    }
 }
 
 fn has_spinner_or_active_title(title: &str) -> bool {
@@ -931,12 +1019,13 @@ fn has_spinner_or_active_title(title: &str) -> bool {
 
 fn looks_like_working_line(line: &str) -> bool {
     let trimmed = line.trim();
-    if trimmed.is_empty() {
+    if trimmed.is_empty() || looks_like_bare_shell_prompt(trimmed) {
         return false;
     }
     if trimmed
         .chars()
-        .any(|c| ('\u{2801}'..='\u{28ff}').contains(&c))
+        .next()
+        .is_some_and(|c| ('\u{2801}'..='\u{28ff}').contains(&c))
     {
         return true;
     }
@@ -976,6 +1065,9 @@ fn looks_like_working_line(line: &str) -> bool {
 }
 
 fn looks_like_attention_prompt(line: &str) -> bool {
+    if looks_like_bare_shell_prompt(line) {
+        return false;
+    }
     let lower = line.to_ascii_lowercase();
     lower.contains("do you want to proceed")
         || lower.contains("allow once")
@@ -985,6 +1077,56 @@ fn looks_like_attention_prompt(line: &str) -> bool {
         || lower.contains("[y/n]")
         || lower.contains("(y/n)")
         || lower.contains("waiting for approval")
+}
+
+fn screen_has_attention_prompt(lines: &[String]) -> bool {
+    let nonempty = lines
+        .iter()
+        .rev()
+        .filter(|line| !line.trim().is_empty())
+        .collect::<Vec<_>>();
+    if nonempty
+        .first()
+        .is_some_and(|line| looks_like_bare_shell_prompt(line))
+    {
+        return false;
+    }
+    nonempty
+        .into_iter()
+        .take(5)
+        .any(|line| looks_like_attention_prompt(line))
+}
+
+fn is_approval_or_question(value: &str) -> bool {
+    let lower = value.to_ascii_lowercase();
+    [
+        "permission",
+        "approval",
+        "approve",
+        "allow once",
+        "allow for this session",
+        "do you want",
+        "would you like",
+        "proceed?",
+        "confirm?",
+        "yes/no",
+        "y/n",
+        "[y/n]",
+    ]
+    .iter()
+    .any(|needle| lower.contains(needle))
+        || value.trim().ends_with('?')
+}
+
+fn evict_subagent_if_full(subagents: &mut Vec<SubagentEntry>) {
+    if subagents.len() < 24 {
+        return;
+    }
+    let index = subagents
+        .iter()
+        .position(|entry| !entry.active)
+        .unwrap_or(0);
+    subagents.remove(index);
 }
 
 /// Interactive AI TUI frames (Codex, Antigravity CLI, Claude Code, etc.) keep their input bar
@@ -1172,6 +1314,90 @@ mod tests {
         assert_eq!(t.active_subagents(), 0);
         t.mark_focused();
         assert_eq!(t.status, AgentStatus::Idle);
+    }
+
+    #[test]
+    fn focus_and_input_clear_handled_attention() {
+        let now = Instant::now();
+        let mut telemetry = TabAgentTelemetry::default();
+        telemetry.transition_to(AgentStatus::Attention, now);
+        telemetry.status_detail = Some("approval".into());
+        telemetry.mark_focused();
+        assert_eq!(telemetry.status, AgentStatus::Idle);
+        assert!(telemetry.status_detail.is_none());
+        telemetry.transition_to(AgentStatus::Attention, now);
+        telemetry.note_user_input(false, now);
+        assert_eq!(telemetry.status, AgentStatus::Idle);
+    }
+
+    #[test]
+    fn ordinary_notification_does_not_block_and_subagents_are_capped() {
+        let mut telemetry = TabAgentTelemetry::default();
+        telemetry.apply_hook(
+            &HookPayload {
+                tab_id: "tab-1".into(),
+                event: "Notification".into(),
+                source: None,
+                title: Some("Task completed".into()),
+                message: Some("A normal status update".into()),
+                agent_id: None,
+                agent_type: None,
+                tool_name: None,
+            },
+            false,
+            None,
+        );
+        assert_eq!(telemetry.status, AgentStatus::Idle);
+        telemetry.apply_hook(
+            &HookPayload {
+                tab_id: "tab-1".into(),
+                event: "Notification".into(),
+                source: None,
+                title: Some("Permission required".into()),
+                message: Some("Allow once?".into()),
+                agent_id: None,
+                agent_type: None,
+                tool_name: None,
+            },
+            false,
+            None,
+        );
+        assert_eq!(telemetry.status, AgentStatus::Attention);
+        for index in 0..40 {
+            telemetry.apply_hook(
+                &HookPayload {
+                    tab_id: "tab-1".into(),
+                    event: "SubagentStart".into(),
+                    source: None,
+                    title: None,
+                    message: None,
+                    agent_id: Some(format!("agent-{index}")),
+                    agent_type: Some("worker".into()),
+                    tool_name: None,
+                },
+                false,
+                None,
+            );
+        }
+        assert_eq!(telemetry.subagents.len(), 24);
+        assert_eq!(telemetry.subagents.first().unwrap().id, "agent-16");
+    }
+
+    #[test]
+    fn screen_attention_uses_only_bottom_nonempty_lines_and_ignores_shell_prompt() {
+        let shell = vec!["allow once".to_string(), r"PS C:work>".to_string()];
+        assert!(!screen_has_attention_prompt(&shell));
+        let recent = vec![
+            "allow once".to_string(),
+            String::new(),
+            String::new(),
+            "ordinary output".to_string(),
+            "more output".to_string(),
+            "another output".to_string(),
+            "still working".to_string(),
+            "bottom".to_string(),
+        ];
+        assert!(!screen_has_attention_prompt(&recent));
     }
 
     #[test]

@@ -3,7 +3,7 @@
 ; and supports smooth in-place upgrades with automatic app close & relaunch.
 
 #ifndef MyAppVersion
-  #define MyAppVersion "0.1.0"
+  #define MyAppVersion "0.4.0"
 #endif
 
 #define MyAppName "CliDeck"
@@ -23,7 +23,6 @@ AppUpdatesURL={#MyAppURL}/releases
 DefaultDirName={autopf}\{#MyAppName}
 DefaultGroupName={#MyAppName}
 PrivilegesRequired=lowest
-PrivilegesRequiredOverridesAllowed=dialog
 #if VER >= 0x06070000
 ; Prevent Inno Setup 6.7+/7.x from inheriting EnforceRedirectionTrust (os error 448)
 ; into the post-install launched CliDeck & child CLI tools (e.g. Codex NTFS junctions).
@@ -49,7 +48,7 @@ Name: "english"; MessagesFile: "compiler:Default.isl"
 Name: "desktopicon"; Description: "Create a &desktop shortcut"; GroupDescription: "Additional shortcuts:"
 
 [Files]
-Source: "..\target\release\{#MyAppExeName}"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\target\release\{#MyAppExeName}"; DestDir: "{app}"; Flags: ignoreversion restartreplace
 
 [Icons]
 Name: "{autoprograms}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"

@@ -97,6 +97,20 @@ pub fn import_v1(database: &mut Database, source_path: impl AsRef<Path>) -> Resu
         }
     }
 
+    let available_group_ids: HashSet<String> = existing_groups
+        .iter()
+        .chain(groups.iter())
+        .map(|group| group.id.clone())
+        .collect();
+    for group in &mut groups {
+        if group
+            .parent_id
+            .as_ref()
+            .is_some_and(|id| !available_group_ids.contains(id))
+        {
+            group.parent_id = None;
+        }
+    }
     let mut known_group_ids: HashSet<String> = existing_groups
         .iter()
         .chain(groups.iter())
@@ -106,7 +120,7 @@ pub fn import_v1(database: &mut Database, source_path: impl AsRef<Path>) -> Resu
         .iter()
         .chain(groups.iter())
         .filter(|group| group.parent_id.is_none())
-        .map(|group| (group.name.clone(), group.id.clone()))
+        .map(|group| (group.name.trim().to_owned(), group.id.clone()))
         .collect();
     let expressions = [
         text_column(&project_columns, "id", "''"),
@@ -126,6 +140,8 @@ pub fn import_v1(database: &mut Database, source_path: impl AsRef<Path>) -> Resu
         text_column(&project_columns, "created_at", "''"),
         text_column(&project_columns, "updated_at", "''"),
         integer_column(&project_columns, "use_herdr"),
+        text_column(&project_columns, "linked_dirs", "'[]'"),
+        integer_column(&project_columns, "mount_linked_dirs"),
         text_column(&project_columns, "environment_type", "'local'"),
         text_column(&project_columns, "group_name", "''"),
     ];
@@ -137,7 +153,7 @@ pub fn import_v1(database: &mut Database, source_path: impl AsRef<Path>) -> Resu
         ))?;
         let mut rows = statement.query([])?;
         while let Some(row) = rows.next()? {
-            let environment: String = row.get(17)?;
+            let environment: String = row.get(19)?;
             if environment.trim().eq_ignore_ascii_case("ssh") {
                 report.skipped_ssh_projects += 1;
                 continue;
@@ -153,7 +169,7 @@ pub fn import_v1(database: &mut Database, source_path: impl AsRef<Path>) -> Resu
                 .as_ref()
                 .is_none_or(|id| !known_group_ids.contains(id))
             {
-                let group_name: String = row.get(18)?;
+                let group_name: String = row.get::<_, String>(20)?.trim().to_owned();
                 project.group_id = if group_name.trim().is_empty() {
                     None
                 } else if let Some(id) = root_groups_by_name.get(&group_name) {
@@ -181,11 +197,7 @@ pub fn import_v1(database: &mut Database, source_path: impl AsRef<Path>) -> Resu
         }
     }
     for group in &mut groups {
-        if group
-            .parent_id
-            .as_ref()
-            .is_some_and(|id| !known_group_ids.contains(id))
-        {
+        if group.parent_id.as_ref().is_some_and(|id| !known_group_ids.contains(id)) {
             group.parent_id = None;
         }
     }

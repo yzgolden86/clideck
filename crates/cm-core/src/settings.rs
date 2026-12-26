@@ -1,6 +1,6 @@
 use std::{
-    fs::{self, OpenOptions},
-    io::{ErrorKind, Write},
+    fs,
+    io::ErrorKind,
     path::{Path, PathBuf},
 };
 
@@ -120,29 +120,34 @@ impl AppSettings {
         Ok(settings)
     }
 
+    pub fn load_or_recover(path: impl AsRef<Path>) -> Result<(Self, Vec<String>)> {
+        let path = path.as_ref();
+        match Self::load(path) {
+            Ok(settings) => Ok((settings, Vec::new())),
+            Err(crate::CoreError::Io(error)) if error.kind() == ErrorKind::NotFound => {
+                Ok((Self::default(), Vec::new()))
+            }
+            Err(crate::CoreError::Io(error)) => Err(error.into()),
+            Err(error) => {
+                let backup = path.with_file_name(format!(
+                    "{}.corrupt.{}",
+                    path.file_name().and_then(|name| name.to_str()).unwrap_or("settings.toml"),
+                    crate::model::now_timestamp().replace([':', '-'], "")
+                ));
+                let backup_notice = match fs::rename(path, &backup) {
+                    Ok(()) => format!("Corrupt settings were moved to {}", backup.display()),
+                    Err(move_error) => format!("Could not back up corrupt settings: {move_error}"),
+                };
+                Ok((Self::default(), vec![format!("Settings were reset after a load error ({error}). {backup_notice}")]))
+            }
+        }
+    }
+
     pub fn save(&self, path: impl AsRef<Path>) -> Result<()> {
         self.validate()?;
         let contents = toml::to_string_pretty(self)?;
         let path = path.as_ref();
-        let directory = path
-            .parent()
-            .filter(|parent| !parent.as_os_str().is_empty())
-            .unwrap_or(Path::new("."));
-        fs::create_dir_all(directory)?;
-        let temporary = directory.join(format!(".settings-{}.tmp", uuid::Uuid::new_v4()));
-        let mut file = OpenOptions::new()
-            .create_new(true)
-            .write(true)
-            .open(&temporary)?;
-        let write_result = file
-            .write_all(contents.as_bytes())
-            .and_then(|()| file.sync_all());
-        drop(file);
-        let result = write_result.and_then(|()| fs::rename(&temporary, path));
-        if result.is_err() {
-            let _ = fs::remove_file(&temporary);
-        }
-        result?;
+        crate::atomic_file::write_atomic(path, contents.as_bytes(), "settings")?;
         Ok(())
     }
 
@@ -194,6 +199,14 @@ impl AppSettings {
             return Err(CoreError::InvalidInput(
                 "terminal_cursor_style must be block, beam, or underline".into(),
             ));
+        }
+        if !matches!(
+            self.terminal_color_scheme.as_str(),
+            "follow" | "tokyo-night" | "emerald-obsidian" | "catppuccin-mocha"
+                | "dracula" | "nord" | "one-dark-pro" | "gruvbox-dark" | "rose-pine"
+                | "github-dark" | "monokai-pro" | "github-light" | "solarized-light"
+        ) {
+            return Err(CoreError::InvalidInput("unknown terminal color scheme".into()));
         }
         if !matches!(self.bg_fit.as_str(), "cover" | "contain") {
             return Err(CoreError::InvalidInput(
@@ -259,24 +272,24 @@ impl AppSettings {
                 "external_terminal must be wt, pwsh, powershell, or cmd".into(),
             ));
         }
-        if !self.terminal_font_size.is_finite() || self.terminal_font_size <= 0.0 {
+        if !self.terminal_font_size.is_finite() || !(8.0..=40.0).contains(&self.terminal_font_size) {
             return Err(CoreError::InvalidInput(
-                "terminal_font_size must be finite and positive".into(),
+                "terminal_font_size must be between 8 and 40".into(),
             ));
         }
-        if !self.sidebar_width.is_finite() || self.sidebar_width <= 0.0 {
+        if !self.sidebar_width.is_finite() || !(180.0..=800.0).contains(&self.sidebar_width) {
             return Err(CoreError::InvalidInput(
-                "sidebar_width must be finite and positive".into(),
+                "sidebar_width must be between 180 and 800".into(),
             ));
         }
-        if !self.right_drawer_width.is_finite() || self.right_drawer_width <= 0.0 {
+        if !self.right_drawer_width.is_finite() || !(200.0..=1200.0).contains(&self.right_drawer_width) {
             return Err(CoreError::InvalidInput(
-                "right_drawer_width must be finite and positive".into(),
+                "right_drawer_width must be between 200 and 1200".into(),
             ));
         }
-        if !self.right_preview_width.is_finite() || self.right_preview_width <= 0.0 {
+        if !self.right_preview_width.is_finite() || !(240.0..=1400.0).contains(&self.right_preview_width) {
             return Err(CoreError::InvalidInput(
-                "right_preview_width must be finite and positive".into(),
+                "right_preview_width must be between 240 and 1400".into(),
             ));
         }
         Ok(())
@@ -295,6 +308,30 @@ mod tests {
         let settings = AppSettings::load(&path).unwrap();
         assert_eq!(settings.theme, "light");
         assert_eq!(settings.palette, "terminal-emerald");
+    }
+
+    #[test]
+    fn corrupt_settings_are_backed_up_and_defaults_return_with_warning() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("settings.toml");
+        fs::write(&path, "terminal_color_scheme = 'unknown'\n").unwrap();
+        let (settings, warnings) = AppSettings::load_or_recover(&path).unwrap();
+        assert_eq!(settings, AppSettings::default());
+        assert_eq!(warnings.len(), 1);
+        assert!(!path.exists());
+        assert!(fs::read_dir(directory.path()).unwrap().any(|entry| {
+            entry.unwrap().file_name().to_string_lossy().starts_with("settings.toml.corrupt.")
+        }));
+    }
+
+    #[test]
+    fn rejects_unknown_terminal_scheme_and_out_of_range_dimensions() {
+        let mut settings = AppSettings::default();
+        settings.terminal_color_scheme = "not-a-scheme".into();
+        assert!(settings.validate().is_err());
+        settings.terminal_color_scheme = "follow".into();
+        settings.sidebar_width = f32::INFINITY;
+        assert!(settings.validate().is_err());
     }
 
     #[test]

@@ -29,14 +29,14 @@ pub fn build_windows_terminal_args(tabs: &[ExternalTab]) -> Result<Vec<String>, 
             args.push(";".into());
         }
         args.extend(["new-tab".into()]);
-        if tab.shell != "wsl" {
+        if normalize_shell(&tab.shell) != "wsl" {
             if let Some(cwd) = &tab.cwd {
-                args.extend(["-d".into(), cwd.to_string_lossy().into_owned()]);
+                args.extend(["-d".into(), wt_escape(&cwd.to_string_lossy())]);
             }
         }
         args.extend([
             "--title".into(),
-            tab.title.clone(),
+            wt_escape(&tab.title),
             "--suppressApplicationTitle".into(),
         ]);
         let spec = build_shell_launch(
@@ -45,8 +45,9 @@ pub fn build_windows_terminal_args(tabs: &[ExternalTab]) -> Result<Vec<String>, 
             tab.startup_cmd.as_deref(),
             &tab.env_vars,
         )?;
-        args.push(spec.exe);
-        args.extend(spec.args);
+        args.push("--".into());
+        args.push(wt_escape(&spec.exe));
+        args.extend(spec.args.into_iter().map(|arg| wt_escape(&arg)));
     }
     Ok(args)
 }
@@ -70,15 +71,19 @@ pub fn build_console_plan(tab: &ExternalTab, program: &str) -> Result<ExternalLa
         other => return Err(format!("Unsupported external terminal program: {other}")),
     };
     let mut args = Vec::new();
-    if shell.eq_ignore_ascii_case("cmd") && executable == "cmd.exe" {
+    if executable == "cmd.exe" {
         args.extend(["/D".into(), "/S".into(), "/K".into()]);
-        if let Some(command) = tab
-            .startup_cmd
-            .as_deref()
-            .map(str::trim)
-            .filter(|value| !value.is_empty())
-        {
-            args.push(command.into());
+        let command = if normalize_shell(shell) == "cmd" {
+            tab.startup_cmd.as_deref().map(str::trim).filter(|value| !value.is_empty()).map(str::to_owned)
+        } else {
+            Some(std::iter::once(spec.exe.as_str())
+                .chain(spec.args.iter().map(String::as_str))
+                .map(quote_cmd_argument)
+                .collect::<Vec<_>>()
+                .join(" "))
+        };
+        if let Some(command) = command {
+            args.push(format!("\"{command}\""));
         }
     } else if shell.eq_ignore_ascii_case(program)
         || shell.eq_ignore_ascii_case(executable.trim_end_matches(".exe"))
@@ -143,7 +148,7 @@ pub fn open_in_explorer(path: &Path) -> Result<(), String> {
         return Err(format!("path does not exist: {}", path.display()));
     }
     let mut command = Command::new("explorer.exe");
-    command.arg(path);
+    command.arg(explorer_path(path));
     command
         .spawn()
         .map(|_| ())
@@ -152,6 +157,40 @@ pub fn open_in_explorer(path: &Path) -> Result<(), String> {
 
 fn quote_ps(value: &str) -> String {
     format!("'{}'", value.replace('\'', "''"))
+}
+
+fn explorer_path(path: &Path) -> String {
+    let normalized = path.to_string_lossy().replace('/', "\\");
+    if let Some(rest) = normalized.strip_prefix(r"\\?\") {
+        if rest.get(..4).is_some_and(|prefix| prefix.eq_ignore_ascii_case("UNC\\")) {
+            format!(r"\\{}", &rest[4..])
+        } else {
+            rest.to_owned()
+        }
+    } else {
+        normalized
+    }
+}
+
+fn normalize_shell(shell: &str) -> String {
+    let name = Path::new(shell.trim())
+        .file_name()
+        .and_then(|value| value.to_str())
+        .unwrap_or(shell.trim())
+        .trim_end_matches(".exe")
+        .to_ascii_lowercase();
+    match name.as_str() {
+        "bash" => "gitbash".into(),
+        other => other.into(),
+    }
+}
+
+fn wt_escape(value: &str) -> String {
+    value.replace(';', "\\;")
+}
+
+fn quote_cmd_argument(value: &str) -> String {
+    format!("\"{}\"", value.replace('"', "\"\""))
 }
 
 fn configure_new_console(command: &mut Command) {
@@ -192,7 +231,7 @@ mod tests {
         let cmd =
             build_console_plan(&tab("cmd", r"C:\project", Some("echo HELLO")), "cmd").unwrap();
         assert_eq!(cmd.program, PathBuf::from("cmd.exe"));
-        assert_eq!(cmd.args, ["/D", "/S", "/K", "echo HELLO"]);
+        assert_eq!(cmd.args, ["/D", "/S", "/K", "\"echo HELLO\""]);
         let pwsh = build_console_plan(
             &tab("pwsh", r"C:\project", Some("Write-Output HELLO")),
             "pwsh",
@@ -225,5 +264,28 @@ mod tests {
                 .windows(2)
                 .any(|pair| pair == ["--cd", "/mnt/d/my project"])
         );
+    }
+
+    #[test]
+    fn multiple_tabs_keep_command_separators_and_escape_semicolons_in_values() {
+        let mut first = tab("cmd", r"C:\first;project", Some("echo first;value"));
+        first.title = "first; title".into();
+        let mut second = tab("cmd.exe", r"C:\second", Some("echo second"));
+        second.title = "second; title".into();
+        let args = build_windows_terminal_args(&[first, second]).unwrap();
+        let separator = args.iter().position(|arg| arg == ";").unwrap();
+        assert_eq!(args.iter().filter(|arg| *arg == ";").count(), 1);
+        assert_eq!(args[separator + 1], "new-tab");
+        assert_eq!(args.iter().filter(|arg| *arg == "--").count(), 2);
+        for value in ["first\\; title", "second\\; title", r"C:\first\;project", "echo first\\;value"] {
+            assert!(args.iter().any(|arg| arg == value), "missing {value:?}");
+        }
+    }
+
+    #[test]
+    fn explorer_paths_remove_verbatim_prefixes_and_normalize_separators() {
+        assert_eq!(explorer_path(Path::new(r"\\?\D:\project/folder")), r"D:\project\folder");
+        assert_eq!(explorer_path(Path::new(r"\\?\UNC\host\share/folder")), r"\\host\share\folder");
+        assert_eq!(explorer_path(Path::new("D:/project")), r"D:\project");
     }
 }

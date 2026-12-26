@@ -115,7 +115,7 @@ pub(crate) const PALETTES: &[PaletteSpec] = &[
         colors: [
             0x0c0c0d, 0x121214, 0x121214, 0x161618, 0x1c1c1f, 0x232327, 0x2c2c31, 0x101012,
             0x2f2f35, 0x222226, 0x42424a, 0xf2f4f8, 0xd4d8e0, 0x8c8f96, 0x78a9ff, 0x92bbff,
-            0x0b1526, 0x25be6a, 0xee5396, 0x08bdba, 0x1d2b44, 0x111113, 0x161619, 0x1e1e22,
+            0x0b1526, 0x25be6a, 0xee5396, 0xeab308, 0x1d2b44, 0x111113, 0x161619, 0x1e1e22,
         ],
     },
     PaletteSpec {
@@ -130,8 +130,8 @@ pub(crate) const PALETTES: &[PaletteSpec] = &[
         text: 0xf8f8f2,
         colors: [
             0x191a24, 0x21222c, 0x21222c, 0x282a36, 0x2e3140, 0x343746, 0x414558, 0x21222c,
-            0x44475a, 0x343746, 0x565a72, 0xf8f8f2, 0xd6d7df, 0x8b94bd, 0xbd93f9, 0xcba8ff,
-            0x181326, 0x50fa7b, 0xff5555, 0xf1fa8c, 0x382e52, 0x1e1f29, 0x252733, 0x2e3140,
+            0x44475a, 0x343746, 0x565a72, 0xf8f8f2, 0xd6d7df, 0x9faad6, 0xbd93f9, 0xcba8ff,
+            0x181326, 0x50fa7b, 0xff7082, 0xf1fa8c, 0x382e52, 0x1e1f29, 0x252733, 0x2e3140,
         ],
     },
     PaletteSpec {
@@ -146,8 +146,8 @@ pub(crate) const PALETTES: &[PaletteSpec] = &[
         text: 0xeceff4,
         colors: [
             0x232832, 0x282e3a, 0x282e3a, 0x2e3440, 0x353c4a, 0x3b4252, 0x434c5e, 0x272d38,
-            0x434c5e, 0x373f4e, 0x546075, 0xeceff4, 0xd8dee9, 0x9aa7bd, 0x88c0d0, 0x9bd0df,
-            0x152429, 0xa3be8c, 0xbf616a, 0xebcb8b, 0x334756, 0x262c37, 0x2d333f, 0x363d4b,
+            0x434c5e, 0x373f4e, 0x546075, 0xeceff4, 0xd8dee9, 0xa8b5cc, 0x88c0d0, 0x9bd0df,
+            0x152429, 0xa3be8c, 0xf8949e, 0xebcb8b, 0x334756, 0x262c37, 0x2d333f, 0x363d4b,
         ],
     },
     PaletteSpec {
@@ -190,12 +190,12 @@ pub(crate) const PALETTES: &[PaletteSpec] = &[
         stage: 0xe8eeeb,
         sidebar: 0xf4f8f6,
         pane: 0xffffff,
-        accent: 0x059669,
+        accent: 0x047857,
         text: 0x18211d,
         colors: [
             0xe8eeeb, 0xf4f8f6, 0xf4f8f6, 0xffffff, 0xf7faf8, 0xf1f5f3, 0xe4ece8, 0xffffff,
-            0xd4ded9, 0xe4ebe7, 0xbbc9c2, 0x18211d, 0x3c4742, 0x64746d, 0x059669, 0x047857,
-            0xffffff, 0x059669, 0xdc2626, 0xb8842a, 0xdff2e9, 0xf1f6f3, 0xf8fbf9, 0xffffff,
+            0xd4ded9, 0xe4ebe7, 0xbbc9c2, 0x18211d, 0x3c4742, 0x55645e, 0x047857, 0x065f46,
+            0xffffff, 0x047857, 0xc81e1e, 0x925408, 0xdff2e9, 0xf1f6f3, 0xf8fbf9, 0xffffff,
         ],
     },
     PaletteSpec {
@@ -206,12 +206,12 @@ pub(crate) const PALETTES: &[PaletteSpec] = &[
         stage: 0xedeae4,
         sidebar: 0xf6f4ef,
         pane: 0xffffff,
-        accent: 0xc46a2d,
+        accent: 0x9f4f1c,
         text: 0x2c2723,
         colors: [
             0xedeae4, 0xf6f4ef, 0xf6f4ef, 0xffffff, 0xfaf8f5, 0xf2efe9, 0xe7e2d9, 0xffffff,
-            0xdad3c9, 0xe8e2d9, 0xc4bbb0, 0x2c2723, 0x4f4842, 0x786f66, 0xc46a2d, 0xae5b23,
-            0xffffff, 0x2f8f62, 0xc0323c, 0xb8842a, 0xf4e4d6, 0xf3f0ea, 0xfaf8f4, 0xffffff,
+            0xdad3c9, 0xe8e2d9, 0xc4bbb0, 0x2c2723, 0x4f4842, 0x625a52, 0x9f4f1c, 0x874115,
+            0xffffff, 0x1f6e49, 0xb52430, 0x8a5107, 0xf4e4d6, 0xf3f0ea, 0xfaf8f4, 0xffffff,
         ],
     },
     PaletteSpec {
@@ -222,12 +222,12 @@ pub(crate) const PALETTES: &[PaletteSpec] = &[
         stage: 0xe6ede6,
         sidebar: 0xf2f7f2,
         pane: 0xfdfefd,
-        accent: 0x3f7a4f,
+        accent: 0x2e643d,
         text: 0x232e27,
         colors: [
             0xe6ede6, 0xf2f7f2, 0xf2f7f2, 0xfdfefd, 0xf4f8f4, 0xedf3ed, 0xe0eae0, 0xffffff,
-            0xcfdace, 0xe0e9e0, 0xb4c4b5, 0x232e27, 0x415047, 0x627268, 0x3f7a4f, 0x336641,
-            0xffffff, 0x2d8a5f, 0xbe454f, 0xa77d2f, 0xddece0, 0xedf3ed, 0xf7faf7, 0xffffff,
+            0xcfdace, 0xe0e9e0, 0xb4c4b5, 0x232e27, 0x415047, 0x526157, 0x2e643d, 0x245131,
+            0xffffff, 0x1e6e48, 0xb5303b, 0x8a5308, 0xddece0, 0xedf3ed, 0xf7faf7, 0xffffff,
         ],
     },
     PaletteSpec {
@@ -238,12 +238,12 @@ pub(crate) const PALETTES: &[PaletteSpec] = &[
         stage: 0xeeeff2,
         sidebar: 0xf6f7f9,
         pane: 0xffffff,
-        accent: 0x007aff,
+        accent: 0x0060cc,
         text: 0x1d1d1f,
         colors: [
             0xeeeff2, 0xf6f7f9, 0xf6f7f9, 0xffffff, 0xf8f9fb, 0xf2f3f6, 0xe5e7ec, 0xffffff,
-            0xd8dbe2, 0xe6e8ee, 0xc0c5cf, 0x1d1d1f, 0x424246, 0x6e6e73, 0x007aff, 0x0066d6,
-            0xffffff, 0x28a745, 0xd93025, 0xc47f17, 0xdeecff, 0xf3f4f7, 0xf9fafb, 0xffffff,
+            0xd8dbe2, 0xe6e8ee, 0xc0c5cf, 0x1d1d1f, 0x424246, 0x59595f, 0x0060cc, 0x004da3,
+            0xffffff, 0x1a7f37, 0xc9261c, 0x925408, 0xdeecff, 0xf3f4f7, 0xf9fafb, 0xffffff,
         ],
     },
     PaletteSpec {
@@ -254,12 +254,12 @@ pub(crate) const PALETTES: &[PaletteSpec] = &[
         stage: 0xe5e9f0,
         sidebar: 0xeceff4,
         pane: 0xf9fafc,
-        accent: 0x5e81ac,
+        accent: 0x3b5f8a,
         text: 0x2e3440,
         colors: [
             0xe5e9f0, 0xeceff4, 0xeceff4, 0xf9fafc, 0xf2f4f8, 0xe9edf3, 0xd8dee9, 0xffffff,
-            0xd0d7e3, 0xe0e5ee, 0xb8c2d3, 0x2e3440, 0x434c5e, 0x647087, 0x5e81ac, 0x4c6e98,
-            0xffffff, 0x4f8a5b, 0xbf616a, 0xc28b37, 0xdbe6f3, 0xebeff5, 0xf6f8fb, 0xffffff,
+            0xd0d7e3, 0xe0e5ee, 0xb8c2d3, 0x2e3440, 0x434c5e, 0x4e5b6f, 0x3b5f8a, 0x2f4e73,
+            0xffffff, 0x286b3d, 0xb02e3a, 0x875308, 0xdbe6f3, 0xebeff5, 0xf6f8fb, 0xffffff,
         ],
     },
     PaletteSpec {
@@ -270,12 +270,12 @@ pub(crate) const PALETTES: &[PaletteSpec] = &[
         stage: 0xf2e9e1,
         sidebar: 0xfaf4ed,
         pane: 0xfffaf3,
-        accent: 0xb4637a,
-        text: 0x575279,
+        accent: 0x9c4660,
+        text: 0x454063,
         colors: [
             0xf2e9e1, 0xfaf4ed, 0xfaf4ed, 0xfffaf3, 0xf7efe7, 0xf2e9e1, 0xe9ddd3, 0xffffff,
-            0xdfd3c8, 0xebdfd5, 0xcabbb0, 0x575279, 0x6e6a86, 0x9893a5, 0xb4637a, 0x9d5167,
-            0xffffff, 0x286983, 0xb4637a, 0xea9d34, 0xf3dfe5, 0xf6eee6, 0xfcf6ef, 0xffffff,
+            0xdfd3c8, 0xebdfd5, 0xcabbb0, 0x454063, 0x5c5775, 0x625d78, 0x9c4660, 0x82374e,
+            0xffffff, 0x23637a, 0xb91c1c, 0x8e4c09, 0xf3dfe5, 0xf6eee6, 0xfcf6ef, 0xffffff,
         ],
     },
 ];
@@ -302,7 +302,7 @@ pub(crate) const TERMINAL_SCHEMES: &[TerminalSchemeSpec] = &[
         cursor: 0x7aa2f7,
         ansi: [
             0x15161e, 0xf7768e, 0x9ece6a, 0xe0af68, 0x7aa2f7, 0xbb9af7, 0x7dcfff, 0xa9b1d6,
-            0x414868, 0xf7768e, 0x9ece6a, 0xe0af68, 0x7aa2f7, 0xbb9af7, 0x7dcfff, 0xc0caf5,
+            0x6a76a6, 0xf7768e, 0x9ece6a, 0xe0af68, 0x7aa2f7, 0xbb9af7, 0x7dcfff, 0xc0caf5,
         ],
     },
     TerminalSchemeSpec {
@@ -350,7 +350,7 @@ pub(crate) const TERMINAL_SCHEMES: &[TerminalSchemeSpec] = &[
         cursor: 0x88c0d0,
         ansi: [
             0x3b4252, 0xbf616a, 0xa3be8c, 0xebcb8b, 0x81a1c1, 0xb48ead, 0x88c0d0, 0xe5e9f0,
-            0x4c566a, 0xbf616a, 0xa3be8c, 0xebcb8b, 0x81a1c1, 0xb48ead, 0x8fbcbb, 0xeceff4,
+            0x71819c, 0xbf616a, 0xa3be8c, 0xebcb8b, 0x81a1c1, 0xb48ead, 0x8fbcbb, 0xeceff4,
         ],
     },
     TerminalSchemeSpec {
@@ -433,8 +433,8 @@ pub(crate) const TERMINAL_SCHEMES: &[TerminalSchemeSpec] = &[
         fg: 0x586e75,
         cursor: 0x268bd2,
         ansi: [
-            0x073642, 0xdc322f, 0x859900, 0xb58900, 0x268bd2, 0xd33682, 0x2aa198, 0x657b83,
-            0x586e75, 0xcb4b16, 0x859900, 0xb58900, 0x268bd2, 0x6c71c4, 0x2aa198, 0x002b36,
+            0x073642, 0xc92a27, 0x5c7000, 0x8a6100, 0x1b6ca8, 0xb3266d, 0x1a7870, 0x586e75,
+            0x586e75, 0xb84010, 0x5c7000, 0x8a6100, 0x1b6ca8, 0x5c5fb8, 0x1a7870, 0x002b36,
         ],
     },
 ];
@@ -532,6 +532,11 @@ pub(crate) struct Theme {
     pub green: Hsla,
     pub green_soft: Hsla,
     pub warning: Hsla,
+    pub info: Hsla,
+    pub teal: Hsla,
+    pub violet: Hsla,
+    pub amber: Hsla,
+    pub tip: Hsla,
     pub settings_nav: Hsla,
     pub settings_canvas: Hsla,
     pub settings_group: Hsla,
@@ -580,6 +585,11 @@ impl Theme {
             green: c[17],
             green_soft: c[17].opacity(0.12),
             warning: c[19],
+            info: Hsla::from(rgb(if spec.is_dark { 0x38bdf8 } else { 0x0369a1 })),
+            teal: Hsla::from(rgb(if spec.is_dark { 0x2dd4bf } else { 0x0f766e })),
+            violet: Hsla::from(rgb(if spec.is_dark { 0xa78bfa } else { 0x6d28d9 })),
+            amber: Hsla::from(rgb(if spec.is_dark { 0xf59e0b } else { 0x9a4d08 })),
+            tip: Hsla::from(rgb(if spec.is_dark { 0x3dd68c } else { 0x047857 })),
             settings_nav: c[21],
             settings_canvas: c[22],
             settings_group: c[23],
@@ -596,6 +606,8 @@ pub(crate) fn ui_font(family: &str) -> Font {
         fallbacks: Some(FontFallbacks::from_fonts(vec![
             "Segoe UI".into(),
             "Microsoft YaHei UI".into(),
+            "Yu Gothic UI".into(),
+            "Meiryo UI".into(),
             "HarmonyOS Sans".into(),
             "Noto Sans SC".into(),
             "MiSans".into(),
@@ -654,6 +666,77 @@ mod tests {
             assert_ne!(t.stage, t.pane);
             assert_ne!(t.pane, t.pane_header);
             assert_eq!(AppSettings::palette_is_light(p.id), !p.is_dark);
+        }
+    }
+
+    fn wcag_contrast(fg_hex: u32, bg_hex: u32) -> f64 {
+        fn channel(byte: u8) -> f64 {
+            let c = f64::from(byte) / 255.0;
+            if c <= 0.03928 {
+                c / 12.92
+            } else {
+                ((c + 0.055) / 1.055).powf(2.4)
+            }
+        }
+        fn lum(hex: u32) -> f64 {
+            0.2126 * channel(((hex >> 16) & 0xff) as u8)
+                + 0.7152 * channel(((hex >> 8) & 0xff) as u8)
+                + 0.0722 * channel((hex & 0xff) as u8)
+        }
+        let (l1, l2) = (lum(fg_hex), lum(bg_hex));
+        let (hi, lo) = if l1 >= l2 { (l1, l2) } else { (l2, l1) };
+        (hi + 0.05) / (lo + 0.05)
+    }
+
+    #[test]
+    fn all_palettes_meet_wcag_aa_contrast_and_distinct_semantic_roles() {
+        for p in PALETTES {
+            let surface = p.colors[5];
+            let pane = p.colors[3];
+            let text = p.colors[11];
+            let muted = p.colors[13];
+            let accent = p.colors[14];
+            let accent_fg = p.colors[16];
+            let green = p.colors[17];
+            let danger = p.colors[18];
+            let warning = p.colors[19];
+
+            assert!(
+                wcag_contrast(text, pane) >= 7.0,
+                "{}: text/pane contrast too low",
+                p.id
+            );
+            assert!(
+                wcag_contrast(muted, pane) >= 4.5,
+                "{}: muted/pane contrast too low ({:.2})",
+                p.id,
+                wcag_contrast(muted, pane)
+            );
+            assert!(
+                wcag_contrast(accent_fg, accent) >= 4.5,
+                "{}: accent_fg/accent contrast too low ({:.2})",
+                p.id,
+                wcag_contrast(accent_fg, accent)
+            );
+            assert!(
+                wcag_contrast(danger, surface) >= 4.2,
+                "{}: danger/surface contrast too low ({:.2})",
+                p.id,
+                wcag_contrast(danger, surface)
+            );
+            assert!(
+                wcag_contrast(warning, surface) >= 4.2,
+                "{}: warning/surface contrast too low ({:.2})",
+                p.id,
+                wcag_contrast(warning, surface)
+            );
+            assert!(
+                wcag_contrast(green, surface) >= 4.2,
+                "{}: green/surface contrast too low ({:.2})",
+                p.id,
+                wcag_contrast(green, surface)
+            );
+            assert_ne!(accent, danger, "{}: accent and danger must be distinct", p.id);
         }
     }
 }

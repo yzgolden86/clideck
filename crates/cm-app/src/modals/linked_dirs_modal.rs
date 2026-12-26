@@ -7,7 +7,9 @@ use crate::{
         icons::{Icon, default_folder_color, icon},
     },
 };
-use cm_core::linked_dirs::{LinkedDirError, sync_linked_junctions, validate_linked_dir};
+use cm_core::linked_dirs::{
+    LinkedDirError, sync_linked_junctions_for_shared_dir, validate_linked_dir,
+};
 use gpui::{AnyElement, Context, FontWeight, PathPromptOptions, Window, div, prelude::*, px, rgba};
 use std::path::Path;
 
@@ -27,16 +29,15 @@ impl AppView {
             return;
         };
         let primary_path = self.state.path(&project);
-        self.dropdown = None;
-        self.menu = None;
-        self.workspace.herdr_menu = None;
-        self.modal = Some(Modal::LinkedDirs(Box::new(LinkedDirsState {
-            project_id: project.id,
-            primary_path,
-            linked_dirs: project.linked_dirs,
-            mount_linked_dirs: project.mount_linked_dirs,
-        })));
-        cx.notify();
+        self.open_modal_with_focus(
+            Modal::LinkedDirs(Box::new(LinkedDirsState {
+                project_id: project.id,
+                primary_path,
+                linked_dirs: project.linked_dirs,
+                mount_linked_dirs: project.mount_linked_dirs,
+            })),
+            cx,
+        );
     }
 
     pub fn pick_linked_dir(&mut self, replace_index: Option<usize>, cx: &mut Context<Self>) {
@@ -143,13 +144,31 @@ impl AppView {
         };
         project.linked_dirs = linked_dirs.clone();
         project.mount_linked_dirs = mount_linked_dirs;
-        project.updated_at = cm_core::model::Project::new("", "").updated_at;
+        project.updated_at = cm_core::model::now_timestamp();
 
-        if let Err(err) = sync_linked_junctions(
-            Path::new(&primary_path),
-            &linked_dirs,
-            mount_linked_dirs,
-        ) {
+        let shared_configs = self
+            .state
+            .projects
+            .iter()
+            .map(|candidate| {
+                let effective = if candidate.id == project.id {
+                    &project
+                } else {
+                    candidate
+                };
+                (
+                    std::path::PathBuf::from(cm_core::model::resolve_effective_path(
+                        effective,
+                        &self.state.groups,
+                    )),
+                    effective.linked_dirs.clone(),
+                    effective.mount_linked_dirs,
+                )
+            })
+            .collect::<Vec<_>>();
+        if let Err(err) =
+            sync_linked_junctions_for_shared_dir(Path::new(&primary_path), &shared_configs)
+        {
             self.message(Err(err.to_string()), cx);
             return;
         }
@@ -157,13 +176,7 @@ impl AppView {
         let result = self.state.save_project(&project, true);
         if result.is_ok() {
             if self.workspace.right_drawer == Some(crate::workspace::RightDrawerTab::Files) {
-                self.workspace.file_explorer.set_linked_roots(
-                    linked_dirs
-                        .iter()
-                        .filter(|s| !s.trim().is_empty())
-                        .map(std::path::PathBuf::from)
-                        .collect(),
-                );
+                self.sync_file_explorer_root(cx);
             }
             self.close_modal(window, cx);
             self.message(Ok(tr("关联文件夹已保存").to_owned()), cx);

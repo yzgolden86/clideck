@@ -14,10 +14,10 @@ pub use alacritty_terminal::vte::ansi::CursorShape;
 use cm_pty::conpty::PtyProcess;
 use cm_pty::shell::PtySpawnSpec;
 use std::io::Read;
-#[cfg(windows)]
 use std::io::Write;
+use std::collections::VecDeque;
 use std::sync::{
-    Arc, Mutex,
+    Arc, Condvar, Mutex,
     atomic::{AtomicU64, Ordering},
 };
 use std::thread::JoinHandle;
@@ -76,6 +76,7 @@ pub struct CursorLineInfo {
     pub cells: Vec<(char, usize, usize)>,
     pub wrapped_to_next: bool,
     pub dominant_bg: Option<ColorSnapshot>,
+    pub inverse_cols: Vec<(usize, usize)>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -206,27 +207,107 @@ pub struct TerminalSession {
     events: Arc<Mutex<SessionEvents>>,
     proxy: EventProxy,
     resize_seq: Arc<AtomicU64>,
+    resize_gate: Arc<Mutex<()>>,
     content_generation: Arc<AtomicU64>,
+    scrollback: Arc<Scrollback>,
     reader_thread: Option<JoinHandle<()>>,
+    writer_thread: Option<JoinHandle<()>>,
+    write_queue: Arc<WriteQueue>,
     monitor_thread: Option<JoinHandle<()>>,
     #[cfg(windows)]
     process_id: u32,
-    #[cfg(windows)]
-    writer: Arc<Mutex<std::fs::File>>,
+}
+
+struct WriteQueue {
+    state: Mutex<WriteQueueState>,
+    ready: Condvar,
+}
+
+struct WriteQueueState {
+    pending: VecDeque<Vec<u8>>,
+    queued_bytes: usize,
+    closed: bool,
+    error: Option<String>,
+}
+
+impl WriteQueue {
+    const MAX_QUEUED_BYTES: usize = 1024 * 1024;
+
+    fn new() -> Self {
+        Self {
+            state: Mutex::new(WriteQueueState {
+                pending: VecDeque::new(),
+                queued_bytes: 0,
+                closed: false,
+                error: None,
+            }),
+            ready: Condvar::new(),
+        }
+    }
+
+    fn enqueue(&self, bytes: &[u8]) -> Result<(), String> {
+        if bytes.is_empty() { return Ok(()); }
+        if bytes.len() > Self::MAX_QUEUED_BYTES {
+            return Err("PTY write exceeds the 1 MiB queue limit".into());
+        }
+        let mut state = self.state.lock().map_err(|_| "PTY write queue poisoned".to_string())?;
+        if state.closed {
+            return Err(state.error.clone().unwrap_or_else(|| "PTY write queue closed".into()));
+        }
+        if state.queued_bytes.saturating_add(bytes.len()) > Self::MAX_QUEUED_BYTES {
+            return Err("PTY write queue is full".into());
+        }
+        state.queued_bytes += bytes.len();
+        state.pending.push_back(bytes.to_vec());
+        self.ready.notify_one();
+        Ok(())
+    }
+
+    fn next(&self) -> Option<Vec<u8>> {
+        let mut state = self.state.lock().ok()?;
+        loop {
+            if let Some(bytes) = state.pending.pop_front() {
+                state.queued_bytes = state.queued_bytes.saturating_sub(bytes.len());
+                return Some(bytes);
+            }
+            if state.closed { return None; }
+            state = self.ready.wait(state).ok()?;
+        }
+    }
+
+    fn close(&self) {
+        if let Ok(mut state) = self.state.lock() {
+            state.closed = true;
+            self.ready.notify_all();
+        }
+    }
+
+    fn fail(&self, error: String) {
+        if let Ok(mut state) = self.state.lock() {
+            state.closed = true;
+            state.error = Some(error);
+            state.pending.clear();
+            state.queued_bytes = 0;
+            self.ready.notify_all();
+        }
+    }
 }
 
 #[derive(Clone)]
 pub struct TerminalResizeHandle {
     terminal: Arc<Mutex<Term<EventProxy>>>,
+    scrollback: Arc<Scrollback>,
     process: Arc<Mutex<Option<PtyProcess>>>,
     events: Arc<Mutex<SessionEvents>>,
     proxy: EventProxy,
     resize_seq: Arc<AtomicU64>,
+    resize_gate: Arc<Mutex<()>>,
     content_generation: Arc<AtomicU64>,
 }
 
 impl TerminalResizeHandle {
     pub fn next_seq(&self) -> u64 {
+        let _guard = self.resize_gate.lock().ok();
         self.resize_seq.fetch_add(1, Ordering::AcqRel) + 1
     }
 
@@ -235,26 +316,15 @@ impl TerminalResizeHandle {
     }
 
     fn resize_to_if_latest(&self, seq: u64, cols: u16, rows: u16) -> Result<bool, String> {
-        if !self.is_latest(seq) {
-            return Ok(false);
-        }
-        if let Ok(mut events) = self.events.lock() {
-            if let Some(size) = events.size.as_mut() {
-                size.num_cols = cols;
-                size.num_lines = rows;
-            }
-        }
-        self.terminal
+        let _resize_guard = self
+            .resize_gate
             .lock()
-            .map_err(|_| "terminal lock poisoned".to_string())?
-            .resize(alacritty_terminal::term::test::TermSize::new(
-                cols as usize,
-                rows as usize,
-            ));
-        self.content_generation.fetch_add(1, Ordering::Release);
+            .map_err(|_| "resize gate poisoned".to_string())?;
         if !self.is_latest(seq) {
             return Ok(false);
         }
+        let cols = cols.max(1);
+        let rows = rows.max(1);
         let process = self
             .process
             .lock()
@@ -266,6 +336,28 @@ impl TerminalResizeHandle {
             .as_ref()
             .ok_or_else(|| "PTY process closed".to_string())?
             .resize(cols, rows)?;
+        drop(process);
+        let mut terminal = self
+            .terminal
+            .lock()
+            .map_err(|_| "terminal lock poisoned".to_string())?;
+        if !self.is_latest(seq) {
+            return Ok(false);
+        }
+        if let Ok(mut events) = self.events.lock() {
+            if let Some(size) = events.size.as_mut() {
+                size.num_cols = cols;
+                size.num_lines = rows;
+            }
+        }
+        self.scrollback.update(&mut terminal, |terminal| {
+            terminal.resize(alacritty_terminal::term::test::TermSize::new(
+                cols as usize,
+                rows as usize,
+            ));
+        });
+        drop(terminal);
+        self.content_generation.fetch_add(1, Ordering::Release);
         Ok(true)
     }
 
@@ -328,8 +420,7 @@ impl TerminalSession {
         let process_id = process.process_id();
         #[cfg(windows)]
         let waiter = process.exit_waiter()?;
-        #[cfg(windows)]
-        let writer = Arc::new(Mutex::new(process.clone_writer().map_err(|e|e.to_string())?));
+        let writer = process.take_writer()?;
         let reader = process
             .take_reader()
             .ok_or_else(|| "PTY reader unavailable".to_string())?;
@@ -356,10 +447,23 @@ impl TerminalSession {
         let proxy_for_thread = proxy.clone();
         let content_generation = Arc::new(AtomicU64::new(1));
         let content_generation_for_reader = Arc::clone(&content_generation);
-        #[cfg(not(windows))]
-        let process_for_reader = Arc::clone(&process);
-        #[cfg(windows)]
-        let writer_for_reader = writer.clone();
+        let scrollback = Arc::new(Scrollback::new(scrollback));
+        let reader_scrollback = Arc::clone(&scrollback);
+        let write_queue = Arc::new(WriteQueue::new());
+        let queue_for_writer = Arc::clone(&write_queue);
+        let writer_thread = std::thread::Builder::new()
+            .name("cm-terminal-writer".into())
+            .spawn(move || {
+                let mut writer = writer;
+                while let Some(bytes) = queue_for_writer.next() {
+                    if let Err(error) = writer.write_all(&bytes) {
+                        queue_for_writer.fail(error.to_string());
+                        break;
+                    }
+                }
+            })
+            .map_err(|error| error.to_string())?;
+        let queue_for_reader = Arc::clone(&write_queue);
         let reader_thread = std::thread::Builder::new()
             .name("cm-terminal-reader".into())
             .spawn(move || {
@@ -379,7 +483,7 @@ impl TerminalSession {
                                     events.output_bytes.saturating_add(count as u64);
                             }
                             if let Ok(mut terminal) = terminal_for_thread.lock() {
-                                parser.advance(&mut *terminal, &buffer[..count]);
+                                reader_scrollback.advance(&mut terminal, &mut parser, &buffer[..count]);
                                 content_generation_for_reader.fetch_add(1, Ordering::Release);
                             }
                             let replies = proxy_for_thread
@@ -393,20 +497,8 @@ impl TerminalSession {
                                 })
                                 .unwrap_or_default();
                             if !replies.is_empty() {
-                                #[cfg(windows)]
-                                if let Ok(mut writer) = writer_for_reader.lock() {
-                                    for reply in replies {
-                                        let _ = writer.write_all(reply.as_bytes());
-                                    }
-                                    let _ = writer.flush();
-                                }
-                                #[cfg(not(windows))]
-                                if let Ok(mut process) = process_for_reader.lock() {
-                                    if let Some(process) = process.as_mut() {
-                                        for reply in replies {
-                                            let _ = process.write_input(reply.as_bytes());
-                                        }
-                                    }
+                                for reply in replies {
+                                    let _ = queue_for_reader.enqueue(reply.as_bytes());
                                 }
                             }
                             if parser.sync_bytes_count() == 0 {
@@ -419,6 +511,8 @@ impl TerminalSession {
             })
             .map_err(|error| error.to_string())?;
         let process_for_monitor = Arc::clone(&process);
+        let queue_for_monitor = Arc::clone(&write_queue);
+        let events_for_monitor = Arc::clone(&events);
         let state_for_monitor = Arc::clone(&state);
         let proxy_for_monitor = proxy.clone();
         let monitor_thread = std::thread::Builder::new()
@@ -426,6 +520,8 @@ impl TerminalSession {
             .spawn(move || {
                 #[cfg(windows)] {
                     let code = waiter.wait().ok();
+                    wait_for_output_drain(&events_for_monitor);
+                    queue_for_monitor.close();
                     if let Ok(mut state) = state_for_monitor.lock() {
                         *state = SessionState::Exited(code);
                     }
@@ -442,6 +538,8 @@ impl TerminalSession {
                         Err(_) => Some(-1),
                     };
                     if let Some(code) = status {
+                        wait_for_output_drain(&events_for_monitor);
+                        queue_for_monitor.close();
                         if let Ok(mut process) = process_for_monitor.lock() {
                             process.take();
                         }
@@ -473,30 +571,23 @@ impl TerminalSession {
             events,
             proxy,
             resize_seq: Arc::new(AtomicU64::new(0)),
+            resize_gate: Arc::new(Mutex::new(())),
             content_generation,
+            scrollback,
             reader_thread: Some(reader_thread),
+            writer_thread: Some(writer_thread),
+            write_queue,
             monitor_thread: Some(monitor_thread),
             #[cfg(windows)]
             process_id,
-            #[cfg(windows)]
-            writer,
         })
     }
 
     pub fn write_bytes(&self, bytes: &[u8]) -> Result<(), String> {
-        #[cfg(windows)] {
-            if !matches!(self.state(), SessionState::Running) { return Err("PTY process closed".into()); }
-            return self.writer.lock().map_err(|e|e.to_string())?
-                .write_all(bytes).map_err(|e|e.to_string());
+        if !matches!(self.state(), SessionState::Running) {
+            return Err("PTY process closed".into());
         }
-        #[cfg(not(windows))]
-        self.process
-            .lock()
-            .map_err(|_| "PTY process lock poisoned".to_string())?
-            .as_mut()
-            .ok_or_else(|| "PTY process closed".to_string())?
-            .write_input(bytes)
-            .map_err(|error| error.to_string())
+        self.write_queue.enqueue(bytes)
     }
 
     pub fn write_str(&self, text: &str) -> Result<(), String> {
@@ -537,8 +628,7 @@ impl TerminalSession {
         let Ok(terminal) = self.terminal.lock() else {
             return false;
         };
-        !terminal.mode().contains(TermMode::ALT_SCREEN)
-            && looks_like_windows_shell_prompt(&cursor_line(&terminal))
+        at_bare_windows_shell_prompt(&terminal)
     }
 
     pub fn disarm_stale_input_modes(&self) -> Result<(), String> {
@@ -546,8 +636,7 @@ impl TerminalSession {
             .terminal
             .lock()
             .map_err(|_| "terminal lock poisoned".to_string())?;
-        let should_disarm = !terminal.mode().contains(TermMode::ALT_SCREEN)
-            && looks_like_windows_shell_prompt(&cursor_line(&terminal));
+        let should_disarm = at_bare_windows_shell_prompt(&terminal);
         if should_disarm {
             disarm_stale_input_modes(&mut terminal);
         }
@@ -584,10 +673,12 @@ impl TerminalSession {
     pub fn resize_handle(&self) -> TerminalResizeHandle {
         TerminalResizeHandle {
             terminal: Arc::clone(&self.terminal),
+            scrollback: Arc::clone(&self.scrollback),
             process: Arc::clone(&self.process),
             events: Arc::clone(&self.events),
             proxy: self.proxy.clone(),
             resize_seq: Arc::clone(&self.resize_seq),
+            resize_gate: Arc::clone(&self.resize_gate),
             content_generation: Arc::clone(&self.content_generation),
         }
     }
@@ -698,6 +789,20 @@ impl TerminalSession {
 
     pub fn clear_screen(&self) -> Result<(), String> { self.write_bytes(b"\x0c") }
 
+    pub fn display_offset(&self) -> usize {
+        self.terminal
+            .lock()
+            .map_or(0, |terminal| terminal.grid().display_offset())
+    }
+
+    pub fn grid_size(&self) -> Option<(u16, u16)> {
+        let terminal = self.terminal.lock().ok()?;
+        Some((
+            terminal.grid().columns() as u16,
+            terminal.grid().screen_lines() as u16,
+        ))
+    }
+
     pub fn scroll_display(&self, delta_lines: i32) -> Result<(), String> {
         self.terminal
             .lock()
@@ -726,11 +831,13 @@ impl TerminalSession {
     }
 
     pub fn scroll_to_bottom(&self) -> Result<(), String> {
-        self.terminal
+        let mut terminal = self.terminal
             .lock()
-            .map_err(|_| "terminal lock poisoned".to_string())?
-            .scroll_display(Scroll::Bottom);
-        self.content_generation.fetch_add(1, Ordering::Release);
+            .map_err(|_| "terminal lock poisoned".to_string())?;
+        if terminal.grid().display_offset() != 0 {
+            terminal.scroll_display(Scroll::Bottom);
+            self.content_generation.fetch_add(1, Ordering::Release);
+        }
         Ok(())
     }
 
@@ -741,7 +848,7 @@ impl TerminalSession {
             .map_err(|_| "terminal lock poisoned".to_string())?;
         let rows = terminal.grid().screen_lines() as i32;
         let history = terminal.grid().history_size() as i32;
-        let desired_top = (target_line - rows / 3).clamp(-history, 0);
+        let desired_top = target_line.saturating_sub(rows / 3).clamp(-history, 0);
         let desired_offset = (-desired_top).clamp(0, history) as usize;
         let current_offset = terminal.grid().display_offset() as i32;
         let delta = desired_offset as i32 - current_offset;
@@ -752,15 +859,13 @@ impl TerminalSession {
         Ok(())
     }
 
-    /// Returns the monotonic absolute scrollback-aware row coordinate of the cursor
-    /// (`history_size + cursor.line`) along with the trimmed text currently on the cursor's line.
     pub fn cursor_anchor(&self) -> (i64, String) {
         let Ok(terminal) = self.terminal.lock() else {
             return (0, String::new());
         };
         let grid = terminal.grid();
         let line = grid.cursor.point.line;
-        let abs_line = grid.history_size() as i64 + line.0 as i64;
+        let abs_line = self.scrollback.absolute_line(&terminal, line.0);
         let cols = grid.columns();
         let mut text = String::with_capacity(cols);
         for col in 0..cols {
@@ -776,17 +881,13 @@ impl TerminalSession {
         (abs_line, text.trim().to_string())
     }
 
-    /// Returns the current monotonic absolute row coordinate (`history_size + cursor.line`).
     pub fn current_abs_line(&self) -> i64 {
         let Ok(terminal) = self.terminal.lock() else {
             return 0;
         };
-        let grid = terminal.grid();
-        grid.history_size() as i64 + grid.cursor.point.line.0 as i64
+        self.scrollback.absolute_line(&terminal, terminal.grid().cursor.point.line.0)
     }
 
-    /// Scroll to a recorded timeline anchor (`abs_line = history_size + cursor.line` at event time),
-    /// optionally refining the exact row via nearest text match in scrollback.
     pub fn scroll_to_abs_line(
         &self,
         abs_line: i64,
@@ -797,11 +898,6 @@ impl TerminalSession {
             let chars: Vec<char> = first_line.chars().take(36).collect();
             (chars.len() >= 4).then(|| chars.into_iter().collect())
         });
-        let matches = snippet
-            .as_deref()
-            .map(|q| self.search_matches(q))
-            .unwrap_or_default();
-
         let mut terminal = self
             .terminal
             .lock()
@@ -815,12 +911,7 @@ impl TerminalSession {
         }
         let rows = terminal.grid().screen_lines() as i32;
         let history = terminal.grid().history_size() as i64;
-        let estimated = (abs_line - history).clamp(-history, (rows - 1).max(0) as i64) as i32;
-        let target_line = matches
-            .iter()
-            .map(|&(line, _, _)| line)
-            .min_by_key(|&line| ((line as i64 + history) - abs_line).abs())
-            .unwrap_or(estimated);
+        let target_line = self.scrollback.locate(&terminal, abs_line, snippet.as_deref());
 
         let history_i32 = history.min(i32::MAX as i64) as i32;
         let desired_top = (target_line - rows / 4).clamp(-history_i32, 0);
@@ -889,52 +980,7 @@ impl TerminalSession {
         let Ok(terminal) = self.terminal.lock() else {
             return Vec::new();
         };
-        let grid = terminal.grid();
-        let columns = grid.columns();
-        let rows = grid.screen_lines() as i32;
-        let history = grid.history_size() as i32;
-        let needle_chars: Vec<char> = needle.chars().collect();
-        let mut matches = Vec::new();
-        for line_idx in -history..rows {
-            let line = Line(line_idx);
-            let mut row_chars: Vec<(char, usize, usize)> = Vec::with_capacity(columns);
-            for col in 0..columns {
-                let cell = &grid[line][Column(col)];
-                if cell
-                    .flags
-                    .intersects(Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER)
-                {
-                    continue;
-                }
-                let span = if cell.flags.contains(Flags::WIDE_CHAR) {
-                    2
-                } else {
-                    1
-                };
-                for lc in cell.c.to_lowercase() {
-                    row_chars.push((lc, col, span));
-                }
-            }
-            if row_chars.len() < needle_chars.len() {
-                continue;
-            }
-            let mut i = 0;
-            while i + needle_chars.len() <= row_chars.len() {
-                if (0..needle_chars.len()).all(|k| row_chars[i + k].0 == needle_chars[k]) {
-                    let start_col = row_chars[i].1;
-                    let last = row_chars[i + needle_chars.len() - 1];
-                    let end_col = last.1 + last.2;
-                    matches.push((line_idx, start_col, end_col.saturating_sub(start_col).max(1)));
-                    if matches.len() >= 500 {
-                        return matches;
-                    }
-                    i += needle_chars.len();
-                } else {
-                    i += 1;
-                }
-            }
-        }
-        matches
+        search_matches_in_terminal(&terminal, &needle)
     }
 
     pub fn set_selection(&self, start: Point, end: Point) -> Result<(), String> {
@@ -942,25 +988,40 @@ impl TerminalSession {
             .terminal
             .lock()
             .map_err(|_| "terminal lock poisoned".to_string())?;
-        terminal.selection = Some(Selection::new(SelectionType::Simple, start, Side::Left));
+        let (lo, hi) = if (start.line.0, start.column.0) <= (end.line.0, end.column.0) {
+            (start, end)
+        } else {
+            (end, start)
+        };
+        terminal.selection = Some(Selection::new(SelectionType::Simple, lo, Side::Left));
         if let Some(selection) = terminal.selection.as_mut() {
-            selection.update(end, Side::Right);
+            selection.update(hi, Side::Right);
         }
         self.content_generation.fetch_add(1, Ordering::Release);
         Ok(())
     }
 
     pub fn clear_selection(&self) -> Result<(), String> {
-        self.terminal
+        let mut terminal = self.terminal
             .lock()
-            .map_err(|_| "terminal lock poisoned".to_string())?
-            .selection = None;
-        self.content_generation.fetch_add(1, Ordering::Release);
+            .map_err(|_| "terminal lock poisoned".to_string())?;
+        if terminal.selection.is_some() {
+            terminal.selection = None;
+            self.content_generation.fetch_add(1, Ordering::Release);
+        }
         Ok(())
     }
 
     pub fn selected_text(&self) -> Option<String> {
         self.terminal.lock().ok()?.selection_to_string()
+    }
+
+    pub fn take_selected_text(&self) -> Option<String> {
+        let mut terminal = self.terminal.lock().ok()?;
+        let text = terminal.selection_to_string().filter(|text| !text.is_empty())?;
+        terminal.selection = None;
+        self.content_generation.fetch_add(1, Ordering::Release);
+        Some(text)
     }
 
     pub fn state(&self) -> SessionState {
@@ -1017,6 +1078,18 @@ impl TerminalSession {
         }
         Ok(())
     }
+
+    pub fn terminate(&self) -> Result<(), String> {
+        if let Some(process) = self
+            .process
+            .lock()
+            .map_err(|_| "PTY process lock poisoned".to_string())?
+            .as_ref()
+        {
+            process.kill()?;
+        }
+        Ok(())
+    }
 }
 
 pub fn looks_like_windows_shell_prompt(line: &str) -> bool {
@@ -1038,21 +1111,46 @@ pub fn looks_like_windows_shell_prompt(line: &str) -> bool {
         && trimmed.contains('>')
 }
 
-fn cursor_line(terminal: &Term<EventProxy>) -> String {
+fn is_bare_windows_shell_prompt(line: &str) -> bool {
+    let Some(prefix) = line.trim_end().strip_suffix('>') else {
+        return false;
+    };
+    if prefix == "PS" {
+        return true;
+    }
+    let path = prefix.strip_prefix("PS ").unwrap_or(prefix);
+    !path.contains(['>', '<', '|'])
+        && matches!(path.as_bytes(), [drive, b':', b'\\' | b'/', ..] if drive.is_ascii_alphabetic())
+}
+
+fn at_bare_windows_shell_prompt(terminal: &Term<EventProxy>) -> bool {
+    if terminal.mode().contains(TermMode::ALT_SCREEN) || !terminal.mode().contains(TermMode::SHOW_CURSOR) {
+        return false;
+    }
     let grid = terminal.grid();
-    let line = grid.cursor.point.line;
+    let cursor = grid.cursor.point;
     let mut text = String::with_capacity(grid.columns());
     for col in 0..grid.columns() {
-        let cell = &grid[line][Column(col)];
-        if cell
+        let cell = &grid[cursor.line][Column(col)];
+        if cell.flags.contains(Flags::INVERSE)
+            || cell.bg != Color::Named(NamedColor::Background)
+            || (col >= cursor.column.0 && !cell.c.is_whitespace())
+        {
+            return false;
+        }
+        if !cell
             .flags
             .intersects(Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER)
         {
-            continue;
+            text.push(cell.c);
         }
-        text.push(cell.c);
     }
-    text.trim().to_string()
+    if !is_bare_windows_shell_prompt(&text) {
+        return false;
+    }
+    (cursor.line.0 + 1..grid.screen_lines() as i32).all(|line| {
+        (0..grid.columns()).all(|col| grid[Line(line)][Column(col)].c.is_whitespace())
+    })
 }
 
 fn disarm_stale_input_modes(terminal: &mut Term<EventProxy>) {
@@ -1073,6 +1171,127 @@ fn disarm_stale_input_modes(terminal: &mut Term<EventProxy>) {
     ] {
         <Term<EventProxy> as Handler>::unset_private_mode(terminal, PrivateMode::from(mode));
     }
+}
+
+struct Scrollback {
+    limit: usize,
+    evicted: AtomicU64,
+}
+
+impl Scrollback {
+    const CHUNK: usize = 512;
+
+    fn new(limit: usize) -> Self {
+        Self { limit, evicted: AtomicU64::new(0) }
+    }
+
+    fn advance(
+        &self,
+        terminal: &mut Term<EventProxy>,
+        parser: &mut alacritty_terminal::vte::ansi::Processor<
+            alacritty_terminal::vte::ansi::StdSyncHandler,
+        >,
+        bytes: &[u8],
+    ) {
+        for chunk in bytes.chunks(Self::CHUNK) {
+            self.update(terminal, |terminal| parser.advance(terminal, chunk));
+        }
+    }
+
+    fn update(&self, terminal: &mut Term<EventProxy>, change: impl FnOnce(&mut Term<EventProxy>)) {
+        if !terminal.mode().contains(TermMode::ALT_SCREEN) {
+            let reserve = Self::CHUNK.max(terminal.grid().screen_lines());
+            terminal.grid_mut().update_history(self.limit.saturating_add(reserve));
+        }
+        change(terminal);
+        if !terminal.mode().contains(TermMode::ALT_SCREEN) {
+            let dropped = terminal.grid().history_size().saturating_sub(self.limit);
+            terminal.grid_mut().update_history(self.limit);
+            if dropped != 0 {
+                self.evicted.fetch_add(dropped as u64, Ordering::Relaxed);
+            }
+        }
+    }
+
+    fn absolute_line(&self, terminal: &Term<EventProxy>, line: i32) -> i64 {
+        self.evicted.load(Ordering::Relaxed) as i64 + terminal.grid().history_size() as i64 + line as i64
+    }
+
+    fn locate(&self, terminal: &Term<EventProxy>, absolute: i64, snippet: Option<&str>) -> i32 {
+        let grid = terminal.grid();
+        let first = -(grid.history_size() as i32);
+        let last = grid.screen_lines() as i32 - 1;
+        let estimated = absolute.saturating_sub(self.absolute_line(terminal, 0))
+            .clamp(first as i64, last as i64) as i32;
+        let Some(snippet) = snippet.filter(|text| !text.is_empty()) else {
+            return estimated;
+        };
+        let needle = snippet.to_lowercase();
+        let mut text = String::with_capacity(grid.columns());
+        for distance in 0..=(last - estimated).max(estimated - first) {
+            for line in [estimated + distance, estimated - distance] {
+                if !(first..=last).contains(&line) {
+                    continue;
+                }
+                text.clear();
+                for column in 0..grid.columns() {
+                    let cell = &grid[Line(line)][Column(column)];
+                    if !cell.flags.intersects(Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER) {
+                        text.extend(cell.c.to_lowercase());
+                    }
+                }
+                if text.contains(&needle) {
+                    return line;
+                }
+            }
+        }
+        estimated
+    }
+}
+
+fn search_matches_in_terminal(terminal: &Term<EventProxy>, needle: &str) -> Vec<(i32, usize, usize)> {
+    if needle.is_empty() {
+        return Vec::new();
+    }
+    let grid = terminal.grid();
+    let columns = grid.columns();
+    let rows = grid.screen_lines() as i32;
+    let history = grid.history_size() as i32;
+    let end = rows - grid.display_offset() as i32;
+    let needle_chars: Vec<char> = needle.chars().collect();
+    let mut matches = Vec::new();
+    let mut row_chars = Vec::with_capacity(columns);
+    for line_idx in (-history..end).rev().chain((end..rows).rev()) {
+        let line = Line(line_idx);
+        row_chars.clear();
+        for col in 0..columns {
+            let cell = &grid[line][Column(col)];
+            if cell.flags.intersects(Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER) {
+                continue;
+            }
+            let span = if cell.flags.contains(Flags::WIDE_CHAR) { 2 } else { 1 };
+            for character in cell.c.to_lowercase() {
+                row_chars.push((character, col, span));
+            }
+        }
+        let mut end = row_chars.len();
+        while end >= needle_chars.len() {
+            let start = end - needle_chars.len();
+            if row_chars[start..end].iter().map(|entry| entry.0).eq(needle_chars.iter().copied()) {
+                let start_col = row_chars[start].1;
+                let last = row_chars[end - 1];
+                let span = (last.1 + last.2).saturating_sub(start_col).max(1);
+                matches.push((line_idx, start_col, span));
+                if matches.len() == 500 {
+                    return matches;
+                }
+                end = start;
+            } else {
+                end -= 1;
+            }
+        }
+    }
+    matches
 }
 
 /// Characters that Windows `System32\conhost.exe` ConPTY mangles into a `VK_MENU`
@@ -1122,8 +1341,7 @@ fn prepare_text_input(terminal: &mut Term<EventProxy>, text: &str) -> String {
             return text.to_owned();
         }
         if terminal.mode().contains(TermMode::BRACKETED_PASTE)
-            && !terminal.mode().contains(TermMode::ALT_SCREEN)
-            && looks_like_windows_shell_prompt(&cursor_line(terminal))
+            && at_bare_windows_shell_prompt(terminal)
         {
             disarm_stale_input_modes(terminal);
         }
@@ -1148,8 +1366,7 @@ fn prepare_text_input(terminal: &mut Term<EventProxy>, text: &str) -> String {
 
 fn prepare_paste(terminal: &mut Term<EventProxy>, text: &str) -> String {
     if terminal.mode().contains(TermMode::BRACKETED_PASTE)
-        && !terminal.mode().contains(TermMode::ALT_SCREEN)
-        && looks_like_windows_shell_prompt(&cursor_line(terminal))
+        && at_bare_windows_shell_prompt(terminal)
     {
         disarm_stale_input_modes(terminal);
     }
@@ -1177,6 +1394,7 @@ fn terminal_modes(mode: TermMode) -> TerminalModes {
 
 impl Drop for TerminalSession {
     fn drop(&mut self) {
+        self.write_queue.close();
         if let Ok(mut process) = self.process.lock() {
             process.take();
         }
@@ -1186,6 +1404,25 @@ impl Drop for TerminalSession {
         if let Some(thread) = self.monitor_thread.take() {
             let _ = thread.join();
         }
+        if let Some(thread) = self.writer_thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+fn wait_for_output_drain(events: &Arc<Mutex<SessionEvents>>) {
+    let deadline = Instant::now() + Duration::from_millis(150);
+    loop {
+        let now = Instant::now();
+        let quiet = events
+            .lock()
+            .ok()
+            .and_then(|events| events.last_output_at)
+            .is_none_or(|last_output| now.duration_since(last_output) >= Duration::from_millis(30));
+        if quiet || now >= deadline {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
     }
 }
 
@@ -1247,12 +1484,13 @@ fn extract_cursor_region_lines(
     let r = radius.min(rows as usize) as i32;
     let start = (center_line - r).max(0);
     let end = (center_line + r).min(rows - 1);
-    let min_bg_cells = (cols / 2).max(4);
+    let min_bg_cells = (cols * 40 / 100).max(4);
     let mut out = Vec::with_capacity((end - start + 1) as usize);
     for line_idx in start..=end {
         let line = Line(line_idx);
         let mut cells = Vec::with_capacity(cols);
         let mut bg_counts: Vec<(ColorSnapshot, usize)> = Vec::new();
+        let mut inverse_cols: Vec<(usize, usize)> = Vec::new();
         for col in 0..cols {
             let cell = &grid[line][Column(col)];
             if let Some(bg) = color_snapshot(cell.bg) {
@@ -1273,6 +1511,9 @@ fn extract_cursor_region_lines(
             } else {
                 1
             };
+            if cell.flags.contains(Flags::INVERSE) {
+                inverse_cols.push((col, span));
+            }
             cells.push((cell.c, col, span));
         }
         let wrapped_to_next = grid[line][Column(cols - 1)]
@@ -1288,6 +1529,7 @@ fn extract_cursor_region_lines(
             cells,
             wrapped_to_next,
             dominant_bg,
+            inverse_cols,
         });
     }
     out
@@ -1464,6 +1706,184 @@ mod tests {
     fn terminal_resize_handle_is_send_and_sync() {
         fn assert_send_sync<T: Send + Sync>() {}
         assert_send_sync::<TerminalResizeHandle>();
+    }
+
+    #[test]
+    fn search_matches_keep_the_latest_500_results_in_reverse_display_order() {
+        let events = Arc::new(Mutex::new(SessionEvents::default()));
+        let proxy = EventProxy { events, wake: None };
+        let size = alacritty_terminal::term::test::TermSize::new(24, 4);
+        let mut terminal = Term::new(
+            Config { scrolling_history: 600, ..Config::default() },
+            &size,
+            proxy,
+        );
+        let mut parser: alacritty_terminal::vte::ansi::Processor<
+            alacritty_terminal::vte::ansi::StdSyncHandler,
+        > = alacritty_terminal::vte::ansi::Processor::new();
+        for _ in 0..520 {
+            parser.advance(&mut terminal, b"needle\r\n");
+        }
+
+        let matches = search_matches_in_terminal(&terminal, "needle");
+        assert_eq!(matches.len(), 500);
+        assert_eq!(matches[0], (2, 0, 6));
+        assert_eq!(matches[499], (-497, 0, 6));
+        assert!(matches.windows(2).all(|pair| pair[0].0 >= pair[1].0));
+        terminal.scroll_display(Scroll::Delta(20));
+        assert_eq!(search_matches_in_terminal(&terminal, "needle")[0], (-17, 0, 6));
+        terminal.scroll_display(Scroll::Bottom);
+        parser.advance(&mut terminal, "中A中a".as_bytes());
+        assert_eq!(search_matches_in_terminal(&terminal, "中a"), [(3, 3, 3), (3, 0, 3)]);
+    }
+
+    #[test]
+    fn evicted_line_anchors_advance_after_history_reaches_its_cap() {
+        let session = test_session();
+        let mut parser = alacritty_terminal::vte::ansi::Processor::new();
+        let advance = |parser: &mut _, bytes: &[u8]| {
+            let mut terminal = session.terminal.lock().unwrap();
+            session.scrollback.advance(&mut terminal, parser, bytes);
+        };
+        advance(&mut parser, &b"output\r\n".repeat(4_100));
+        advance(&mut parser, b"repeat me");
+        let (anchor, text) = session.cursor_anchor();
+        assert_eq!((anchor, text.as_str()), (4_100, "repeat me"));
+        advance(&mut parser, &b"\r\nrepeat me".repeat(510));
+        assert_eq!(session.current_abs_line(), 4_610);
+        assert_eq!(session.snapshot().unwrap().scrollback_lines, 4_000);
+        for snippet in [None, Some("REPEAT ME")] {
+            let result = session.scroll_to_abs_line(anchor, snippet).unwrap();
+            assert_eq!(result.target_line, 3 - 510);
+            assert_eq!(result.display_offset, 508);
+        }
+        advance(&mut parser, b"\x1b[?1049h");
+        advance(&mut parser, &b"\r\n".repeat(900));
+        advance(&mut parser, b"\x1b[?1049l");
+        assert_eq!(session.current_abs_line(), 4_610);
+        advance(&mut parser, b"\r1234567890123456789012345");
+        assert_eq!(session.current_abs_line(), 4_611);
+        advance(&mut parser, b"\x1b[2S");
+        assert_eq!(session.current_abs_line(), 4_613);
+        advance(&mut parser, b"\x1b[2;4r\x1b[4;1H\n\n");
+        assert_eq!(session.current_abs_line(), 4_613);
+    }
+
+    fn test_session() -> TerminalSession {
+        let events = Arc::new(Mutex::new(SessionEvents::default()));
+        let proxy = EventProxy { events: Arc::clone(&events), wake: None };
+        let terminal = Term::new(
+            Config { scrolling_history: 4_000, kitty_keyboard: true, ..Config::default() },
+            &alacritty_terminal::term::test::TermSize::new(24, 4),
+            proxy.clone(),
+        );
+        TerminalSession {
+            terminal: Arc::new(Mutex::new(terminal)),
+            process: Arc::new(Mutex::new(None)),
+            state: Arc::new(Mutex::new(SessionState::Running)),
+            events,
+            proxy,
+            resize_seq: Arc::new(AtomicU64::new(0)),
+            resize_gate: Arc::new(Mutex::new(())),
+            content_generation: Arc::new(AtomicU64::new(1)),
+            scrollback: Arc::new(Scrollback::new(4_000)),
+            reader_thread: None,
+            writer_thread: None,
+            write_queue: Arc::new(WriteQueue::new()),
+            monitor_thread: None,
+            #[cfg(windows)]
+            process_id: 0,
+        }
+    }
+
+    #[test]
+    fn clearing_empty_selection_and_scrolling_to_bottom_do_not_bump_generation() {
+        let session = test_session();
+        let mut parser = alacritty_terminal::vte::ansi::Processor::new();
+        session.scrollback.advance(&mut session.terminal.lock().unwrap(), &mut parser, b"first\r\nsecond\r\nthird\r\nlast\r\n");
+        let generation = session.generation();
+        session.clear_selection().unwrap();
+        session.scroll_to_bottom().unwrap();
+        assert_eq!(session.generation(), generation);
+
+        session.select_cells((0, 0), (0, 3)).unwrap();
+        let selected_generation = session.generation();
+        session.clear_selection().unwrap();
+        assert!(session.generation() > selected_generation);
+        let cleared_generation = session.generation();
+        session.clear_selection().unwrap();
+        assert_eq!(session.generation(), cleared_generation);
+        session.scroll_to_top().unwrap();
+        let scrolled = session.generation();
+        assert_eq!(session.display_offset(), 1);
+        session.scroll_to_bottom().unwrap();
+        assert_eq!(session.display_offset(), 0);
+        assert_eq!(session.generation(), scrolled + 1);
+        session.scroll_to_bottom().unwrap();
+        assert_eq!(session.generation(), scrolled + 1);
+    }
+
+    #[test]
+    fn ctrl_c_consumes_a_reverse_selection_once_then_allows_interrupt() {
+        let session = test_session();
+        let mut parser = alacritty_terminal::vte::ansi::Processor::new();
+        session.scrollback.advance(
+            &mut session.terminal.lock().unwrap(),
+            &mut parser,
+            b"first\r\nsecond",
+        );
+        session.select_cells((0, 4), (0, 0)).unwrap();
+        assert_eq!(session.take_selected_text().as_deref(), Some("first"));
+        assert!(session.selected_text().is_none());
+        let generation = session.generation();
+        assert_eq!(session.take_selected_text(), None);
+        assert_eq!(session.generation(), generation);
+        session.select_cells((1, 2), (0, 3)).unwrap();
+        assert_eq!(session.take_selected_text().as_deref(), Some("st\nsec"));
+    }
+
+    #[test]
+    fn failed_resize_does_not_commit_the_grid() {
+        let session = test_session();
+        let handle = session.resize_handle();
+        let before = session.grid_size();
+        let generation = session.generation();
+        assert!(handle.apply_if_latest(handle.next_seq(), 90, 30).is_err());
+        assert_eq!(session.grid_size(), before);
+        assert_eq!(session.generation(), generation);
+    }
+
+    #[test]
+    fn stale_input_modes_are_only_disarmed_at_an_empty_bare_shell_prompt() {
+        assert!(is_bare_windows_shell_prompt(r"PS E:\Dev\cli> "));
+        assert!(is_bare_windows_shell_prompt(r"C:\Users\alice> "));
+        assert!(!is_bare_windows_shell_prompt(r"PS E:\Dev\cli> run task"));
+        assert!(!is_bare_windows_shell_prompt("› PS E:\\Dev\\cli> "));
+        assert!(!is_bare_windows_shell_prompt("PS some output>"));
+        assert!(!is_bare_windows_shell_prompt(r"PS E:\Dev> echo >"));
+        assert!(!is_bare_windows_shell_prompt(r"  C:\Dev> "));
+    }
+
+    #[test]
+    fn inline_tui_keeps_kitty_and_paste_modes_even_with_prompt_like_text() {
+        for content in [
+            "  PS E:\\Dev> ",
+            "PS E:\\Dev> echo >",
+            "\x1b[48;2;10;20;30mPS E:\\Dev> \x1b[0m",
+            "\x1b[?25lPS E:\\Dev> ",
+            "PS E:\\Dev> \x1b[5D",
+            "PS E:\\Dev> \r\n? for shortcuts\x1b[1;12H",
+            "\x1b[?1049hPS E:\\Dev> ",
+        ] {
+            let session = test_session();
+            let mut parser = alacritty_terminal::vte::ansi::Processor::new();
+            let bytes = format!("{content}\x1b[?2004h\x1b[>1u");
+            session.scrollback.advance(&mut session.terminal.lock().unwrap(), &mut parser, bytes.as_bytes());
+            assert!(!session.is_at_windows_shell_prompt(), "{content:?}");
+            session.disarm_stale_input_modes().unwrap();
+            assert_eq!(session.prepare_paste_text("test").unwrap(), "\x1b[200~test\x1b[201~");
+            assert!(session.modes().kitty_keyboard && session.modes().bracketed_paste);
+        }
     }
 
     #[cfg(windows)]
@@ -1947,8 +2367,11 @@ mod tests {
 
         // Row 0 wraps onto row 1 (24 chars on 20-col screen)
         parser.advance(&mut terminal, b"12345678901234567890abcd\r\n");
-        // Row 2 has a shaded RGB background (34, 40, 49) filling the full width
-        parser.advance(&mut terminal, b"\x1b[48;2;34;40;49m> shaded input      \x1b[0m\r\n");
+        // Row 2 has a shaded RGB background (34, 40, 49) filling the full width, plus 1 inverse cursor cell
+        parser.advance(
+            &mut terminal,
+            b"\x1b[48;2;34;40;49m> shaded \x1b[7mi\x1b[27mnput     \x1b[0m\r\n",
+        );
         parser.advance(&mut terminal, b"status line");
 
         let lines = extract_cursor_region_lines(&terminal, 2, 4);
@@ -1959,6 +2382,7 @@ mod tests {
             lines[2].dominant_bg,
             Some(ColorSnapshot { r: 34, g: 40, b: 49 })
         );
+        assert_eq!(lines[2].inverse_cols, vec![(9, 1)]);
         assert_eq!(lines[3].dominant_bg, None);
     }
 }

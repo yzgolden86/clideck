@@ -4,11 +4,16 @@ use serde_json::Value;
 use std::{
     collections::{BTreeSet, HashMap},
     env,
+    io::{self, Read},
     path::{Path, PathBuf},
-    process::{Command, Output},
+    process::{Command, Output, Stdio},
+    thread,
+    time::{Duration, Instant},
 };
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+const COMMAND_TIMEOUT: Duration = Duration::from_secs(5);
+const UPDATE_TIMEOUT: Duration = Duration::from_secs(120);
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct HerdrServerInfo {
@@ -382,8 +387,7 @@ pub(crate) fn spawn_herdr_terminal(
     let mut process = Command::new(bin);
     process.args(args).envs(&shell_spec.env);
     configure_hidden(&mut process);
-    let output = process
-        .output()
+    let output = run_process_with_timeout(process, COMMAND_TIMEOUT)
         .map_err(|error| format!("启动 herdr-core 终端失败：{error}"))?;
     if !output.status.success() {
         return Err(format!(
@@ -396,16 +400,24 @@ pub(crate) fn spawn_herdr_terminal(
 }
 
 pub(crate) fn build_attach_spec(bin: &Path, address: &str, cwd: Option<PathBuf>) -> PtySpawnSpec {
+    let address = if is_safe_herdr_address(address) {
+        address
+    } else {
+        ""
+    };
     PtySpawnSpec {
         exe: bin.to_string_lossy().into_owned(),
-        args: vec!["attach".into(), "--history".into(), "400".into(), address.into()],
+        args: vec!["attach".into(), "--history".into(), "400".into(), "--".into(), address.into()],
         cwd,
         env: HashMap::new(),
     }
 }
 
 pub(crate) fn kill_herdr_terminal(bin: &Path, address: &str) -> Result<(), String> {
-    let output = command(bin, ["kill", "--json", address])
+    if !is_safe_herdr_address(address) {
+        return Err("终止 herdr-core 终端失败：终端地址无效".into());
+    }
+    let output = command(bin, ["kill", "--json", "--", address])
         .map_err(|error| format!("终止 herdr-core 终端失败：{error}"))?;
     if output.status.success() {
         Ok(())
@@ -418,7 +430,7 @@ pub(crate) fn kill_herdr_terminal(bin: &Path, address: &str) -> Result<(), Strin
 }
 
 pub(crate) fn update_herdr_core(bin: &Path) -> Result<String, String> {
-    let output = command(bin, ["update", "--json"])
+    let output = command_with_timeout(bin, ["update", "--json"], UPDATE_TIMEOUT)
         .map_err(|error| format!("更新 herdr-core 失败：{error}"))?;
     if !output.status.success() {
         return Err(format!("更新 herdr-core 失败：{}", output_error(&output)));
@@ -446,11 +458,15 @@ pub(crate) fn parse_server_status_json(output: &str) -> Option<HerdrServerInfo> 
         .or_else(|| object.get("terminals").and_then(Value::as_array).map(Vec::len))
         .unwrap_or(0);
     let pid = object.get("pid").and_then(value_u32);
+    let running = object
+        .get("running")
+        .and_then(Value::as_bool)
+        .unwrap_or(true);
     Some(HerdrServerInfo {
         installed: true,
         binary_path: None,
         version,
-        running: true,
+        running,
         live_count,
         pid,
     })
@@ -487,7 +503,7 @@ pub(crate) fn parse_ls_json(output: &str) -> Result<Vec<HerdrTerminalInfo>, Stri
             let address = object
                 .get("address")
                 .and_then(Value::as_str)
-                .filter(|address| !address.is_empty())
+                .filter(|address| is_safe_herdr_address(address))
                 .ok_or_else(|| "解析 herdr-core 终端列表失败：终端缺少 address".to_string())?;
             Ok(HerdrTerminalInfo {
                 address: address.into(),
@@ -515,7 +531,7 @@ pub(crate) fn parse_run_address_json(output: &str) -> Option<String> {
     value
         .get("address")
         .and_then(Value::as_str)
-        .filter(|address| !address.is_empty())
+        .filter(|address| is_safe_herdr_address(address))
         .map(String::from)
 }
 
@@ -595,7 +611,115 @@ where
     let mut process = Command::new(bin);
     process.args(args);
     configure_hidden(&mut process);
-    process.output()
+    run_process_with_timeout(process, COMMAND_TIMEOUT)
+}
+
+fn command_with_timeout<I, S>(bin: &Path, args: I, timeout: Duration) -> io::Result<Output>
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<std::ffi::OsStr>,
+{
+    let mut process = Command::new(bin);
+    process.args(args);
+    configure_hidden(&mut process);
+    run_process_with_timeout(process, timeout)
+}
+
+fn run_process_with_timeout(mut process: Command, timeout: Duration) -> io::Result<Output> {
+    process
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = process.spawn()?;
+    let (sender, receiver) = std::sync::mpsc::channel();
+    let mut stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| io::Error::other("子进程 stdout 管道不可用"))?;
+    let mut stderr = child
+        .stderr
+        .take()
+        .ok_or_else(|| io::Error::other("子进程 stderr 管道不可用"))?;
+    let stdout_sender = sender.clone();
+    thread::spawn(move || {
+        let mut bytes = Vec::new();
+        let result = stdout.read_to_end(&mut bytes).map(|_| bytes);
+        let _ = stdout_sender.send((true, result));
+    });
+    thread::spawn(move || {
+        let mut bytes = Vec::new();
+        let result = stderr.read_to_end(&mut bytes).map(|_| bytes);
+        let _ = sender.send((false, result));
+    });
+    let deadline = Instant::now() + timeout;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) => {}
+            Err(error) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(error);
+            }
+        }
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                format!("命令运行超过 {:.0} 秒", timeout.as_secs_f64()),
+            ));
+        }
+        thread::sleep(Duration::from_millis(10));
+    };
+    let mut stdout = None;
+    let mut stderr = None;
+    while stdout.is_none() || stderr.is_none() {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        let (is_stdout, bytes) = receiver.recv_timeout(remaining).map_err(|error| {
+            io::Error::new(
+                io::ErrorKind::TimedOut,
+                format!("等待子进程输出超时：{error}"),
+            )
+        })?;
+        let bytes = bytes.map_err(|error| {
+            io::Error::new(io::ErrorKind::Other, format!("读取子进程输出失败：{error}"))
+        })?;
+        if is_stdout {
+            stdout = Some(bytes);
+        } else {
+            stderr = Some(bytes);
+        }
+    }
+    Ok(Output {
+        status,
+        stdout: stdout.unwrap_or_default(),
+        stderr: stderr.unwrap_or_default(),
+    })
+}
+
+fn is_safe_herdr_address(address: &str) -> bool {
+    if address.is_empty() || address.len() > 128 || address.starts_with('-') {
+        return false;
+    }
+    let mut parts = address.split('/');
+    let Some(first) = parts.next() else {
+        return false;
+    };
+    let valid_part = |part: &str| {
+        !part.is_empty()
+            && !part.starts_with('-')
+            && part != "."
+            && part != ".."
+            && part
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-' | b'.'))
+    };
+    match (parts.next(), parts.next()) {
+        (None, None) => valid_part(first),
+        (Some(second), None) => valid_part(first) && valid_part(second),
+        _ => false,
+    }
 }
 
 fn configure_hidden(process: &mut Command) {
@@ -663,6 +787,9 @@ mod tests {
         assert_eq!(info.live_count, 2);
         assert_eq!(info.pid, Some(4812));
         assert!(info.running);
+        assert!(!parse_server_status_json(r#"{"running":false,"live":0}"#)
+            .unwrap()
+            .running);
     }
 
     #[test]
@@ -691,6 +818,8 @@ mod tests {
     fn parses_run_address() {
         assert_eq!(parse_run_address_json(r#"{"address":"t2a"}"#), Some("t2a".into()));
         assert_eq!(parse_run_address_json(r#"{"address":""}"#), None);
+        assert_eq!(parse_run_address_json(r#"{"address":"-help"}"#), None);
+        assert_eq!(parse_run_address_json(r#"{"address":"bad;address"}"#), None);
     }
 
     #[test]
@@ -861,8 +990,26 @@ mod tests {
         let cwd = PathBuf::from(r"E:\Dev\tools\cli-managerv2");
         let spec = build_attach_spec(Path::new(r"C:\bin\herdr-core.exe"), "t2a", Some(cwd.clone()));
         assert_eq!(spec.exe, r"C:\bin\herdr-core.exe");
-        assert_eq!(spec.args, ["attach", "--history", "400", "t2a"]);
+        assert_eq!(spec.args, ["attach", "--history", "400", "--", "t2a"]);
         assert_eq!(spec.cwd, Some(cwd));
         assert!(spec.env.is_empty());
+    }
+
+    #[test]
+    fn attach_spec_rejects_unsafe_addresses() {
+        let spec = build_attach_spec(Path::new("hc"), "-help", None);
+        assert_eq!(spec.args.last().map(String::as_str), Some(""));
+    }
+
+    #[test]
+    fn herdr_addresses_accept_only_bounded_safe_identifiers() {
+        assert!(is_safe_herdr_address("t2a_01"));
+        assert!(is_safe_herdr_address("vps/t7"));
+        assert!(!is_safe_herdr_address(""));
+        assert!(!is_safe_herdr_address("-help"));
+        assert!(!is_safe_herdr_address("vps/-help"));
+        assert!(!is_safe_herdr_address("a/b/c"));
+        assert!(!is_safe_herdr_address("bad;address"));
+        assert!(!is_safe_herdr_address("../outside"));
     }
 }

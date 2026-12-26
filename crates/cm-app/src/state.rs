@@ -42,6 +42,7 @@ pub(crate) struct AppState {
     pub paths: AppPaths,
     pub settings: AppSettings,
     pub snippets: SnippetStore,
+    pub startup_warnings: Vec<String>,
     pub groups: Vec<Group>,
     pub projects: Vec<Project>,
     pub selected: Option<String>,
@@ -55,18 +56,21 @@ pub(crate) struct AppState {
 impl AppState {
     pub fn load(data_dir: Option<&Path>) -> Result<Self, String> {
         let paths = AppPaths::resolve(data_dir).map_err(|e| e.to_string())?;
-        let mut settings = AppSettings::load(paths.settings_path()).map_err(|e| e.to_string())?;
+        let (mut settings, mut startup_warnings) = AppSettings::load_or_recover(paths.settings_path())
+            .map_err(|error| error.to_string())?;
         settings.sidebar_width = settings.sidebar_width.clamp(220., 420.);
         settings.right_drawer_width = settings.right_drawer_width.clamp(250., 900.);
         settings.right_preview_width = settings.right_preview_width.clamp(320., 1100.);
-        let snippets = SnippetStore::load(paths.snippets_path())
-            .unwrap_or_else(|_| SnippetStore::default_presets());
+        let (snippets, snippet_warnings) = SnippetStore::load_or_recover(paths.snippets_path())
+            .map_err(|error| error.to_string())?;
+        startup_warnings.extend(snippet_warnings);
         let database = Database::open(paths.database_path()).map_err(|e| e.to_string())?;
         let mut state = Self {
             database: Arc::new(Mutex::new(database)),
             paths,
             settings,
             snippets,
+            startup_warnings,
             groups: Vec::new(),
             projects: Vec::new(),
             selected: None,
@@ -306,9 +310,10 @@ impl AppState {
 }
 
 pub(crate) fn normalize_env(text: &str) -> Result<String, String> {
+    let is_json = text.trim_start().starts_with('{');
     let mut vars: BTreeMap<String, String> = if text.trim().is_empty() {
         BTreeMap::new()
-    } else if text.trim_start().starts_with('{') {
+    } else if is_json {
         serde_json::from_str(text).map_err(|e| format!("环境变量需要 JSON 字符串对象：{e}"))?
     } else {
         let mut vars = BTreeMap::new();
@@ -325,11 +330,17 @@ pub(crate) fn normalize_env(text: &str) -> Result<String, String> {
         }
         vars
     };
-    for (key, value) in &vars {
+    let mut trimmed_vars = BTreeMap::new();
+    for (key, value) in vars {
+        let key = key.trim().to_owned();
         if key.is_empty() || key.contains(['=', '\0']) || value.contains('\0') {
             return Err("环境变量名称不能为空或包含 = / NUL，值不能包含 NUL".into());
         }
+        if trimmed_vars.insert(key.clone(), value).is_some() {
+            return Err(format!("重复环境变量：{key}"));
+        }
     }
+    vars = trimmed_vars;
     // Windows environment keys are case-insensitive.
     let mut keys = HashSet::new();
     for key in vars.keys() {
@@ -340,26 +351,46 @@ pub(crate) fn normalize_env(text: &str) -> Result<String, String> {
     serde_json::to_string(&std::mem::take(&mut vars)).map_err(|e| e.to_string())
 }
 
+#[cfg(test)]
 pub(crate) fn external_tab(
     project: &Project,
     groups: &[Group],
+    settings: &AppSettings,
+) -> Result<ExternalTab, String> {
+    external_tab_with_projects(project, groups, std::slice::from_ref(project), settings)
+}
+
+pub(crate) fn external_tab_with_projects(
+    project: &Project,
+    groups: &[Group],
+    projects: &[Project],
     settings: &AppSettings,
 ) -> Result<ExternalTab, String> {
     let path = resolve_effective_path(project, groups);
     if path.trim().is_empty() || !Path::new(&path).is_dir() {
         return Err(format!("项目目录不存在或不是文件夹：{path}"));
     }
-    let mut env: HashMap<String, String> =
-        serde_json::from_str(&normalize_env(&project.env_vars)?).map_err(|e| e.to_string())?;
+    let mut env: HashMap<String, String> = project
+        .parse_env_vars()
+        .map_err(|error| format!("环境变量无效：{error}"))?
+        .into_iter()
+        .collect();
     if !project.linked_dirs.is_empty() {
         let sep = if cfg!(windows) { ";" } else { ":" };
         env.insert("CLIDECK_LINKED_DIRS".into(), project.linked_dirs.join(sep));
     }
-    let _ = cm_core::linked_dirs::sync_linked_junctions(
-        Path::new(&path),
-        &project.linked_dirs,
-        project.mount_linked_dirs,
-    );
+    let shared_configs = projects
+        .iter()
+        .map(|candidate| {
+            (
+                Path::new(&resolve_effective_path(candidate, groups)).to_path_buf(),
+                candidate.linked_dirs.clone(),
+                candidate.mount_linked_dirs,
+            )
+        })
+        .collect::<Vec<_>>();
+    cm_core::linked_dirs::sync_linked_junctions_for_shared_dir(Path::new(&path), &shared_configs)
+        .map_err(|error| format!("同步关联目录挂载失败：{error}"))?;
     let shell = if project.shell.is_empty() {
         if settings.default_shell.is_empty() {
             match settings.external_terminal.as_str() {
@@ -372,6 +403,7 @@ pub(crate) fn external_tab(
     } else {
         project.shell.clone()
     };
+    let startup_cmd = project.build_effective_startup_cmd_for_shell(&shell);
     Ok(ExternalTab {
         title: project.name.clone(),
         cwd: Some(path.into()),
@@ -380,7 +412,7 @@ pub(crate) fn external_tab(
         } else {
             shell
         },
-        startup_cmd: project.build_effective_startup_cmd(),
+        startup_cmd,
         env_vars: env,
     })
 }

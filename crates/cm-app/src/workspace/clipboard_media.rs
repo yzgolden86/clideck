@@ -287,13 +287,24 @@ pub(crate) fn rgba_to_cf_dib(width: u32, height: u32, rgba: &[u8]) -> Result<Vec
 
 /// Decode an image and publish both its PNG representation and a CF_DIB bitmap on Windows.
 pub(crate) fn copy_image_file_to_clipboard(path: &Path) -> Result<(), String> {
-    let image = image::ImageReader::open(path)
+    let mut reader = image::ImageReader::open(path)
         .map_err(|error| format!("无法打开图片：{error}"))?
         .with_guessed_format()
-        .map_err(|error| format!("无法识别图片格式：{error}"))?
-        .decode()
-        .map_err(|error| format!("无法解码图片：{error}"))?;
-    validate_dimensions(image.width(), image.height())?;
+        .map_err(|error| format!("无法识别图片格式：{error}"))?;
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(32_768);
+    limits.max_image_height = Some(32_768);
+    limits.max_alloc = Some(MAX_PIXELS * 8);
+    reader.limits(limits);
+    let mut decoder = reader.into_decoder().map_err(|error| format!("无法解码图片：{error}"))?;
+    let (width, height) = decoder.dimensions();
+    validate_dimensions(width, height)?;
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(32_768);
+    limits.max_image_height = Some(32_768);
+    limits.max_alloc = Some(MAX_PIXELS * 8);
+    decoder.set_limits(limits).map_err(|error| format!("图片超过解码资源限制：{error}"))?;
+    let image = DynamicImage::from_decoder(decoder).map_err(|error| format!("无法解码图片：{error}"))?;
     let rgba = image.to_rgba8();
     let dib = rgba_to_cf_dib(rgba.width(), rgba.height(), rgba.as_raw())?;
 
@@ -515,11 +526,19 @@ pub(crate) fn prune_clipboard_dir(dir: &Path, max_files: usize, ttl: Duration) {
             kept.push((modified, path));
         }
     }
-    if kept.len() > max_files {
-        kept.sort_by(|a, b| b.0.cmp(&a.0));
-        for (_, stale) in kept.into_iter().skip(max_files) {
-            let _ = fs::remove_file(stale);
+    kept.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.file_name().cmp(&b.1.file_name())));
+    let mut retained_bytes = 0u64;
+    let mut remove = Vec::new();
+    for (index, (_, path)) in kept.iter().enumerate() {
+        let file_size = fs::metadata(path).map(|metadata| metadata.len()).unwrap_or(0);
+        if index >= max_files || retained_bytes.saturating_add(file_size) > 100 * 1024 * 1024 {
+            remove.push(path.clone());
+        } else {
+            retained_bytes = retained_bytes.saturating_add(file_size);
         }
+    }
+    for stale in remove {
+            let _ = fs::remove_file(stale);
     }
 }
 

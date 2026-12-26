@@ -86,6 +86,25 @@ pub(crate) struct FileExplorerState {
     expanded: HashSet<PathBuf>,
     entries: Vec<ExplorerEntry>,
     last_error: Option<String>,
+    generation: u64,
+}
+
+pub(crate) struct FileExplorerScan {
+    pub generation: u64,
+    root: Option<PathBuf>,
+    linked_roots: Vec<PathBuf>,
+    expanded: HashSet<PathBuf>,
+}
+
+impl FileExplorerScan {
+    pub fn run(self) -> (u64, Vec<ExplorerEntry>, Option<String>) {
+        let (entries, last_error) = scan_file_tree(
+            self.root.as_deref(),
+            &self.linked_roots,
+            &self.expanded,
+        );
+        (self.generation, entries, last_error)
+    }
 }
 
 struct RankedEntry {
@@ -122,18 +141,22 @@ impl Ord for RankedEntry {
 }
 
 impl FileExplorerState {
-    pub fn set_root(&mut self, cwd: Option<PathBuf>) {
+    pub fn set_root(&mut self, cwd: Option<PathBuf>) -> bool {
         if self.root != cwd {
             self.root = cwd;
             self.expanded.clear();
-            self.refresh();
+            true
+        } else {
+            false
         }
     }
 
-    pub fn set_linked_roots(&mut self, roots: Vec<PathBuf>) {
+    pub fn set_linked_roots(&mut self, roots: Vec<PathBuf>) -> bool {
         if self.linked_roots != roots {
             self.linked_roots = roots;
-            self.refresh();
+            true
+        } else {
+            false
         }
     }
 
@@ -145,64 +168,80 @@ impl FileExplorerState {
         self.entries.clear();
         self.entries.shrink_to_fit();
         self.last_error = None;
+        self.generation = self.generation.wrapping_add(1);
     }
 
-    pub fn refresh(&mut self) {
-        self.entries.clear();
-        self.last_error = None;
-        if let Some(root) = self.root.clone() {
-            self.read_dir(&root, 0);
-        }
-        let linked = self.linked_roots.clone();
-        for dir in linked {
-            if !dir.is_dir() {
-                continue;
-            }
-            let name = dir
-                .file_name()
-                .and_then(|n| n.to_str())
-                .filter(|s| !s.is_empty())
-                .map(|s| format!("🔗 {s}"))
-                .unwrap_or_else(|| dir.to_string_lossy().into_owned());
-            let expanded = self.expanded.contains(&dir);
-            self.entries.push(ExplorerEntry {
-                name,
-                path: dir.clone(),
-                is_dir: true,
-                kind: ExplorerFileKind::Folder,
-                size_bytes: 0,
-                depth: 0,
-                expanded,
-                dimmed: false,
-            });
-            if expanded {
-                self.read_dir(&dir, 1);
-            }
+    pub fn refresh(&mut self) -> FileExplorerScan {
+        self.generation = self.generation.wrapping_add(1);
+        FileExplorerScan {
+            generation: self.generation,
+            root: self.root.clone(),
+            linked_roots: self.linked_roots.clone(),
+            expanded: self.expanded.clone(),
         }
     }
 
-    fn read_dir(&mut self, directory: &Path, depth: usize) {
-        let entries = match fs::read_dir(directory) {
+    pub fn toggle_dir(&mut self, directory: &Path) -> FileExplorerScan {
+        if !self.expanded.remove(directory) {
+            self.expanded.insert(directory.to_path_buf());
+        }
+        self.refresh()
+    }
+
+    pub fn apply_scan_result(
+        &mut self,
+        generation: u64,
+        entries: Vec<ExplorerEntry>,
+        last_error: Option<String>,
+    ) -> bool {
+        if generation != self.generation {
+            return false;
+        }
+        self.entries = entries;
+        self.last_error = last_error;
+        true
+    }
+
+    pub fn read_dir(
+        directory: &Path,
+        depth: usize,
+        expanded: &HashSet<PathBuf>,
+        ancestors: &mut HashSet<PathBuf>,
+        entries: &mut Vec<ExplorerEntry>,
+        last_error: &mut Option<String>,
+    ) {
+        let canonical = match fs::canonicalize(directory) {
+            Ok(path) => path,
+            Err(error) => {
+                *last_error = Some(format!("{}: {error}", directory.display()));
+                return;
+            }
+        };
+        if !ancestors.insert(canonical.clone()) {
+            return;
+        }
+        let directory_entries = match fs::read_dir(directory) {
             Ok(entries) => entries,
             Err(error) => {
-                self.last_error = Some(format!("{}: {error}", directory.display()));
+                *last_error = Some(format!("{}: {error}", directory.display()));
+                ancestors.remove(&canonical);
                 return;
             }
         };
 
         let mut ranked_entries = BinaryHeap::with_capacity(MAX_ITEMS_PER_DIRECTORY);
-        for result in entries {
+        for result in directory_entries {
             let entry = match result {
                 Ok(entry) => entry,
                 Err(error) => {
-                    self.last_error = Some(format!("{}: {error}", directory.display()));
+                    *last_error = Some(format!("{}: {error}", directory.display()));
                     continue;
                 }
             };
             let metadata = match entry.metadata() {
                 Ok(metadata) => metadata,
                 Err(error) => {
-                    self.last_error = Some(format!("{}: {error}", entry.path().display()));
+                    *last_error = Some(format!("{}: {error}", entry.path().display()));
                     continue;
                 }
             };
@@ -217,7 +256,7 @@ impl FileExplorerState {
                 name: name.clone(),
                 entry: ExplorerEntry {
                     kind: classify_path(&path, is_dir),
-                    expanded: is_dir && self.expanded.contains(&path),
+                    expanded: is_dir && expanded.contains(&path),
                     name,
                     path,
                     is_dir,
@@ -242,18 +281,12 @@ impl FileExplorerState {
             let entry = ranked.entry;
             let should_recurse = entry.expanded && depth < MAX_DEPTH;
             let path = entry.path.clone();
-            self.entries.push(entry);
+            entries.push(entry);
             if should_recurse {
-                self.read_dir(&path, depth + 1);
+                Self::read_dir(&path, depth + 1, expanded, ancestors, entries, last_error);
             }
         }
-    }
-
-    pub fn toggle_dir(&mut self, directory: &Path) {
-        if !self.expanded.remove(directory) {
-            self.expanded.insert(directory.to_path_buf());
-        }
-        self.refresh();
+        ancestors.remove(&canonical);
     }
 
     pub fn entries(&self) -> &[ExplorerEntry] {
@@ -267,6 +300,59 @@ impl FileExplorerState {
     pub fn last_error(&self) -> Option<&str> {
         self.last_error.as_deref()
     }
+}
+
+pub(crate) fn scan_file_tree(
+    root: Option<&Path>,
+    linked_roots: &[PathBuf],
+    expanded: &HashSet<PathBuf>,
+) -> (Vec<ExplorerEntry>, Option<String>) {
+    let mut entries = Vec::new();
+    let mut last_error = None;
+    let mut ancestors = HashSet::new();
+    if let Some(root) = root {
+        FileExplorerState::read_dir(
+            root,
+            0,
+            expanded,
+            &mut ancestors,
+            &mut entries,
+            &mut last_error,
+        );
+    }
+    for directory in linked_roots {
+        if !directory.is_dir() {
+            continue;
+        }
+        let name = directory
+            .file_name()
+            .and_then(|name| name.to_str())
+            .filter(|name| !name.is_empty())
+            .map(|name| format!("🔗 {name}"))
+            .unwrap_or_else(|| directory.to_string_lossy().into_owned());
+        let is_expanded = expanded.contains(directory);
+        entries.push(ExplorerEntry {
+            name,
+            path: directory.clone(),
+            is_dir: true,
+            kind: ExplorerFileKind::Folder,
+            size_bytes: 0,
+            depth: 0,
+            expanded: is_expanded,
+            dimmed: false,
+        });
+        if is_expanded {
+            FileExplorerState::read_dir(
+                directory,
+                1,
+                expanded,
+                &mut ancestors,
+                &mut entries,
+                &mut last_error,
+            );
+        }
+    }
+    (entries, last_error)
 }
 
 fn sort_rank(is_dir: bool, dimmed: bool) -> u8 {
@@ -326,7 +412,10 @@ mod tests {
         fs::write(root.path().join("A").join("inside.txt"), "x").unwrap();
 
         let mut explorer = FileExplorerState::default();
-        explorer.set_root(Some(root.path().to_path_buf()));
+        let _ = explorer.set_root(Some(root.path().to_path_buf()));
+        let scan = explorer.refresh();
+        let (generation, entries, error) = scan.run();
+        assert!(explorer.apply_scan_result(generation, entries, error));
         assert_eq!(
             explorer
                 .entries()
@@ -337,14 +426,21 @@ mod tests {
         );
         assert!(explorer.entries()[2].dimmed);
 
-        explorer.toggle_dir(&root.path().join("A"));
+        let scan = explorer.toggle_dir(&root.path().join("A"));
+        let (generation, entries, error) = scan.run();
+        assert!(explorer.apply_scan_result(generation, entries, error));
         assert_eq!(explorer.entries()[1].name, "inside.txt");
         assert_eq!(explorer.entries()[1].depth, 1);
-        explorer.toggle_dir(&root.path().join("A"));
+        let scan = explorer.toggle_dir(&root.path().join("A"));
+        let (generation, entries, error) = scan.run();
+        assert!(explorer.apply_scan_result(generation, entries, error));
         assert_eq!(explorer.entries().len(), 4);
 
         let next_root = tempfile::tempdir().unwrap();
-        explorer.set_root(Some(next_root.path().to_path_buf()));
+        let _ = explorer.set_root(Some(next_root.path().to_path_buf()));
+        let scan = explorer.refresh();
+        let (generation, entries, error) = scan.run();
+        assert!(explorer.apply_scan_result(generation, entries, error));
         assert!(explorer.expanded.is_empty());
     }
 
@@ -353,8 +449,13 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         fs::create_dir(root.path().join("folder")).unwrap();
         let mut explorer = FileExplorerState::default();
-        explorer.set_root(Some(root.path().to_path_buf()));
-        explorer.toggle_dir(&root.path().join("folder"));
+        let _ = explorer.set_root(Some(root.path().to_path_buf()));
+        let scan = explorer.refresh();
+        let (generation, entries, error) = scan.run();
+        explorer.apply_scan_result(generation, entries, error);
+        let scan = explorer.toggle_dir(&root.path().join("folder"));
+        let (generation, entries, error) = scan.run();
+        explorer.apply_scan_result(generation, entries, error);
         explorer.last_error = Some("test error".into());
 
         explorer.clear();
@@ -368,6 +469,42 @@ mod tests {
     }
 
     #[test]
+    fn discards_old_scan_results_after_a_newer_generation_is_requested() {
+        let root = tempfile::tempdir().unwrap();
+        fs::write(root.path().join("fresh.txt"), "fresh").unwrap();
+        let mut explorer = FileExplorerState::default();
+        let _ = explorer.set_root(Some(root.path().to_path_buf()));
+        let stale = explorer.refresh();
+        let current = explorer.refresh();
+        let (stale_generation, stale_entries, stale_error) = stale.run();
+        assert!(!explorer.apply_scan_result(stale_generation, stale_entries, stale_error));
+        let (generation, entries, error) = current.run();
+        assert!(explorer.apply_scan_result(generation, entries, error));
+        assert_eq!(explorer.entries().len(), 1);
+        assert_eq!(explorer.entries()[0].name, "fresh.txt");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn does_not_recurse_through_a_symlink_cycle() {
+        use std::os::unix::fs::symlink;
+
+        let root = tempfile::tempdir().unwrap();
+        fs::create_dir(root.path().join("child")).unwrap();
+        symlink(root.path(), root.path().join("child/back")).unwrap();
+        let mut explorer = FileExplorerState::default();
+        let _ = explorer.set_root(Some(root.path().to_path_buf()));
+        let scan = explorer.refresh();
+        let (generation, entries, error) = scan.run();
+        assert!(explorer.apply_scan_result(generation, entries, error));
+        let scan = explorer.toggle_dir(&root.path().join("child"));
+        let (generation, entries, error) = scan.run();
+        assert!(explorer.apply_scan_result(generation, entries, error));
+        assert!(explorer.entries().iter().any(|entry| entry.name == "back"));
+        assert!(explorer.entries().len() < 4);
+    }
+
+    #[test]
     fn caps_each_directory_at_400_entries_and_expansion_at_depth_eight() {
         let root = tempfile::tempdir().unwrap();
         for index in 0..405 {
@@ -375,7 +512,10 @@ mod tests {
         }
 
         let mut explorer = FileExplorerState::default();
-        explorer.set_root(Some(root.path().to_path_buf()));
+        let _ = explorer.set_root(Some(root.path().to_path_buf()));
+        let scan = explorer.refresh();
+        let (generation, entries, error) = scan.run();
+        explorer.apply_scan_result(generation, entries, error);
         assert_eq!(explorer.entries().len(), MAX_ITEMS_PER_DIRECTORY);
         assert_eq!(explorer.entries().first().unwrap().name, "file-000.txt");
         assert_eq!(explorer.entries().last().unwrap().name, "file-399.txt");
@@ -387,12 +527,17 @@ mod tests {
             fs::create_dir(&directory).unwrap();
         }
         let mut deep_explorer = FileExplorerState::default();
-        deep_explorer.set_root(Some(deep_root.path().to_path_buf()));
+        let _ = deep_explorer.set_root(Some(deep_root.path().to_path_buf()));
+        let scan = deep_explorer.refresh();
+        let (generation, entries, error) = scan.run();
+        deep_explorer.apply_scan_result(generation, entries, error);
         for depth in 0..8 {
             let components = (0..=depth)
                 .map(|index| format!("d{index}"))
                 .collect::<PathBuf>();
-            deep_explorer.toggle_dir(&deep_root.path().join(components));
+            let scan = deep_explorer.toggle_dir(&deep_root.path().join(components));
+            let (generation, entries, error) = scan.run();
+            deep_explorer.apply_scan_result(generation, entries, error);
         }
         assert!(deep_explorer
             .entries()
