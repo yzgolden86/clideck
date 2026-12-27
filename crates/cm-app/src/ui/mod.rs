@@ -975,6 +975,7 @@ impl AppView {
                         cli_tool: project.cli_tool,
                         spec,
                         herdr_address: None,
+                        shell_only: false,
                     };
                     self.open_embedded(request, cx);
                 }

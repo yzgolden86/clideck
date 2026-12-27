@@ -3,7 +3,7 @@
 ; and supports smooth in-place upgrades with automatic app close & relaunch.
 
 #ifndef MyAppVersion
-  #define MyAppVersion "0.4.0"
+  #define MyAppVersion "0.4.1"
 #endif
 
 #define MyAppName "CliDeck"

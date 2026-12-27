@@ -59,6 +59,7 @@ pub(crate) struct OpenEmbeddedTerminal {
     pub cli_tool: String,
     pub spec: PtySpawnSpec,
     pub herdr_address: Option<String>,
+    pub shell_only: bool,
 }
 impl EventEmitter<OpenEmbeddedTerminal> for AppView {}
 
@@ -369,18 +370,38 @@ enum HerdrRestoreAction {
         cli_tool: String,
         project_id: String,
         title: String,
+        shell_only: bool,
     },
     Project {
         project_id: String,
         use_herdr: bool,
     },
-    Shell,
+    Shell {
+        use_herdr: bool,
+    },
+}
+
+fn herdr_agent_matches_project(agent: &str, project_cli_tool: &str) -> bool {
+    let agent = agent.trim();
+    if agent.is_empty() {
+        return false;
+    }
+    let Some(agent_preset) = cm_core::presets::find_preset(agent) else {
+        return false;
+    };
+    if agent_preset.id.is_empty() {
+        return false;
+    }
+    cm_core::presets::find_preset(project_cli_tool)
+        .is_some_and(|project_preset| project_preset.id == agent_preset.id)
 }
 
 fn resolve_herdr_restore_action(
     saved: &SavedTab,
     live: Option<&HerdrTerminalInfo>,
     project: Option<(&str, bool)>,
+    herdr_available: bool,
+    project_already_claimed: bool,
 ) -> HerdrRestoreAction {
     if let (Some(address), Some(live)) = (saved.herdr_address.as_ref(), live) {
         let cli_tool = live
@@ -398,17 +419,28 @@ fn resolve_herdr_restore_action(
                 .cloned()
                 .or_else(|| saved.cwd.clone()),
             cli_tool,
-            project_id: saved.project_id.clone().unwrap_or_default(),
+            project_id: if saved.shell_only {
+                String::new()
+            } else {
+                saved.project_id.clone().unwrap_or_default()
+            },
             title: saved.title.clone(),
+            shell_only: saved.shell_only,
         };
     }
-    if let Some((project_id, use_herdr)) = project {
+    let prefer_herdr = saved.herdr_address.is_some() && herdr_available;
+    if !saved.shell_only
+        && !project_already_claimed
+        && let Some((project_id, project_use_herdr)) = project
+    {
         HerdrRestoreAction::Project {
             project_id: project_id.to_owned(),
-            use_herdr,
+            use_herdr: (project_use_herdr && herdr_available) || prefer_herdr,
         }
     } else {
-        HerdrRestoreAction::Shell
+        HerdrRestoreAction::Shell {
+            use_herdr: prefer_herdr,
+        }
     }
 }
 
@@ -1122,15 +1154,13 @@ impl AppView {
                 let herdr_address = view.request.herdr_address.clone();
                 let cli_tool = (!view.request.cli_tool.trim().is_empty())
                     .then(|| view.request.cli_tool.clone());
-                let shell_only = if herdr_address.is_some() {
-                    false
-                } else {
-                    project.is_none()
-                        || (view.request.cli_tool.trim().is_empty()
-                            && project.is_some_and(|project| {
-                                project.build_effective_startup_cmd().is_some()
-                            }))
-                };
+                let shell_only = view.request.shell_only
+                    || project.is_none()
+                    || (herdr_address.is_none()
+                        && view.request.cli_tool.trim().is_empty()
+                        && project.is_some_and(|project| {
+                            project.build_effective_startup_cmd().is_some()
+                        }));
                 Some(SavedTab {
                     project_id: (!shell_only && !view.request.project_id.is_empty())
                         .then(|| view.request.project_id.clone()),
@@ -1204,6 +1234,7 @@ impl AppView {
         let (herdr_launches, ordinary_launches): (Vec<_>, Vec<_>) = launches
             .into_iter()
             .partition(|(_, _, saved)| saved.herdr_address.is_some());
+        let mut claimed_startup_projects = HashSet::new();
         for (pane, tab_id, saved) in ordinary_launches {
             let project = (!saved.shell_only)
                 .then(|| {
@@ -1212,7 +1243,14 @@ impl AppView {
                         .as_deref()
                         .and_then(|id| self.state.project(id).cloned())
                 })
-                .flatten();
+                .flatten()
+                .filter(|project| {
+                    if project.build_effective_startup_cmd().is_some() {
+                        claimed_startup_projects.insert(project.id.clone())
+                    } else {
+                        true
+                    }
+                });
             if let Some(project) = project.as_ref().filter(|project| project.use_herdr) {
                 self.launch_in_herdr_for_restore(&project.id, pane, tab_id, cx);
                 continue;
@@ -1230,7 +1268,7 @@ impl AppView {
             }
         }
         if !herdr_launches.is_empty() {
-            self.restore_herdr_workspace_tabs(herdr_launches, cx);
+            self.restore_herdr_workspace_tabs(herdr_launches, claimed_startup_projects, cx);
             return;
         }
         self.finish_workspace_restore(cx);
@@ -1240,6 +1278,7 @@ impl AppView {
     fn restore_herdr_workspace_tabs(
         &mut self,
         launches: Vec<(PaneId, TabId, SavedTab)>,
+        mut claimed_startup_projects: HashSet<String>,
         cx: &mut Context<Self>,
     ) {
         let Some(bin) = self
@@ -1249,7 +1288,14 @@ impl AppView {
             .or_else(herdr_bridge::find_herdr_core)
         else {
             for (pane, tab, saved) in launches {
-                self.restore_herdr_fallback(pane, tab, &saved, false, cx);
+                self.restore_herdr_fallback(
+                    pane,
+                    tab,
+                    &saved,
+                    false,
+                    &mut claimed_startup_projects,
+                    cx,
+                );
             }
             self.finish_workspace_restore(cx);
             cx.notify();
@@ -1270,6 +1316,22 @@ impl AppView {
                     .map(|terminal| (terminal.address.clone(), terminal))
                     .collect();
 
+                for (_, _, saved) in &launches {
+                    if !saved.shell_only
+                        && saved
+                            .herdr_address
+                            .as_deref()
+                            .is_some_and(|address| live_by_address.contains_key(address))
+                        && let Some(project_id) = saved.project_id.as_deref()
+                        && this
+                            .state
+                            .project(project_id)
+                            .is_some_and(|project| project.build_effective_startup_cmd().is_some())
+                    {
+                        claimed_startup_projects.insert(project_id.to_owned());
+                    }
+                }
+
                 for (fallback_pane, tab, saved) in launches {
                     if !this.workspace.pending_restore_tabs.contains_key(&tab) {
                         continue;
@@ -1289,22 +1351,38 @@ impl AppView {
                         this.fail_restored_tab(tab, "目标分屏已关闭".into(), cx);
                         continue;
                     };
-                    let project_target = saved.project_id.as_deref().and_then(|project_id| {
-                        this.state
-                            .project(project_id)
-                            .map(|project| (project.id.as_str(), project.use_herdr))
-                    });
+                    let project_info = saved
+                        .project_id
+                        .as_deref()
+                        .and_then(|project_id| this.state.project(project_id));
+                    let project_target =
+                        project_info.map(|project| (project.id.as_str(), project.use_herdr));
+                    let has_startup_cmd = project_info
+                        .is_some_and(|project| project.build_effective_startup_cmd().is_some());
                     let live = saved
                         .herdr_address
                         .as_deref()
                         .and_then(|address| live_by_address.get(address));
-                    match resolve_herdr_restore_action(&saved, live, project_target) {
+                    let already_claimed = live.is_none()
+                        && has_startup_cmd
+                        && saved
+                            .project_id
+                            .as_deref()
+                            .is_some_and(|id| claimed_startup_projects.contains(id));
+                    match resolve_herdr_restore_action(
+                        &saved,
+                        live,
+                        project_target,
+                        true,
+                        already_claimed,
+                    ) {
                         HerdrRestoreAction::Attach {
                             address,
                             cwd,
                             cli_tool,
                             project_id,
                             title,
+                            shell_only,
                         } => {
                             let title = if title.trim().is_empty() {
                                 this.herdr_restore_title(
@@ -1325,6 +1403,7 @@ impl AppView {
                                     cwd.map(PathBuf::from),
                                 ),
                                 herdr_address: Some(address),
+                                shell_only,
                             };
                             this.open_embedded_with_id_in_pane(
                                 tab,
@@ -1338,6 +1417,9 @@ impl AppView {
                             project_id,
                             use_herdr,
                         } => {
+                            if has_startup_cmd {
+                                claimed_startup_projects.insert(project_id.clone());
+                            }
                             if use_herdr {
                                 this.launch_in_herdr_for_restore(
                                     &project_id,
@@ -1359,23 +1441,23 @@ impl AppView {
                                     Err(error) => this.fail_restored_tab(tab, error, cx),
                                 }
                             } else {
-                                this.restore_herdr_fallback(
-                                    target_pane,
-                                    tab,
-                                    &saved,
-                                    true,
-                                    cx,
-                                );
+                                this.launch_herdr_shell_for_restore(&saved, target_pane, tab, cx);
                             }
                         }
-                        HerdrRestoreAction::Shell => {
-                            this.restore_herdr_fallback(
-                                target_pane,
-                                tab,
-                                &saved,
-                                true,
-                                cx,
-                            );
+                        HerdrRestoreAction::Shell { use_herdr: true } => {
+                            this.launch_herdr_shell_for_restore(&saved, target_pane, tab, cx);
+                        }
+                        HerdrRestoreAction::Shell { use_herdr: false } => {
+                            match this.saved_shell_request(&saved) {
+                                Ok(request) => this.open_embedded_with_id_in_pane(
+                                    tab,
+                                    request,
+                                    target_pane,
+                                    false,
+                                    cx,
+                                ),
+                                Err(error) => this.fail_restored_tab(tab, error, cx),
+                            }
                         }
                     }
                 }
@@ -1393,35 +1475,57 @@ impl AppView {
         tab: TabId,
         saved: &SavedTab,
         herdr_available: bool,
+        claimed_startup_projects: &mut HashSet<String>,
         cx: &mut Context<Self>,
     ) {
-        let project_target = saved.project_id.as_deref().and_then(|project_id| {
-            self.state
-                .project(project_id)
-                .map(|project| (project.id.as_str(), project.use_herdr))
-        });
-        match resolve_herdr_restore_action(saved, None, project_target) {
+        let project_info = saved
+            .project_id
+            .as_deref()
+            .and_then(|project_id| self.state.project(project_id));
+        let project_target =
+            project_info.map(|project| (project.id.as_str(), project.use_herdr));
+        let has_startup_cmd =
+            project_info.is_some_and(|project| project.build_effective_startup_cmd().is_some());
+        let already_claimed = has_startup_cmd
+            && saved
+                .project_id
+                .as_deref()
+                .is_some_and(|id| claimed_startup_projects.contains(id));
+        match resolve_herdr_restore_action(
+            saved,
+            None,
+            project_target,
+            herdr_available,
+            already_claimed,
+        ) {
             HerdrRestoreAction::Project {
                 project_id,
                 use_herdr,
-            } if use_herdr && herdr_available => {
-                self.launch_in_herdr_for_restore(&project_id, pane, tab, cx);
-            }
-            HerdrRestoreAction::Project { project_id, .. } => {
-                let request = self
-                    .state
-                    .project(&project_id)
-                    .cloned()
-                    .ok_or_else(|| "项目已删除".to_owned())
-                    .and_then(|project| self.project_terminal_request(&project));
-                match request {
-                    Ok(request) => {
-                        self.open_embedded_with_id_in_pane(tab, request, pane, false, cx);
+            } => {
+                if has_startup_cmd {
+                    claimed_startup_projects.insert(project_id.clone());
+                }
+                if use_herdr && herdr_available {
+                    self.launch_in_herdr_for_restore(&project_id, pane, tab, cx);
+                } else {
+                    let request = self
+                        .state
+                        .project(&project_id)
+                        .cloned()
+                        .ok_or_else(|| "项目已删除".to_owned())
+                        .and_then(|project| self.project_terminal_request(&project));
+                    match request {
+                        Ok(request) => {
+                            self.open_embedded_with_id_in_pane(tab, request, pane, false, cx);
+                        }
+                        Err(error) => self.fail_restored_tab(tab, error, cx),
                     }
-                    Err(error) => self.fail_restored_tab(tab, error, cx),
                 }
             }
-            HerdrRestoreAction::Shell | HerdrRestoreAction::Attach { .. } => {
+            HerdrRestoreAction::Shell { use_herdr: true } if herdr_available => {
+                self.launch_herdr_shell_for_restore(saved, pane, tab, cx);
+            }
+            HerdrRestoreAction::Shell { .. } | HerdrRestoreAction::Attach { .. } => {
                 match self.saved_shell_request(saved) {
                     Ok(request) => {
                         self.open_embedded_with_id_in_pane(tab, request, pane, false, cx);
@@ -1502,6 +1606,7 @@ impl AppView {
             cli_tool: project.cli_tool.clone(),
             spec,
             herdr_address: None,
+            shell_only: false,
         })
     }
 
@@ -1527,6 +1632,7 @@ impl AppView {
             cli_tool: String::new(),
             spec,
             herdr_address: None,
+            shell_only: true,
         })
     }
 
@@ -1910,6 +2016,7 @@ impl AppView {
             cli_tool: String::new(),
             spec,
             herdr_address: None,
+            shell_only: true,
         })
     }
 
@@ -2123,7 +2230,7 @@ impl AppView {
                     .as_ref()
                     .map(|path| path.to_string_lossy().into_owned()),
                 title: request.title.clone(),
-                shell_only: request.herdr_address.is_none() && request.cli_tool.trim().is_empty(),
+                shell_only: request.shell_only || request.project_id.is_empty(),
                 herdr_address: request.herdr_address.clone(),
                 cli_tool: (!request.cli_tool.trim().is_empty())
                     .then(|| request.cli_tool.clone()),
@@ -2226,7 +2333,27 @@ impl AppView {
         }
     }
 
-    fn herdr_attach_request(&self, info: &HerdrTerminalInfo) -> Option<OpenEmbeddedTerminal> {
+    fn launch_herdr_shell_for_restore(
+        &mut self,
+        saved: &SavedTab,
+        pane: PaneId,
+        tab: TabId,
+        cx: &mut Context<Self>,
+    ) {
+        match self.saved_shell_request(saved) {
+            Ok(request) if self.ensure_herdr_binary(cx) => {
+                self.spawn_herdr_in_pane(request, pane, tab, false, cx);
+            }
+            Ok(request) => self.open_embedded_with_id_in_pane(tab, request, pane, false, cx),
+            Err(error) => self.fail_restored_tab(tab, error, cx),
+        }
+    }
+
+    fn herdr_attach_request(
+        &self,
+        info: &HerdrTerminalInfo,
+        cx: &Context<Self>,
+    ) -> Option<OpenEmbeddedTerminal> {
         let bin = self.workspace.herdr_bin.as_ref()?;
         let cwd = info.cwd.as_ref().map(PathBuf::from);
         let short_agent = herdr_bridge::short_agent_label(&info.agent);
@@ -2268,17 +2395,26 @@ impl AppView {
                 .iter()
                 .filter(|project| {
                     herdr_bridge::normalize_path_key(&self.state.path(project)) == cwd
+                        && herdr_agent_matches_project(&info.agent, &project.cli_tool)
                 })
                 .map(|project| project.id.as_str());
             let project_id = matching.next()?;
-            matching.next().is_none().then(|| project_id.to_owned())
+            let unique = matching.next().is_none();
+            let already_open = self
+                .workspace
+                .tabs
+                .values()
+                .any(|entry| entry.view.read(cx).request.project_id == project_id);
+            (unique && !already_open).then(|| project_id.to_owned())
         });
+        let shell_only = project_id.is_none();
         Some(OpenEmbeddedTerminal {
             project_id: project_id.unwrap_or_default(),
             title,
             cli_tool: info.agent.clone(),
             spec: herdr_bridge::build_attach_spec(bin, &info.address, cwd),
             herdr_address: Some(info.address.clone()),
+            shell_only,
         })
     }
 
@@ -2299,7 +2435,7 @@ impl AppView {
         if !self.ensure_herdr_binary(cx) {
             return;
         }
-        if let Some(request) = self.herdr_attach_request(&info) {
+        if let Some(request) = self.herdr_attach_request(&info, cx) {
             self.open_embedded(request, cx);
             self.message(Ok(format!("已接入 Herdr 会话 ({})", info.address)), cx);
         }
@@ -2331,7 +2467,7 @@ impl AppView {
         if !self.ensure_herdr_binary(cx) {
             return;
         }
-        let Some(request) = self.herdr_attach_request(&info) else {
+        let Some(request) = self.herdr_attach_request(&info, cx) else {
             return;
         };
         let Some(pane) = self.workspace.split_active_pane(axis) else {
@@ -3163,14 +3299,20 @@ impl AppView {
                 return;
             }
         };
-        if project.use_herdr && !self.ensure_herdr_binary(cx) {
+        let active_is_herdr = self
+            .workspace
+            .active()
+            .and_then(|tab| self.workspace.tabs.get(&tab))
+            .is_some_and(|entry| entry.view.read(cx).request.herdr_address.is_some());
+        let use_herdr = project.use_herdr || (active_is_herdr && self.workspace.herdr_bin.is_some());
+        if use_herdr && !self.ensure_herdr_binary(cx) {
             return;
         }
         let Some(pane) = self.workspace.split_active_pane(SplitAxis::Horizontal) else {
             return;
         };
         let tab = TabId(self.workspace.id());
-        if project.use_herdr {
+        if use_herdr {
             self.spawn_herdr_in_pane(request, pane, tab, true, cx);
         } else {
             self.open_embedded_with_id_in_pane(tab, request, pane, true, cx);
@@ -3308,11 +3450,12 @@ impl AppView {
         let tab = TabId(self.workspace.id());
         self.spawn_herdr_in_pane(
             OpenEmbeddedTerminal {
-                project_id,
+                project_id: String::new(),
                 title,
                 cli_tool: String::new(),
                 spec,
                 herdr_address: None,
+                shell_only: true,
             },
             pane,
             tab,
@@ -3375,6 +3518,7 @@ impl AppView {
                         cli_tool: String::new(),
                         spec,
                         herdr_address: None,
+                        shell_only: true,
                     }
                 })
             }
@@ -8963,8 +9107,8 @@ fn find_pane(node: &PaneNode, pane: PaneId) -> Option<&PaneNode> {
 mod tests {
     use super::{
         HerdrRestoreAction, TabDropZone, WorkspaceHost, collect_pane_tabs, display_tab_title,
-        resolve_drop_zone, resolve_effective_cli_tool, resolve_herdr_restore_action,
-        restore_pane_layout, right_drawer_bounds, save_pane_node,
+        herdr_agent_matches_project, resolve_drop_zone, resolve_effective_cli_tool,
+        resolve_herdr_restore_action, restore_pane_layout, right_drawer_bounds, save_pane_node,
     };
     use super::herdr_bridge::HerdrTerminalInfo;
     use cm_core::workspace_session::{
@@ -9076,13 +9220,49 @@ mod tests {
         };
 
         assert_eq!(
-            resolve_herdr_restore_action(&saved, Some(&live), Some(("agy-project", true))),
+            resolve_herdr_restore_action(&saved, Some(&live), Some(("agy-project", true)), true, false),
             HerdrRestoreAction::Attach {
                 address: "t22".into(),
                 cwd: Some("E:/Dev/agy-project".into()),
                 cli_tool: "agy".into(),
                 project_id: "agy-project".into(),
                 title: "agy-project".into(),
+                shell_only: false,
+            }
+        );
+
+        let split_shell = SavedTab {
+            project_id: Some("stale-project".into()),
+            cwd: Some("E:/Dev/agy-project".into()),
+            title: "agy-project".into(),
+            shell_only: true,
+            herdr_address: Some("t23".into()),
+            cli_tool: Some("antigravity".into()),
+        };
+        let split_live = HerdrTerminalInfo {
+            address: "t23".into(),
+            agent: "antigravity".into(),
+            cwd: Some("E:/Dev/agy-project".into()),
+            state: "running".into(),
+            status: None,
+            turn: 0,
+            where_label: None,
+        };
+        assert_eq!(
+            resolve_herdr_restore_action(
+                &split_shell,
+                Some(&split_live),
+                Some(("stale-project", false)),
+                true,
+                false,
+            ),
+            HerdrRestoreAction::Attach {
+                address: "t23".into(),
+                cwd: Some("E:/Dev/agy-project".into()),
+                cli_tool: "antigravity".into(),
+                project_id: String::new(),
+                title: "agy-project".into(),
+                shell_only: true,
             }
         );
     }
@@ -9108,26 +9288,68 @@ mod tests {
     }
 
     #[test]
-    fn dead_herdr_restore_falls_back_to_project_or_shell() {
+    fn dead_herdr_restore_preserves_herdr_mode_and_prevents_duplicate_project_locks() {
         let saved = SavedTab {
             project_id: Some("project-1".into()),
             cwd: Some("E:/Dev/project-1".into()),
             title: "project-1".into(),
             shell_only: false,
             herdr_address: Some("expired".into()),
-            cli_tool: Some("hermes".into()),
+            cli_tool: Some("codex".into()),
         };
+        // Even when the project's static `use_herdr` flag is false (launched via context menu),
+        // restoring an expired Herdr session after reboot keeps Herdr orchestration mode.
         assert_eq!(
-            resolve_herdr_restore_action(&saved, None, Some(("project-1", true))),
+            resolve_herdr_restore_action(&saved, None, Some(("project-1", false)), true, false),
             HerdrRestoreAction::Project {
                 project_id: "project-1".into(),
                 use_herdr: true,
             }
         );
+        // When herdr-core is unavailable, gracefully fall back to an embedded project terminal.
         assert_eq!(
-            resolve_herdr_restore_action(&saved, None, None),
-            HerdrRestoreAction::Shell
+            resolve_herdr_restore_action(&saved, None, Some(("project-1", true)), false, false),
+            HerdrRestoreAction::Project {
+                project_id: "project-1".into(),
+                use_herdr: false,
+            }
         );
+        // Duplicate project reference in a legacy snapshot must degrade to a companion Herdr shell
+        // rather than launching a second conflicting `codex resume` against the same conversation.
+        assert_eq!(
+            resolve_herdr_restore_action(&saved, None, Some(("project-1", false)), true, true),
+            HerdrRestoreAction::Shell { use_herdr: true }
+        );
+        // A companion Herdr split shell restores as a Herdr shell (never as the sibling project).
+        let split_shell = SavedTab {
+            shell_only: true,
+            ..saved.clone()
+        };
+        assert_eq!(
+            resolve_herdr_restore_action(&split_shell, None, Some(("project-1", false)), true, false),
+            HerdrRestoreAction::Shell { use_herdr: true }
+        );
+        // Deleted project with expired Herdr address restores as a Herdr shell when available,
+        // or a local shell otherwise.
+        assert_eq!(
+            resolve_herdr_restore_action(&saved, None, None, true, false),
+            HerdrRestoreAction::Shell { use_herdr: true }
+        );
+        assert_eq!(
+            resolve_herdr_restore_action(&saved, None, None, false, false),
+            HerdrRestoreAction::Shell { use_herdr: false }
+        );
+    }
+
+    #[test]
+    fn herdr_agent_matching_distinguishes_shells_and_cli_aliases() {
+        assert!(herdr_agent_matches_project("antigravity", "agy"));
+        assert!(herdr_agent_matches_project("codex", "codex"));
+        assert!(herdr_agent_matches_project("claude-code", "claude"));
+        assert!(!herdr_agent_matches_project("antigravity", "codex"));
+        assert!(!herdr_agent_matches_project("pwsh.exe", "codex"));
+        assert!(!herdr_agent_matches_project("pwsh.exe", ""));
+        assert!(!herdr_agent_matches_project("", "codex"));
     }
 
     #[test]
