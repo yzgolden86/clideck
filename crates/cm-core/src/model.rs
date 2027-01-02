@@ -203,6 +203,9 @@ fn append_add_dir_flags(cmd: String, linked_dirs: &[String], shell_key: &str) ->
     if !matches!(preset.id, "claude" | "codex" | "agy" | "codebuddy") {
         return cmd;
     }
+    if preset.id == "codex" && has_codex_resume_or_fork_subcommand(trimmed) {
+        return cmd;
+    }
     let mut out = cmd;
     if preset.id == "codex" {
         let has_sandbox_flag = out.split_whitespace().any(|tok| {
@@ -263,6 +266,52 @@ fn has_noninteractive_subcommand(command: &str, _executable: &str) -> bool {
     matches!(first.trim_matches(['\'', '"']).to_ascii_lowercase().as_str(), "login" | "doctor" | "mcp" | "help")
 }
 
+fn has_codex_resume_or_fork_subcommand(command: &str) -> bool {
+    let rest = if let Some(quoted) = command.strip_prefix('"') {
+        quoted.split_once('"').map_or("", |(_, rest)| rest.trim_start())
+    } else {
+        command
+            .find(char::is_whitespace)
+            .map_or("", |index| command[index..].trim_start())
+    };
+    let mut tokens = rest.split_whitespace().peekable();
+    while let Some(token) = tokens.next() {
+        if token == "--" {
+            return false;
+        }
+        if matches!(
+            token,
+            "-c" | "--config"
+                | "-m"
+                | "--model"
+                | "-p"
+                | "--profile"
+                | "-s"
+                | "--sandbox"
+                | "-C"
+                | "--cd"
+                | "-a"
+                | "--ask-for-approval"
+                | "--add-dir"
+                | "--enable"
+                | "--disable"
+                | "--remote"
+                | "--remote-auth-token-env"
+                | "--local-provider"
+                | "-i"
+                | "--image"
+        ) {
+            let _ = tokens.next();
+            continue;
+        }
+        if token.starts_with('-') {
+            continue;
+        }
+        return matches!(token.to_ascii_lowercase().as_str(), "resume" | "fork");
+    }
+    false
+}
+
 fn escape_cmd_argument(value: &str) -> Option<String> {
     if value.contains(['"', '\r', '\n', '\0']) {
         return None;
@@ -285,7 +334,7 @@ fn escape_cmd_argument(value: &str) -> Option<String> {
 /// Automatically inserts `--no-daemon` for interactive Codex CLI launches so updated
 /// `config.toml` / Magpie model configurations take effect immediately without reusing
 /// a stale shared background daemon.
-fn ensure_codex_no_daemon(cmd: String) -> String {
+pub fn ensure_codex_no_daemon(cmd: String) -> String {
     let trimmed = cmd.trim();
     if trimmed.is_empty() {
         return cmd;

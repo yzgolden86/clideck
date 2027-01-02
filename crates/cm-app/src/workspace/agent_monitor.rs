@@ -288,10 +288,8 @@ pub(crate) struct TabAgentTelemetry {
     pub seen_running: bool,
     pub hook_controlled: bool,
     pub herdr_controlled: bool,
-    pub last_bell_count: u64,
     pub last_output_bytes: u64,
     pub last_output_seen_at: Option<Instant>,
-    first_observed_at: Option<Instant>,
     last_user_typing_at: Option<Instant>,
     last_resize_at: Option<Instant>,
     has_submitted_prompt: bool,
@@ -652,7 +650,6 @@ impl TabAgentTelemetry {
             return;
         }
 
-        let first_seen = *self.first_observed_at.get_or_insert(now);
         let new_bytes = activity.output_bytes > self.last_output_bytes;
         if new_bytes {
             self.last_output_bytes = activity.output_bytes;
@@ -673,10 +670,6 @@ impl TabAgentTelemetry {
             .is_some_and(|t| now.saturating_duration_since(t) >= Duration::from_millis(1200))
         {
             self.autonomous_output_streak = 0;
-        }
-        let new_bell = activity.bell_count > self.last_bell_count;
-        if new_bell {
-            self.last_bell_count = activity.bell_count;
         }
 
         let title_spinning = osc_title.is_some_and(has_spinner_or_active_title);
@@ -704,12 +697,10 @@ impl TabAgentTelemetry {
         let quiet_long_enough = self
             .last_output_seen_at
             .is_some_and(|t| now.saturating_duration_since(t) >= quiet_threshold);
-        let past_startup_grace = self.has_submitted_prompt
-            || now.saturating_duration_since(first_seen) >= Duration::from_millis(2500);
         let sustained_autonomous_output =
-            past_startup_grace && self.autonomous_output_streak >= 3;
+            self.has_submitted_prompt && self.autonomous_output_streak >= 3;
 
-        if screen_attention || (new_bell && !tab_focused) {
+        if screen_attention {
             self.transition_to(AgentStatus::Attention, now);
             self.status_detail = Some("等待确认".into());
         } else if title_spinning
@@ -727,6 +718,7 @@ impl TabAgentTelemetry {
         } else if self.seen_running && !tab_focused && quiet_long_enough && (bare_shell_prompt || persistent_tui) {
             self.transition_to(AgentStatus::Done, now);
             self.seen_running = false;
+            self.has_submitted_prompt = false;
             self.status_detail = Some("本轮已完成".into());
         } else if !recent_output
             && (bare_shell_prompt || quiet_long_enough)
@@ -735,9 +727,11 @@ impl TabAgentTelemetry {
             if !tab_focused && self.seen_running {
                 self.transition_to(AgentStatus::Done, now);
                 self.seen_running = false;
+                self.has_submitted_prompt = false;
                 self.status_detail = Some("本轮已完成".into());
             } else {
                 self.transition_to(AgentStatus::Idle, now);
+                self.has_submitted_prompt = false;
                 self.status_detail = None;
             }
         }
@@ -754,6 +748,7 @@ pub(crate) struct HookPayload {
     pub agent_id: Option<String>,
     pub agent_type: Option<String>,
     pub tool_name: Option<String>,
+    pub session_id: Option<String>,
 }
 
 impl HookPayload {
@@ -765,6 +760,14 @@ impl HookPayload {
                 .and_then(|v| v.as_str())
                 .map(|s| s.to_string())
         };
+        let session_id = str_field("sessionId")
+            .or_else(|| str_field("session_id"))
+            .or_else(|| str_field("conversationId"))
+            .or_else(|| str_field("conversation_id"))
+            .or_else(|| str_field("threadId"))
+            .or_else(|| str_field("thread_id"))
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty());
         Some(Self {
             tab_id: str_field("tabId")?,
             event: str_field("event")?,
@@ -774,6 +777,7 @@ impl HookPayload {
             agent_id: str_field("agentId"),
             agent_type: str_field("agentType"),
             tool_name: str_field("toolName"),
+            session_id,
         })
     }
 }
@@ -1271,6 +1275,7 @@ mod tests {
                 agent_id: Some("ag-1".into()),
                 agent_type: Some("Explore".into()),
                 tool_name: None,
+                session_id: None,
             },
             false,
             Some(12),
@@ -1290,6 +1295,7 @@ mod tests {
                 agent_id: None,
                 agent_type: None,
                 tool_name: Some("Bash".into()),
+                session_id: None,
             },
             false,
             Some(18),
@@ -1306,6 +1312,7 @@ mod tests {
                 agent_id: None,
                 agent_type: None,
                 tool_name: None,
+                session_id: None,
             },
             false,
             Some(25),
@@ -1343,6 +1350,7 @@ mod tests {
                 agent_id: None,
                 agent_type: None,
                 tool_name: None,
+                session_id: None,
             },
             false,
             None,
@@ -1358,6 +1366,7 @@ mod tests {
                 agent_id: None,
                 agent_type: None,
                 tool_name: None,
+                session_id: None,
             },
             false,
             None,
@@ -1374,6 +1383,7 @@ mod tests {
                     agent_id: Some(format!("agent-{index}")),
                     agent_type: Some("worker".into()),
                     tool_name: None,
+                    session_id: None,
                 },
                 false,
                 None,
@@ -1485,6 +1495,97 @@ mod tests {
             now + Duration::from_secs(1),
         );
         assert_eq!(telemetry.status, AgentStatus::Done);
+    }
+
+    #[test]
+    fn bell_and_unsubmitted_background_output_do_not_trigger_false_attention_or_done() {
+        let base = Instant::now();
+        let mut telemetry = TabAgentTelemetry::default();
+        let idle_lines = vec!["PS E:\\Dev\\repo> ".to_string()];
+
+        // 1. Stray BEL (\x07) in a background terminal must NOT trigger Attention.
+        telemetry.update_from_terminal(
+            SessionState::Running,
+            None,
+            SessionActivity {
+                output_bytes: 16,
+                bell_count: 1,
+                ..SessionActivity::default()
+            },
+            &idle_lines,
+            false,
+            base,
+        );
+        assert_eq!(telemetry.status, AgentStatus::Idle);
+
+        // 2. Repeated background output bursts without a submitted prompt must NOT fake Running -> Done.
+        for step in 1..=5_u64 {
+            telemetry.update_from_terminal(
+                SessionState::Running,
+                None,
+                SessionActivity {
+                    output_bytes: 16 + step * 32,
+                    bell_count: 1,
+                    ..SessionActivity::default()
+                },
+                &idle_lines,
+                false,
+                base + Duration::from_secs(3) + Duration::from_millis(step * 250),
+            );
+            assert_eq!(telemetry.status, AgentStatus::Idle);
+        }
+
+        // 3. Submitting a real prompt enters Running -> Done, then resets so later idle redraws stay quiet.
+        let submit_at = base + Duration::from_secs(10);
+        telemetry.note_user_input(true, submit_at);
+        for step in 1..=3_u64 {
+            telemetry.update_from_terminal(
+                SessionState::Running,
+                None,
+                SessionActivity {
+                    output_bytes: 200 + step * 64,
+                    bell_count: 1,
+                    ..SessionActivity::default()
+                },
+                &["streaming answer...".to_string()],
+                false,
+                submit_at + Duration::from_millis(step * 250),
+            );
+        }
+        assert_eq!(telemetry.status, AgentStatus::Running);
+
+        let done_at = submit_at + Duration::from_secs(8);
+        telemetry.update_from_terminal(
+            SessionState::Running,
+            None,
+            SessionActivity {
+                output_bytes: 392,
+                bell_count: 1,
+                ..SessionActivity::default()
+            },
+            &idle_lines,
+            false,
+            done_at,
+        );
+        assert_eq!(telemetry.status, AgentStatus::Done);
+        telemetry.mark_focused();
+        assert_eq!(telemetry.status, AgentStatus::Idle);
+
+        for step in 1..=4_u64 {
+            telemetry.update_from_terminal(
+                SessionState::Running,
+                None,
+                SessionActivity {
+                    output_bytes: 400 + step * 32,
+                    bell_count: 1,
+                    ..SessionActivity::default()
+                },
+                &idle_lines,
+                false,
+                done_at + Duration::from_secs(2) + Duration::from_millis(step * 250),
+            );
+            assert_eq!(telemetry.status, AgentStatus::Idle);
+        }
     }
 
     #[test]

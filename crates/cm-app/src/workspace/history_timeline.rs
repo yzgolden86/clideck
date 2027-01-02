@@ -1,11 +1,12 @@
 use serde_json::Value;
 use std::{
     cmp::Reverse,
+    collections::HashSet,
     env,
     fs::{self, File},
     io::{self, Read, Seek, SeekFrom},
     path::{Path, PathBuf},
-    time::SystemTime,
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 const TAIL_BYTES: u64 = 3 * 1024 * 1024;
@@ -62,19 +63,80 @@ struct SessionFile {
     session_id: Option<String>,
 }
 
+fn resolve_home_dir() -> Option<PathBuf> {
+    ["USERPROFILE", "HOME"]
+        .into_iter()
+        .filter_map(env::var_os)
+        .find(|value| !value.is_empty())
+        .map(PathBuf::from)
+}
+
 pub(crate) fn load_recent_history(
     cwd: Option<&Path>,
     cli_tool: &str,
     startup_args: &[String],
     max_items: usize,
 ) -> Result<HistoricalTimelineResult, String> {
-    let home = ["USERPROFILE", "HOME"]
-        .into_iter()
-        .filter_map(env::var_os)
-        .find(|value| !value.is_empty())
-        .map(PathBuf::from)
-        .ok_or("无法确定用户主目录")?;
+    let home = resolve_home_dir().ok_or("无法确定用户主目录")?;
     load_history_from_home(&home, cwd, cli_tool, startup_args, max_items)
+}
+
+/// Discovers the newest unclaimed session/conversation ID for a companion split pane
+/// running Codex CLI, Claude Code, or Antigravity CLI in `cwd`.
+pub(crate) fn discover_unclaimed_session_id(
+    cwd: &Path,
+    cli_tool: &str,
+    launched_after: Option<SystemTime>,
+    claimed_ids: &HashSet<String>,
+) -> Option<String> {
+    let home = resolve_home_dir()?;
+    discover_unclaimed_session_id_from_home(&home, cwd, cli_tool, launched_after, claimed_ids)
+}
+
+pub(crate) fn discover_unclaimed_session_id_from_home(
+    home: &Path,
+    cwd: &Path,
+    cli_tool: &str,
+    launched_after: Option<SystemTime>,
+    claimed_ids: &HashSet<String>,
+) -> Option<String> {
+    let preset = cm_core::presets::find_preset(cli_tool)?;
+    if preset.id.is_empty() {
+        return None;
+    }
+    let min_time = launched_after
+        .map(|t| t.checked_sub(Duration::from_secs(10)).unwrap_or(UNIX_EPOCH))
+        .or_else(|| SystemTime::now().checked_sub(Duration::from_secs(12 * 3600)));
+    let normalized_cwd = normalize_cwd(&cwd.to_string_lossy());
+    if normalized_cwd.is_empty() {
+        return None;
+    }
+    match preset.id {
+        "codex" => find_unclaimed_codex_session(
+            &home.join(".codex/sessions"),
+            &normalized_cwd,
+            min_time,
+            claimed_ids,
+        ),
+        "claude" => find_unclaimed_claude_session(
+            &home.join(".claude/projects"),
+            &normalized_cwd,
+            min_time,
+            claimed_ids,
+        ),
+        "agy" => {
+            let min_epoch = min_time
+                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                .map(|d| d.as_secs() as i64);
+            cm_core::workspace_session::discover_agy_conversation_id(
+                &home.join(".gemini/antigravity-cli/conversation_summaries.db"),
+                cwd,
+                min_epoch,
+                claimed_ids,
+            )
+        }
+        _ => None,
+    }
 }
 
 pub(crate) fn extract_resume_session_id(startup_args: &[String]) -> Option<String> {
@@ -86,15 +148,17 @@ pub(crate) fn extract_resume_session_id(startup_args: &[String]) -> Option<Strin
         .iter()
         .position(|token| is_agent_cli_command(token));
     for (index, token) in tokens.iter().enumerate() {
+        let only_flags_since_cli = cli_command_index.is_some_and(|command_index| {
+            index > command_index
+                && tokens[command_index + 1..index]
+                    .iter()
+                    .all(|between| between.starts_with('-'))
+        });
         let flag_value = match *token {
             "--resume" | "--session-id" | "--conversation" => {
                 tokens.get(index + 1).copied()
             }
-            "resume" | "-r"
-                if cli_command_index.is_some_and(|command_index| command_index + 1 == index) =>
-            {
-                tokens.get(index + 1).copied()
-            }
+            "resume" | "-r" if only_flags_since_cli => tokens.get(index + 1).copied(),
             _ => token
                 .strip_prefix("--resume=")
                 .or_else(|| token.strip_prefix("--session-id="))
@@ -309,6 +373,96 @@ fn find_codex_session(root: &Path, cwd: Option<&str>, id: Option<&str>) -> Optio
             None
         }
     })
+}
+
+fn find_unclaimed_codex_session(
+    root: &Path,
+    cwd: &str,
+    min_time: Option<SystemTime>,
+    claimed_ids: &HashSet<String>,
+) -> Option<String> {
+    let days = date_directories(root, 4)
+        .into_iter()
+        .flat_map(|year| date_directories(&year, 2))
+        .flat_map(|month| date_directories(&month, 2))
+        .take(5);
+    let mut files = session_files(root, Source::Codex);
+    for day in days {
+        files.extend(session_files(&day, Source::Codex).into_iter().filter(|file| {
+            file.path
+                .file_name()
+                .is_some_and(|name| name.as_encoded_bytes().starts_with(b"rollout-"))
+        }));
+    }
+    if let Some(min_time) = min_time {
+        files.retain(|file| file.modified >= min_time);
+    }
+    files.sort_unstable_by_key(|file| Reverse(file.modified));
+    files.truncate(32);
+    files.into_iter().find_map(|file| {
+        let meta = codex_metadata(&file.path)?;
+        if normalize_cwd(meta["cwd"].as_str()?) != cwd {
+            return None;
+        }
+        let id = codex_id(&meta)?.trim();
+        if id.is_empty() || claimed_ids.contains(&id.to_ascii_lowercase()) {
+            return None;
+        }
+        Some(id.to_owned())
+    })
+}
+
+fn find_unclaimed_claude_session(
+    root: &Path,
+    cwd: &str,
+    min_time: Option<SystemTime>,
+    claimed_ids: &HashSet<String>,
+) -> Option<String> {
+    let mut projects: Vec<_> = entries(root)
+        .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir()))
+        .map(|entry| entry.path())
+        .collect();
+    let encoded = cwd.replace([':', '/', '_', '.', ' '], "-");
+    let mut check_header = false;
+    let matches = |path: &PathBuf| {
+        path.file_name().is_some_and(|name| {
+            if cfg!(windows) {
+                name.eq_ignore_ascii_case(&encoded)
+            } else {
+                name == encoded.as_str()
+            }
+        })
+    };
+    if projects.iter().any(matches) {
+        projects.retain(matches);
+    } else {
+        check_header = true;
+    }
+    let mut candidates: Vec<_> = projects
+        .into_iter()
+        .flat_map(|project| session_files(&project, Source::Claude))
+        .filter_map(|file| {
+            if let Some(min_time) = min_time
+                && file.modified < min_time
+            {
+                return None;
+            }
+            let stem = file.path.file_stem()?.to_str()?.trim();
+            let lower = stem.to_ascii_lowercase();
+            if stem.is_empty()
+                || lower.starts_with("agent-")
+                || claimed_ids.contains(&lower)
+            {
+                return None;
+            }
+            Some((file.modified, stem.to_owned(), file.path))
+        })
+        .collect();
+    candidates.sort_unstable_by_key(|(modified, _, _)| Reverse(*modified));
+    candidates
+        .into_iter()
+        .find(|(_, _, path)| !check_header || claude_cwd_matches(path, cwd))
+        .map(|(_, stem, _)| stem)
 }
 
 fn claude_cwd_matches(path: &Path, cwd: &str) -> bool {
@@ -1076,5 +1230,83 @@ mod tests {
             max_chunk: 1,
         };
         assert_eq!(read_available(&mut truncated, 8).unwrap(), b"xy");
+    }
+
+    #[test]
+    fn unclaimed_session_discovery_skips_claimed_sibling_ids_and_supports_flag_prefixed_resume() {
+        assert_eq!(
+            extract_resume_session_id(&[
+                "codex --no-daemon resume 01a2c043-2ba2-7d83-9a0b-3e8b0d3e0567".into()
+            ])
+            .as_deref(),
+            Some("01a2c043-2ba2-7d83-9a0b-3e8b0d3e0567")
+        );
+        assert_eq!(
+            extract_resume_session_id(&[
+                "claude --dangerously-skip-permissions -r bf3949cd-aa64".into()
+            ])
+            .as_deref(),
+            Some("bf3949cd-aa64")
+        );
+        assert_eq!(
+            extract_resume_session_id(&["claude rm -r not-a-session".into()]),
+            None
+        );
+
+        let home = tempdir().unwrap();
+        let now_secs = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let p_main = write_log(
+            home.path(),
+            ".codex/sessions/2027/01/02/rollout-main.jsonl",
+            &[meta("E:/Dev/shared", "codex-main"), event("main")],
+        );
+        set_modified(&p_main, now_secs);
+        let p_split = write_log(
+            home.path(),
+            ".codex/sessions/2027/01/02/rollout-split.jsonl",
+            &[meta("E:/Dev/shared", "codex-split"), event("split")],
+        );
+        set_modified(&p_split, now_secs - 5);
+
+        let mut claimed = HashSet::new();
+        claimed.insert("codex-main".to_owned());
+        assert_eq!(
+            discover_unclaimed_session_id_from_home(
+                home.path(),
+                Path::new("E:/Dev/shared"),
+                "codex",
+                Some(UNIX_EPOCH + Duration::from_secs(now_secs - 30)),
+                &claimed,
+            )
+            .as_deref(),
+            Some("codex-split")
+        );
+
+        let p_claude_agent = write_log(
+            home.path(),
+            ".claude/projects/E--Dev-shared/agent-sub.jsonl",
+            &[claude_user(json!("subagent"))],
+        );
+        set_modified(&p_claude_agent, now_secs);
+        let p_claude_main = write_log(
+            home.path(),
+            ".claude/projects/E--Dev-shared/bf3949cd-main.jsonl",
+            &[claude_user(json!("main"))],
+        );
+        set_modified(&p_claude_main, now_secs - 3);
+        assert_eq!(
+            discover_unclaimed_session_id_from_home(
+                home.path(),
+                Path::new("E:/Dev/shared"),
+                "claude-code",
+                Some(UNIX_EPOCH + Duration::from_secs(now_secs - 30)),
+                &claimed,
+            )
+            .as_deref(),
+            Some("bf3949cd-main")
+        );
     }
 }

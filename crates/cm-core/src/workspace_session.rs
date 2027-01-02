@@ -1,5 +1,6 @@
-use std::{fs, io::ErrorKind, path::Path};
+use std::{collections::HashSet, fs, io::ErrorKind, path::Path, time::Duration};
 
+use rusqlite::{Connection, OpenFlags};
 use serde::{Deserialize, Serialize};
 
 use crate::Result;
@@ -22,6 +23,8 @@ pub struct SavedTab {
     pub herdr_address: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cli_tool: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub startup_cmd: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -235,6 +238,140 @@ impl WorkspaceSessionSnapshot {
     }
 }
 
+/// Read-only lookup of the newest unclaimed Antigravity CLI top-level conversation ID
+/// matching `cwd` in `~/.gemini/antigravity-cli/conversation_summaries.db`.
+pub fn discover_agy_conversation_id(
+    db_path: &Path,
+    cwd: &Path,
+    min_modified_epoch_secs: Option<i64>,
+    claimed_ids: &HashSet<String>,
+) -> Option<String> {
+    if !db_path.is_file() {
+        return None;
+    }
+    let target_cwd = normalize_uri_path(&cwd.to_string_lossy());
+    if target_cwd.is_empty() {
+        return None;
+    }
+    let conn = Connection::open_with_flags(
+        db_path,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )
+    .ok()?;
+    let _ = conn.busy_timeout(Duration::from_millis(50));
+    let mut stmt = conn
+        .prepare(
+            "SELECT conversation_id, workspace_uris, last_modified_time \
+             FROM conversation_summaries \
+             WHERE non_top_level = 0 AND workspace_uris != '' \
+             ORDER BY last_modified_time DESC \
+             LIMIT 64",
+        )
+        .ok()?;
+    let rows = stmt
+        .query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+            ))
+        })
+        .ok()?;
+    for row in rows.flatten() {
+        let (id, uris_json, modified_raw) = row;
+        let id_trimmed = id.trim();
+        if id_trimmed.is_empty() || claimed_ids.contains(&id_trimmed.to_ascii_lowercase()) {
+            continue;
+        }
+        if let Some(min_epoch) = min_modified_epoch_secs {
+            let Some(ts) = parse_sqlite_iso_epoch(&modified_raw) else {
+                continue;
+            };
+            if ts < min_epoch {
+                continue;
+            }
+        }
+        let Ok(uris) = serde_json::from_str::<Vec<String>>(&uris_json) else {
+            continue;
+        };
+        if uris.iter().any(|uri| file_uri_matches_path(uri, &target_cwd)) {
+            return Some(id_trimmed.to_owned());
+        }
+    }
+    None
+}
+
+fn parse_sqlite_iso_epoch(raw: &str) -> Option<i64> {
+    let trimmed = raw.trim();
+    if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(trimmed) {
+        return Some(dt.timestamp());
+    }
+    // Antigravity writes "YYYY-MM-DD HH:MM:SS.fffffff+00:00" with a space separator.
+    let normalized = if trimmed.len() > 10 && trimmed.as_bytes()[10] == b' ' {
+        format!("{}T{}", &trimmed[..10], &trimmed[11..])
+    } else {
+        trimmed.to_owned()
+    };
+    chrono::DateTime::parse_from_rfc3339(&normalized)
+        .ok()
+        .map(|dt| dt.timestamp())
+}
+
+fn file_uri_matches_path(uri: &str, normalized_target: &str) -> bool {
+    let stripped = uri
+        .trim()
+        .strip_prefix("file:///")
+        .or_else(|| uri.trim().strip_prefix("file://"))
+        .unwrap_or(uri.trim());
+    let decoded = percent_decode_utf8(stripped);
+    normalize_uri_path(&decoded) == normalized_target
+}
+
+fn percent_decode_utf8(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let (Some(hi), Some(lo)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2]))
+        {
+            out.push((hi << 4) | lo);
+            i += 3;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8(out).unwrap_or_else(|_| input.to_owned())
+}
+
+fn hex_val(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn normalize_uri_path(path: &str) -> String {
+    let mut normalized = path
+        .trim()
+        .trim_start_matches(r"\\?\")
+        .replace('\\', "/");
+    while normalized.ends_with('/') && normalized.len() > 1 {
+        if normalized.len() == 3 && normalized.as_bytes()[1] == b':' {
+            break;
+        }
+        normalized.pop();
+    }
+    if cfg!(windows) {
+        normalized.make_ascii_lowercase();
+    }
+    normalized
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -252,6 +389,7 @@ mod tests {
                         shell_only: false,
                         herdr_address: None,
                         cli_tool: None,
+                        startup_cmd: None,
                     },
                     SavedTab {
                         project_id: None,
@@ -260,6 +398,7 @@ mod tests {
                         shell_only: true,
                         herdr_address: None,
                         cli_tool: None,
+                        startup_cmd: None,
                     },
                 ],
                 active_index: 1,
@@ -275,6 +414,7 @@ mod tests {
                         shell_only: true,
                         herdr_address: None,
                         cli_tool: None,
+                        startup_cmd: None,
                     }],
                     active_index: 0,
                 }),
@@ -305,6 +445,7 @@ mod tests {
                             shell_only: false,
                             herdr_address: Some("herdr-c".into()),
                             cli_tool: Some("agy".into()),
+                            startup_cmd: None,
                         }],
                         active_index: 0,
                     },
@@ -373,6 +514,7 @@ mod tests {
         };
         assert_eq!(tabs[0].herdr_address, None);
         assert_eq!(tabs[0].cli_tool, None);
+        assert_eq!(tabs[0].startup_cmd, None);
 
         let with_herdr = WorkspaceSessionSnapshot::new(SavedPaneNode::Leaf {
             tabs: vec![SavedTab {
@@ -382,6 +524,7 @@ mod tests {
                 shell_only: false,
                 herdr_address: Some("t1x".into()),
                 cli_tool: Some("agy".into()),
+                startup_cmd: Some("agy --conversation=abc-123".into()),
             }],
             active_index: 0,
         });
@@ -389,6 +532,7 @@ mod tests {
         let saved_tab = &encoded["workspaces"][0]["root"]["tabs"][0];
         assert_eq!(saved_tab["herdr_address"], "t1x");
         assert_eq!(saved_tab["cli_tool"], "agy");
+        assert_eq!(saved_tab["startup_cmd"], "agy --conversation=abc-123");
         assert_eq!(
             serde_json::from_value::<WorkspaceSessionSnapshot>(encoded).unwrap(),
             with_herdr
@@ -435,6 +579,7 @@ mod tests {
                             shell_only: true,
                             herdr_address: None,
                             cli_tool: None,
+                            startup_cmd: None,
                         }],
                         active_index: 99,
                     }),
@@ -453,5 +598,87 @@ mod tests {
             panic!("empty split branch should be pruned");
         };
         assert_eq!(*active_index, 0);
+    }
+
+    #[test]
+    fn agy_conversation_discovery_filters_workspace_recency_and_claimed_ids() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("conversation_summaries.db");
+        let conn = Connection::open(&db_path).unwrap();
+        conn.execute(
+            "CREATE TABLE conversation_summaries (
+                conversation_id TEXT PRIMARY KEY,
+                workspace_uris TEXT NOT NULL,
+                last_modified_time TEXT NOT NULL,
+                non_top_level INTEGER NOT NULL DEFAULT 0
+            )",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO conversation_summaries VALUES (?1, ?2, ?3, ?4)",
+            (
+                "conv-claimed",
+                r#"["file:///e%3A/Dev/research/coral%20kg"]"#,
+                "2027-01-02 04:10:00.000000+00:00",
+                0,
+            ),
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO conversation_summaries VALUES (?1, ?2, ?3, ?4)",
+            (
+                "conv-subagent",
+                r#"["file:///e%3A/Dev/research/coral%20kg"]"#,
+                "2027-01-02 04:09:00.000000+00:00",
+                1,
+            ),
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO conversation_summaries VALUES (?1, ?2, ?3, ?4)",
+            (
+                "conv-target",
+                r#"["file:///e%3A/Dev/research/coral%20kg"]"#,
+                "2027-01-02 04:05:00.000000+00:00",
+                0,
+            ),
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO conversation_summaries VALUES (?1, ?2, ?3, ?4)",
+            (
+                "conv-other-dir",
+                r#"["file:///e%3A/Dev/other"]"#,
+                "2027-01-02 04:15:00.000000+00:00",
+                0,
+            ),
+        )
+        .unwrap();
+        drop(conn);
+
+        let mut claimed = HashSet::new();
+        claimed.insert("conv-claimed".to_owned());
+        let min_epoch = parse_sqlite_iso_epoch("2027-01-02 04:00:00+00:00");
+        assert_eq!(
+            discover_agy_conversation_id(
+                &db_path,
+                Path::new(r"E:\Dev\research\coral kg"),
+                min_epoch,
+                &claimed,
+            )
+            .as_deref(),
+            Some("conv-target")
+        );
+        let too_new = parse_sqlite_iso_epoch("2027-01-02 04:08:00+00:00");
+        assert_eq!(
+            discover_agy_conversation_id(
+                &db_path,
+                Path::new(r"E:\Dev\research\coral kg"),
+                too_new,
+                &claimed,
+            ),
+            None
+        );
     }
 }

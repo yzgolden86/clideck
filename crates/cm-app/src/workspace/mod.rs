@@ -49,6 +49,7 @@ use std::{
     collections::{HashMap, HashSet},
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
+    time::{Duration, Instant, SystemTime},
 };
 use terminal_view::{TerminalEvent, TerminalView};
 
@@ -60,6 +61,7 @@ pub(crate) struct OpenEmbeddedTerminal {
     pub spec: PtySpawnSpec,
     pub herdr_address: Option<String>,
     pub shell_only: bool,
+    pub startup_cmd: Option<String>,
 }
 impl EventEmitter<OpenEmbeddedTerminal> for AppView {}
 
@@ -371,6 +373,7 @@ enum HerdrRestoreAction {
         project_id: String,
         title: String,
         shell_only: bool,
+        startup_cmd: Option<String>,
     },
     Project {
         project_id: String,
@@ -426,6 +429,7 @@ fn resolve_herdr_restore_action(
             },
             title: saved.title.clone(),
             shell_only: saved.shell_only,
+            startup_cmd: saved.startup_cmd.clone(),
         };
     }
     let prefer_herdr = saved.herdr_address.is_some() && herdr_available;
@@ -440,6 +444,77 @@ fn resolve_herdr_restore_action(
     } else {
         HerdrRestoreAction::Shell {
             use_herdr: prefer_herdr,
+        }
+    }
+}
+
+fn build_restored_split_startup_cmd(
+    detected_cmd: Option<&str>,
+    cli_tool: &str,
+    session_id: Option<&str>,
+) -> Option<String> {
+    let detected = detected_cmd.map(str::trim).filter(|s| !s.is_empty());
+    let session_id = session_id.map(str::trim).filter(|s| !s.is_empty());
+    let inferred_head = detected.and_then(|cmd| {
+        if let Some(after) = cmd.strip_prefix('"') {
+            after.split('"').next()
+        } else if let Some(after) = cmd.strip_prefix('\'') {
+            after.split('\'').next()
+        } else {
+            cmd.split_whitespace().next()
+        }
+    });
+    let preset = cm_core::presets::find_preset(cli_tool)
+        .filter(|p| !p.id.is_empty())
+        .or_else(|| inferred_head.and_then(cm_core::presets::find_preset).filter(|p| !p.id.is_empty()));
+
+    if let Some(cmd) = detected {
+        let already_resumes = history_timeline::extract_resume_session_id(&[cmd.to_owned()])
+            .is_some()
+            || cmd.split_whitespace().any(|tok| {
+                matches!(tok, "--continue" | "-c" | "resume" | "fork")
+                    || tok.starts_with("--resume")
+                    || tok.starts_with("--conversation")
+            });
+        if already_resumes || session_id.is_none() {
+            return Some(if preset.is_some_and(|p| p.id == "codex") {
+                cm_core::model::ensure_codex_no_daemon(cmd.to_owned())
+            } else {
+                cmd.to_owned()
+            });
+        }
+        let sid = session_id?;
+        return Some(match preset.map(|p| p.id) {
+            Some("codex") => {
+                let normalized = cm_core::model::ensure_codex_no_daemon(cmd.to_owned());
+                if let Some(rest) = normalized.strip_prefix("codex --no-daemon") {
+                    let rest = rest.trim();
+                    if rest.is_empty() {
+                        format!("codex --no-daemon resume {sid}")
+                    } else {
+                        format!("codex --no-daemon resume {rest} {sid}")
+                    }
+                } else {
+                    format!("{normalized} resume {sid}")
+                }
+            }
+            Some("claude") => format!("{cmd} --resume {sid}"),
+            Some("agy") => format!("{cmd} --conversation={sid}"),
+            _ => cmd.to_owned(),
+        });
+    }
+
+    let preset = preset?;
+    match (preset.id, session_id) {
+        ("codex", Some(sid)) => Some(format!("codex --no-daemon resume {sid}")),
+        ("codex", None) => Some("codex --no-daemon".into()),
+        ("claude", Some(sid)) => Some(format!("claude --resume {sid}")),
+        ("claude", None) => Some("claude".into()),
+        ("agy", Some(sid)) => Some(format!("agy --conversation={sid}")),
+        ("agy", None) => Some("agy".into()),
+        (_, _) => {
+            let cmd = preset.command.trim();
+            (!cmd.is_empty()).then(|| cmd.to_owned())
         }
     }
 }
@@ -1127,6 +1202,7 @@ impl AppView {
     }
 
     pub fn shutdown_terminals(&mut self, cx: &mut Context<Self>) {
+        self.discover_split_pane_sessions_sync(cx);
         self.save_workspace_session(cx);
         if let Some(cancel) = self.update_cancel.take() {
             cancel.store(true, std::sync::atomic::Ordering::Release);
@@ -1141,6 +1217,148 @@ impl AppView {
         self.workspace.active_workspace = 0;
     }
 
+    fn collect_claimed_session_ids(&self, cx: &Context<Self>) -> HashSet<String> {
+        let mut claimed = HashSet::new();
+        for entry in self.workspace.tabs.values() {
+            let view = entry.view.read(cx);
+            if let Some(id) = view
+                .detected_session_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                claimed.insert(id.to_ascii_lowercase());
+            }
+            if let Some(cmd) = view.detected_startup_cmd.as_deref()
+                && let Some(id) = history_timeline::extract_resume_session_id(&[cmd.to_owned()])
+            {
+                claimed.insert(id.to_ascii_lowercase());
+            }
+            if !view.request.shell_only
+                && !view.request.project_id.is_empty()
+                && let Some(project) = self.state.project(&view.request.project_id)
+                && let Some(cmd) = project.build_effective_startup_cmd()
+                && let Some(id) = history_timeline::extract_resume_session_id(&[cmd])
+            {
+                claimed.insert(id.to_ascii_lowercase());
+            }
+        }
+        claimed
+    }
+
+    fn discover_split_pane_sessions_sync(&mut self, cx: &mut Context<Self>) {
+        let mut claimed = self.collect_claimed_session_ids(cx);
+        let candidates: Vec<(TabId, PathBuf, String, Option<SystemTime>)> = self
+            .workspace
+            .tabs
+            .iter()
+            .filter_map(|(&tab, entry)| {
+                let view = entry.view.read(cx);
+                if !view.request.shell_only || view.detected_session_id.is_some() {
+                    return None;
+                }
+                if view.detected_startup_cmd.as_deref().is_some_and(|cmd| {
+                    history_timeline::extract_resume_session_id(&[cmd.to_owned()]).is_some()
+                }) {
+                    return None;
+                }
+                if view.request.herdr_address.is_none()
+                    && view.cli_launched_at.is_some_and(|t| {
+                        t.elapsed().is_ok_and(|elapsed| elapsed > Duration::from_secs(5))
+                    })
+                    && view.is_idle_at_bare_shell_prompt()
+                {
+                    return None;
+                }
+                let preset = cm_core::presets::find_preset(&view.request.cli_tool)?;
+                if !matches!(preset.id, "codex" | "claude" | "agy") {
+                    return None;
+                }
+                let cwd = view.request.spec.cwd.clone()?;
+                Some((tab, cwd, preset.id.to_owned(), view.cli_launched_at))
+            })
+            .collect();
+        for (tab, cwd, cli_tool, launched_at) in candidates {
+            if let Some(found) = history_timeline::discover_unclaimed_session_id(
+                &cwd,
+                &cli_tool,
+                launched_at,
+                &claimed,
+            ) {
+                claimed.insert(found.to_ascii_lowercase());
+                if let Some(entry) = self.workspace.tabs.get(&tab) {
+                    entry.view.update(cx, |view, _| {
+                        view.detected_session_id = Some(found);
+                    });
+                }
+            }
+        }
+    }
+
+    fn probe_split_pane_session_async(&mut self, tab: TabId, cx: &mut Context<Self>) {
+        let Some(entry) = self.workspace.tabs.get(&tab) else {
+            return;
+        };
+        let (cwd, cli_tool, launched_at) = {
+            let view = entry.view.read(cx);
+            if !view.request.shell_only || view.detected_session_id.is_some() {
+                return;
+            }
+            if view.detected_startup_cmd.as_deref().is_some_and(|cmd| {
+                history_timeline::extract_resume_session_id(&[cmd.to_owned()]).is_some()
+            }) {
+                return;
+            }
+            if view
+                .last_session_probe
+                .is_some_and(|last| last.elapsed() < Duration::from_secs(15))
+            {
+                return;
+            }
+            let Some(preset) = cm_core::presets::find_preset(&view.request.cli_tool) else {
+                return;
+            };
+            if !matches!(preset.id, "codex" | "claude" | "agy") {
+                return;
+            }
+            let Some(cwd) = view.request.spec.cwd.clone() else {
+                return;
+            };
+            (cwd, preset.id.to_owned(), view.cli_launched_at)
+        };
+        entry.view.update(cx, |view, _| {
+            view.last_session_probe = Some(Instant::now());
+        });
+        let claimed = self.collect_claimed_session_ids(cx);
+        let worker = cx.background_executor().spawn(async move {
+            history_timeline::discover_unclaimed_session_id(&cwd, &cli_tool, launched_at, &claimed)
+        });
+        cx.spawn(async move |this, cx| {
+            let Some(found) = worker.await else {
+                return;
+            };
+            let _ = this.update(cx, |this, cx| {
+                let claimed_now = this.collect_claimed_session_ids(cx);
+                if claimed_now.contains(&found.to_ascii_lowercase()) {
+                    return;
+                }
+                if let Some(entry) = this.workspace.tabs.get(&tab) {
+                    let mut updated = false;
+                    entry.view.update(cx, |view, _| {
+                        if view.request.shell_only && view.detected_session_id.is_none() {
+                            view.detected_session_id = Some(found);
+                            updated = true;
+                        }
+                    });
+                    if updated {
+                        this.save_workspace_session(cx);
+                    }
+                }
+            });
+        })
+        .detach();
+    }
+
     pub fn save_workspace_session(&mut self, cx: &Context<Self>) {
         let Some(snapshot) = self
             .workspace
@@ -1152,8 +1370,6 @@ impl AppView {
                 let view = entry.view.read(cx);
                 let project = self.state.project(&view.request.project_id);
                 let herdr_address = view.request.herdr_address.clone();
-                let cli_tool = (!view.request.cli_tool.trim().is_empty())
-                    .then(|| view.request.cli_tool.clone());
                 let shell_only = view.request.shell_only
                     || project.is_none()
                     || (herdr_address.is_none()
@@ -1161,6 +1377,23 @@ impl AppView {
                         && project.is_some_and(|project| {
                             project.build_effective_startup_cmd().is_some()
                         }));
+                let local_exited_to_shell = shell_only
+                    && herdr_address.is_none()
+                    && view.cli_launched_at.is_some_and(|t| {
+                        t.elapsed().is_ok_and(|elapsed| elapsed > Duration::from_secs(5))
+                    })
+                    && view.is_idle_at_bare_shell_prompt();
+                let cli_tool = (!local_exited_to_shell && !view.request.cli_tool.trim().is_empty())
+                    .then(|| view.request.cli_tool.clone());
+                let startup_cmd = if shell_only && !local_exited_to_shell {
+                    build_restored_split_startup_cmd(
+                        view.detected_startup_cmd.as_deref(),
+                        cli_tool.as_deref().unwrap_or_default(),
+                        view.detected_session_id.as_deref(),
+                    )
+                } else {
+                    None
+                };
                 Some(SavedTab {
                     project_id: (!shell_only && !view.request.project_id.is_empty())
                         .then(|| view.request.project_id.clone()),
@@ -1177,6 +1410,7 @@ impl AppView {
                     shell_only,
                     herdr_address,
                     cli_tool,
+                    startup_cmd,
                 })
             })
         else {
@@ -1383,6 +1617,7 @@ impl AppView {
                             project_id,
                             title,
                             shell_only,
+                            startup_cmd,
                         } => {
                             let title = if title.trim().is_empty() {
                                 this.herdr_restore_title(
@@ -1404,6 +1639,7 @@ impl AppView {
                                 ),
                                 herdr_address: Some(address),
                                 shell_only,
+                                startup_cmd,
                             };
                             this.open_embedded_with_id_in_pane(
                                 tab,
@@ -1607,6 +1843,7 @@ impl AppView {
             spec,
             herdr_address: None,
             shell_only: false,
+            startup_cmd: None,
         })
     }
 
@@ -1623,16 +1860,38 @@ impl AppView {
             .filter(|path| path.is_dir())
             .map(Path::to_path_buf)
             .unwrap_or_else(|| self.default_terminal_cwd());
-        let mut spec = build_shell_launch(shell, Some(&cwd), None, &HashMap::new())?;
+        let startup_cmd = build_restored_split_startup_cmd(
+            saved.startup_cmd.as_deref(),
+            saved.cli_tool.as_deref().unwrap_or_default(),
+            None,
+        );
+        let cli_tool = saved
+            .cli_tool
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .or_else(|| {
+                startup_cmd
+                    .as_deref()
+                    .and_then(|cmd| cmd.split_whitespace().next())
+                    .and_then(cm_core::presets::find_preset)
+                    .filter(|preset| !preset.id.is_empty())
+                    .map(|preset| preset.id.to_owned())
+            })
+            .unwrap_or_default();
+        let mut spec =
+            build_shell_launch(shell, Some(&cwd), startup_cmd.as_deref(), &HashMap::new())?;
         let history_mode = self.shell_history_mode(None);
         apply_shell_history_isolation(&mut spec, shell, &history_mode);
         Ok(OpenEmbeddedTerminal {
             project_id: String::new(),
             title: if saved.title.trim().is_empty() { "Shell".into() } else { saved.title.clone() },
-            cli_tool: String::new(),
+            cli_tool,
             spec,
             herdr_address: None,
             shell_only: true,
+            startup_cmd,
         })
     }
 
@@ -1741,6 +2000,15 @@ impl AppView {
         let subscription = cx.subscribe(&view, move |this, _, event, cx| match event {
             TerminalEvent::Changed => {
                 this.sync_running(cx);
+                let should_probe = this.workspace.tabs.get(&tab).is_some_and(|entry| {
+                    let v = entry.view.read(cx);
+                    v.request.shell_only
+                        && v.detected_session_id.is_none()
+                        && matches!(v.agent.status, AgentStatus::Done | AgentStatus::Idle)
+                });
+                if should_probe {
+                    this.probe_split_pane_session_async(tab, cx);
+                }
                 cx.notify();
             }
             TerminalEvent::NeedsAttention => {
@@ -2017,6 +2285,7 @@ impl AppView {
             spec,
             herdr_address: None,
             shell_only: true,
+            startup_cmd: None,
         })
     }
 
@@ -2128,33 +2397,75 @@ impl AppView {
                 )
             })
             .collect();
-        let updates: Vec<(Entity<TerminalView>, AgentStatus, String)> = self
+        let updates_with_tab: Vec<(TabId, Entity<TerminalView>, AgentStatus, String)> = self
             .workspace
             .tabs
-            .values()
-            .filter_map(|entry| {
+            .iter()
+            .filter_map(|(&tab, entry)| {
                 let addr = entry.view.read(cx).request.herdr_address.clone()?;
                 let (status, agent) = by_addr
                     .get(addr.as_str())
                     .copied()
                     .unwrap_or((AgentStatus::Idle, ""));
-                Some((entry.view.clone(), status, agent.to_owned()))
+                Some((tab, entry.view.clone(), status, agent.to_owned()))
             })
             .collect();
         let mut changed = false;
-        for (view, status, agent) in updates {
+        let mut save_needed = false;
+        let mut probe_tabs = Vec::new();
+        for (tab, view, status, agent) in updates_with_tab {
+            let mut should_probe = false;
             changed |= view.update(cx, |v, cx| {
                 let mut changed = v.sync_herdr_status(status, cx);
                 let live_agent = agent.trim();
-                if !live_agent.is_empty()
-                    && cli_icon_for(live_agent) != Icon::CliShell
-                    && v.request.cli_tool.trim() != live_agent
+                let is_cli_agent = !live_agent.is_empty() && cli_icon_for(live_agent) != Icon::CliShell;
+                if is_cli_agent {
+                    if v.request.cli_tool.trim() != live_agent {
+                        let prev_preset = cm_core::presets::find_preset(&v.request.cli_tool)
+                            .filter(|p| !p.id.is_empty())
+                            .map(|p| p.id);
+                        let next_preset = cm_core::presets::find_preset(live_agent)
+                            .filter(|p| !p.id.is_empty())
+                            .map(|p| p.id);
+                        if v.request.shell_only && prev_preset.is_some() && prev_preset != next_preset {
+                            v.detected_startup_cmd = None;
+                            v.detected_session_id = None;
+                            v.cli_launched_at = Some(SystemTime::now());
+                        }
+                        v.request.cli_tool = live_agent.to_owned();
+                        changed = true;
+                        save_needed = true;
+                    }
+                    if v.request.shell_only
+                        && v.detected_session_id.is_none()
+                        && matches!(status, AgentStatus::Done | AgentStatus::Idle)
+                    {
+                        should_probe = true;
+                    }
+                } else if !live_agent.is_empty()
+                    && v.request.shell_only
+                    && !v.request.cli_tool.trim().is_empty()
+                    && v.cli_launched_at.is_none_or(|t| {
+                        t.elapsed().is_ok_and(|elapsed| elapsed > Duration::from_secs(5))
+                    })
                 {
-                    v.request.cli_tool = live_agent.to_owned();
+                    v.request.cli_tool.clear();
+                    v.detected_startup_cmd = None;
+                    v.detected_session_id = None;
                     changed = true;
+                    save_needed = true;
                 }
                 changed
             });
+            if should_probe {
+                probe_tabs.push(tab);
+            }
+        }
+        if save_needed {
+            self.save_workspace_session(cx);
+        }
+        for tab in probe_tabs {
+            self.probe_split_pane_session_async(tab, cx);
         }
         changed
     }
@@ -2234,6 +2545,7 @@ impl AppView {
                 herdr_address: request.herdr_address.clone(),
                 cli_tool: (!request.cli_tool.trim().is_empty())
                     .then(|| request.cli_tool.clone()),
+                startup_cmd: request.startup_cmd.clone(),
             });
         self.sync_active_tab_flags(cx);
         if activate {
@@ -2415,6 +2727,7 @@ impl AppView {
             spec: herdr_bridge::build_attach_spec(bin, &info.address, cwd),
             herdr_address: Some(info.address.clone()),
             shell_only,
+            startup_cmd: None,
         })
     }
 
@@ -3456,6 +3769,7 @@ impl AppView {
                 spec,
                 herdr_address: None,
                 shell_only: true,
+                startup_cmd: None,
             },
             pane,
             tab,
@@ -3519,6 +3833,7 @@ impl AppView {
                         spec,
                         herdr_address: None,
                         shell_only: true,
+                        startup_cmd: None,
                     }
                 })
             }
@@ -9106,9 +9421,10 @@ fn find_pane(node: &PaneNode, pane: PaneId) -> Option<&PaneNode> {
 #[cfg(test)]
 mod tests {
     use super::{
-        HerdrRestoreAction, TabDropZone, WorkspaceHost, collect_pane_tabs, display_tab_title,
-        herdr_agent_matches_project, resolve_drop_zone, resolve_effective_cli_tool,
-        resolve_herdr_restore_action, restore_pane_layout, right_drawer_bounds, save_pane_node,
+        HerdrRestoreAction, TabDropZone, WorkspaceHost, build_restored_split_startup_cmd,
+        collect_pane_tabs, display_tab_title, herdr_agent_matches_project, resolve_drop_zone,
+        resolve_effective_cli_tool, resolve_herdr_restore_action, restore_pane_layout,
+        right_drawer_bounds, save_pane_node,
     };
     use super::herdr_bridge::HerdrTerminalInfo;
     use cm_core::workspace_session::{
@@ -9126,6 +9442,7 @@ mod tests {
                 shell_only,
                 herdr_address: None,
                 cli_tool: None,
+                startup_cmd: None,
             }],
             active_index: 0,
         }
@@ -9208,6 +9525,7 @@ mod tests {
             shell_only: false,
             herdr_address: Some("t22".into()),
             cli_tool: Some("agy".into()),
+            startup_cmd: None,
         };
         let live = HerdrTerminalInfo {
             address: "t22".into(),
@@ -9228,6 +9546,7 @@ mod tests {
                 project_id: "agy-project".into(),
                 title: "agy-project".into(),
                 shell_only: false,
+                startup_cmd: None,
             }
         );
 
@@ -9238,6 +9557,7 @@ mod tests {
             shell_only: true,
             herdr_address: Some("t23".into()),
             cli_tool: Some("antigravity".into()),
+            startup_cmd: Some("agy --conversation=conv-23".into()),
         };
         let split_live = HerdrTerminalInfo {
             address: "t23".into(),
@@ -9263,6 +9583,7 @@ mod tests {
                 project_id: String::new(),
                 title: "agy-project".into(),
                 shell_only: true,
+                startup_cmd: Some("agy --conversation=conv-23".into()),
             }
         );
     }
@@ -9296,6 +9617,7 @@ mod tests {
             shell_only: false,
             herdr_address: Some("expired".into()),
             cli_tool: Some("codex".into()),
+            startup_cmd: None,
         };
         // Even when the project's static `use_herdr` flag is false (launched via context menu),
         // restoring an expired Herdr session after reboot keeps Herdr orchestration mode.
@@ -9350,6 +9672,68 @@ mod tests {
         assert!(!herdr_agent_matches_project("pwsh.exe", "codex"));
         assert!(!herdr_agent_matches_project("pwsh.exe", ""));
         assert!(!herdr_agent_matches_project("", "codex"));
+    }
+
+    #[test]
+    fn restored_split_startup_cmd_synthesizes_resume_commands_and_falls_back_cleanly() {
+        // Discovered session ID upgrades bare agent launches into resume commands.
+        assert_eq!(
+            build_restored_split_startup_cmd(Some("codex"), "codex", Some("01a2-codex")).as_deref(),
+            Some("codex --no-daemon resume 01a2-codex")
+        );
+        assert_eq!(
+            build_restored_split_startup_cmd(
+                Some("codex --dangerously-bypass-approvals-and-sandbox"),
+                "codex",
+                Some("01a2-codex"),
+            )
+            .as_deref(),
+            Some("codex --no-daemon resume --dangerously-bypass-approvals-and-sandbox 01a2-codex")
+        );
+        assert_eq!(
+            build_restored_split_startup_cmd(
+                Some("claude --dangerously-skip-permissions"),
+                "claude",
+                Some("bf39-claude"),
+            )
+            .as_deref(),
+            Some("claude --dangerously-skip-permissions --resume bf39-claude")
+        );
+        assert_eq!(
+            build_restored_split_startup_cmd(Some("agy"), "antigravity", Some("b66a-agy"))
+                .as_deref(),
+            Some("agy --conversation=b66a-agy")
+        );
+        // Existing explicit resume commands are preserved without duplicating flags.
+        assert_eq!(
+            build_restored_split_startup_cmd(
+                Some("codex resume 01a2-explicit"),
+                "codex",
+                Some("01a2-other"),
+            )
+            .as_deref(),
+            Some("codex --no-daemon resume 01a2-explicit")
+        );
+        // Attached Herdr panes without typed command still synthesize from live `cli_tool` + ID.
+        assert_eq!(
+            build_restored_split_startup_cmd(None, "claude-code", Some("bf39-claude")).as_deref(),
+            Some("claude --resume bf39-claude")
+        );
+        assert_eq!(
+            build_restored_split_startup_cmd(None, "codex", None).as_deref(),
+            Some("codex --no-daemon")
+        );
+        assert_eq!(
+            build_restored_split_startup_cmd(None, "antigravity", Some("b66a-agy")).as_deref(),
+            Some("agy --conversation=b66a-agy")
+        );
+        assert_eq!(
+            build_restored_split_startup_cmd(None, "hermes", None).as_deref(),
+            Some("hermes")
+        );
+        // Plain shells remain empty shells.
+        assert_eq!(build_restored_split_startup_cmd(None, "pwsh.exe", None), None);
+        assert_eq!(build_restored_split_startup_cmd(None, "", None), None);
     }
 
     #[test]
@@ -9556,6 +9940,7 @@ mod tests {
                         shell_only: false,
                         herdr_address: None,
                         cli_tool: None,
+                        startup_cmd: None,
                     },
                     SavedTab {
                         project_id: Some("p2".into()),
@@ -9564,6 +9949,7 @@ mod tests {
                         shell_only: false,
                         herdr_address: None,
                         cli_tool: None,
+                        startup_cmd: None,
                     },
                 ],
                 active_index: 1,
@@ -9576,6 +9962,7 @@ mod tests {
                     shell_only: true,
                     herdr_address: None,
                     cli_tool: None,
+                    startup_cmd: None,
                 }],
                 active_index: 0,
             }),

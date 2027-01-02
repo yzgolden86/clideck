@@ -519,4 +519,37 @@ fn linked_dirs_append_add_dir_for_supported_clis_only() {
         opencode.build_effective_startup_cmd().as_deref(),
         Some("opencode")
     );
+
+    // Codex CLI 0.178+ rejects `--add-dir` during `resume` / `fork` because the
+    // existing session already tracks its own workspace roots.
+    let mut codex_resume = Project::new("CoralKG", "E:/Dev/research/coral kg");
+    codex_resume.cli_tool = "codex".into();
+    codex_resume.cli_args = "resume 01a2c26e-d085-7191-bdb0-9a0b02d168ad".into();
+    codex_resume.linked_dirs = vec![
+        "E:/Dev/research/coral".into(),
+        "E:/Dev/research/bleaching".into(),
+    ];
+    assert_eq!(
+        codex_resume.build_effective_startup_cmd().as_deref(),
+        Some("codex --no-daemon resume 01a2c26e-d085-7191-bdb0-9a0b02d168ad")
+    );
+
+    let mut codex_fork_with_model = Project::new("CoralFork", "E:/Dev/research/coral kg");
+    codex_fork_with_model.cli_tool = "codex".into();
+    codex_fork_with_model.cli_args = "-m gpt-6.3-astra fork 01a2c26e-d085-7191-bdb0-9a0b02d168ad".into();
+    codex_fork_with_model.linked_dirs = vec!["E:/Dev/research/coral".into()];
+    assert_eq!(
+        codex_fork_with_model.build_effective_startup_cmd().as_deref(),
+        Some("codex --no-daemon -m gpt-6.3-astra fork 01a2c26e-d085-7191-bdb0-9a0b02d168ad")
+    );
+
+    // Claude Code `--resume` still accepts `--add-dir`.
+    let mut claude_resume = Project::new("PaperResume", "E:/Dev/paper");
+    claude_resume.cli_tool = "claude".into();
+    claude_resume.cli_args = "--resume 1b36db5c-392c-4ce6-9904-9c37a5f0f5d4".into();
+    claude_resume.linked_dirs = vec!["E:/Refs/data".into()];
+    assert_eq!(
+        claude_resume.build_effective_startup_cmd().as_deref(),
+        Some("claude --resume 1b36db5c-392c-4ce6-9904-9c37a5f0f5d4 --add-dir 'E:/Refs/data'")
+    );
 }

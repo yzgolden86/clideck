@@ -403,6 +403,10 @@ pub(super) struct TerminalView {
     broadcast_active: bool,
     clipboard_dir: PathBuf,
     pub agent: TabAgentTelemetry,
+    pub detected_startup_cmd: Option<String>,
+    pub detected_session_id: Option<String>,
+    pub cli_launched_at: Option<SystemTime>,
+    pub last_session_probe: Option<Instant>,
     pub is_active_tab: bool,
     pub added_files: Vec<SessionAddedFile>,
     pub next_file_seq: usize,
@@ -602,6 +606,18 @@ impl TerminalView {
             }
         })
         .detach();
+        let initial_startup_cmd = request
+            .startup_cmd
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        let initial_session_id = initial_startup_cmd
+            .as_deref()
+            .and_then(|cmd| super::history_timeline::extract_resume_session_id(&[cmd.to_owned()]));
+        let initial_cli_launched_at = (initial_startup_cmd.is_some()
+            || !request.cli_tool.trim().is_empty())
+        .then(SystemTime::now);
         Self {
             focus: cx.focus_handle(),
             request,
@@ -624,6 +640,10 @@ impl TerminalView {
             broadcast_active: false,
             clipboard_dir,
             agent: TabAgentTelemetry::default(),
+            detected_startup_cmd: initial_startup_cmd,
+            detected_session_id: initial_session_id,
+            cli_launched_at: initial_cli_launched_at,
+            last_session_probe: None,
             is_active_tab: true,
             added_files: Vec::new(),
             next_file_seq: 1,
@@ -674,6 +694,14 @@ impl TerminalView {
         let effectively_focused =
             self.is_active_tab && super::agent_monitor::is_app_window_foreground();
         let abs_line = self.session.as_ref().map(|s| s.current_abs_line());
+        if let Some(session_id) = payload
+            .session_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            self.detected_session_id = Some(session_id.to_owned());
+        }
         self.agent.apply_hook(payload, effectively_focused, abs_line);
         if previous_status != self.agent.status
             && matches!(
@@ -868,6 +896,11 @@ impl TerminalView {
         self.resize_hold = None;
         self.blank_flash_hold = None;
         let mut written = false;
+        let launched_cli = if is_submit && self.request.shell_only {
+            self.capture_shell_cli_launch()
+        } else {
+            false
+        };
         if let Some(session) = &self.session {
             let _ = session.scroll_to_bottom();
             self.display_offset = 0;
@@ -877,8 +910,62 @@ impl TerminalView {
                 Err(error) => self.error = Some(error),
             }
         }
+        if launched_cli {
+            cx.emit(TerminalEvent::Changed);
+        }
         cx.notify();
         written
+    }
+
+    fn capture_shell_cli_launch(&mut self) -> bool {
+        let Some(session) = &self.session else {
+            return false;
+        };
+        if session.modes().alternate_screen {
+            return false;
+        }
+        let Ok(snapshot) = session.snapshot() else {
+            return false;
+        };
+        if !snapshot.cursor.visible {
+            return false;
+        }
+        let cursor_line = snapshot.cursor.line;
+        let lines = session.cursor_region_lines(cursor_line, 12);
+        let Some(command_line) = join_wrapped_cursor_line(&lines, cursor_line) else {
+            return false;
+        };
+        let Some((preset_id, normalized_cmd)) = extract_launched_cli_command(&command_line) else {
+            return false;
+        };
+        self.request.cli_tool = preset_id;
+        self.detected_session_id =
+            super::history_timeline::extract_resume_session_id(&[normalized_cmd.clone()]);
+        self.detected_startup_cmd = Some(normalized_cmd);
+        self.cli_launched_at = Some(SystemTime::now());
+        self.last_session_probe = None;
+        true
+    }
+
+    pub(crate) fn is_idle_at_bare_shell_prompt(&self) -> bool {
+        let Some(session) = &self.session else {
+            return false;
+        };
+        if session.modes().alternate_screen {
+            return false;
+        }
+        let Ok(snapshot) = session.snapshot() else {
+            return false;
+        };
+        if !snapshot.cursor.visible {
+            return false;
+        }
+        let cursor_line = snapshot.cursor.line;
+        let lines = session.cursor_region_lines(cursor_line, 4);
+        let Some(line) = join_wrapped_cursor_line(&lines, cursor_line) else {
+            return false;
+        };
+        extract_shell_prompt_command(&line).is_some_and(|rest| rest.trim().is_empty())
     }
 
     fn write_cursor_navigation(&mut self, bytes: &[u8], cx: &mut Context<Self>) -> bool {
@@ -4490,6 +4577,104 @@ fn resolve_live_cursor(
     find_unique_software_cursor_in_lines(&lines, click_line_hint)
 }
 
+fn join_wrapped_cursor_line(lines: &[CursorLineInfo], cursor_line: i32) -> Option<String> {
+    let idx = lines.iter().position(|line| line.line == cursor_line)?;
+    let mut start = idx;
+    while start > 0 && lines[start - 1].wrapped_to_next {
+        start -= 1;
+    }
+    let mut end = idx;
+    while end + 1 < lines.len() && lines[end].wrapped_to_next {
+        end += 1;
+    }
+    let mut out = String::new();
+    for (offset, info) in lines[start..=end].iter().enumerate() {
+        let text: String = info.cells.iter().map(|cell| cell.0).collect();
+        if offset == end - start {
+            out.push_str(text.trim_end());
+        } else {
+            out.push_str(&text);
+        }
+    }
+    Some(out)
+}
+
+fn extract_shell_prompt_command(line: &str) -> Option<&str> {
+    let trimmed = line.trim_start();
+    // PowerShell: "PS E:\Dev\foo> ..." or "PS /path> ..." or "PS > ..."
+    if let Some(after_ps) = trimmed.strip_prefix("PS ") {
+        let gt = after_ps.find('>')?;
+        return Some(&after_ps[gt + 1..]);
+    }
+    // CMD: "C:\path> ..."
+    let bytes = trimmed.as_bytes();
+    if bytes.len() >= 4
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && (bytes[2] == b'\\' || bytes[2] == b'/')
+    {
+        let gt = trimmed.find('>')?;
+        return Some(&trimmed[gt + 1..]);
+    }
+    // Git Bash / WSL / Unix shell: "user@host ... $ ..." or "~/path $ ..."
+    if let Some(dollar) = trimmed.find("$ ") {
+        let prefix = &trimmed[..dollar];
+        if !prefix.is_empty() && (prefix.contains('@') || prefix.contains('/') || prefix.contains('~')) {
+            return Some(&trimmed[dollar + 2..]);
+        }
+    }
+    if let Some(stripped) = trimmed.strip_suffix('$')
+        && !stripped.is_empty()
+        && (stripped.contains('@') || stripped.contains('/') || stripped.contains('~'))
+    {
+        return Some("");
+    }
+    None
+}
+
+pub(crate) fn extract_launched_cli_command(line: &str) -> Option<(String, String)> {
+    let cmd = extract_shell_prompt_command(line)?.trim();
+    if cmd.is_empty()
+        || ["&&", "||", ";", "|", ">", "<"]
+            .iter()
+            .any(|op| cmd.contains(op))
+    {
+        return None;
+    }
+    let head = if let Some(after_quote) = cmd.strip_prefix('"') {
+        after_quote.split('"').next()?
+    } else if let Some(after_quote) = cmd.strip_prefix('\'') {
+        after_quote.split('\'').next()?
+    } else {
+        cmd.split_whitespace().next()?
+    };
+    let preset = cm_core::presets::find_preset(head)?;
+    if preset.id.is_empty() {
+        return None;
+    }
+    let rest_tokens: Vec<&str> = cmd.split_whitespace().skip(1).collect();
+    if rest_tokens
+        .iter()
+        .any(|tok| matches!(*tok, "--help" | "-h" | "--version" | "-V"))
+    {
+        return None;
+    }
+    if let Some(first_sub) = rest_tokens.iter().find(|tok| !tok.starts_with('-'))
+        && matches!(
+            first_sub.trim_matches(['"', '\'']).to_ascii_lowercase().as_str(),
+            "login" | "doctor" | "mcp" | "help"
+        )
+    {
+        return None;
+    }
+    let normalized = if preset.id == "codex" {
+        cm_core::model::ensure_codex_no_daemon(cmd.to_owned())
+    } else {
+        cmd.to_owned()
+    };
+    Some((preset.id.to_owned(), normalized))
+}
+
 fn find_unique_software_cursor_in_lines(
     lines: &[CursorLineInfo],
     hint_line: i32,
@@ -5221,5 +5406,59 @@ fn count_cross_line_steps(
         count_forward_steps(lines, region, from, to) as isize
     } else {
         -(count_forward_steps(lines, region, to, from) as isize)
+    }
+}
+
+#[cfg(test)]
+mod split_cli_capture_tests {
+    use super::{extract_launched_cli_command, extract_shell_prompt_command};
+
+    #[test]
+    fn captures_ai_cli_launches_from_real_shell_prompts_and_ignores_tui_chat() {
+        assert_eq!(
+            extract_launched_cli_command(
+                r"PS E:\Dev\research\coral kg> claude --dangerously-skip-permissions"
+            ),
+            Some((
+                "claude".into(),
+                "claude --dangerously-skip-permissions".into()
+            ))
+        );
+        assert_eq!(
+            extract_launched_cli_command(
+                r"PS E:\Dev\tools\v2-6yzf6y> codex resume 01a2d0d2-8d21-70c1-8c33-1b253146f4e1"
+            ),
+            Some((
+                "codex".into(),
+                "codex --no-daemon resume 01a2d0d2-8d21-70c1-8c33-1b253146f4e1".into()
+            ))
+        );
+        assert_eq!(
+            extract_launched_cli_command(r"C:\Projects\demo> agy --conversation=abc-123"),
+            Some(("agy".into(), "agy --conversation=abc-123".into()))
+        );
+        assert_eq!(
+            extract_launched_cli_command("user@host ~/repo $ codex"),
+            Some(("codex".into(), "codex --no-daemon".into()))
+        );
+        // Must ignore TUI input prompts, non-AI commands, help flags, and pipelines.
+        assert_eq!(extract_launched_cli_command("› codex"), None);
+        assert_eq!(extract_launched_cli_command("> claude"), None);
+        assert_eq!(
+            extract_launched_cli_command(r"PS E:\Dev\repo> git status"),
+            None
+        );
+        assert_eq!(
+            extract_launched_cli_command(r"PS E:\Dev\repo> codex --help"),
+            None
+        );
+        assert_eq!(
+            extract_launched_cli_command(r"PS E:\Dev\repo> codex | more"),
+            None
+        );
+        assert_eq!(
+            extract_shell_prompt_command(r"PS E:\Dev\repo> "),
+            Some(" ")
+        );
     }
 }

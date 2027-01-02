@@ -976,6 +976,7 @@ impl AppView {
                         spec,
                         herdr_address: None,
                         shell_only: false,
+                        startup_cmd: None,
                     };
                     self.open_embedded(request, cx);
                 }
